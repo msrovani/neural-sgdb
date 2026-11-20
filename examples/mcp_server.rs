@@ -437,7 +437,7 @@ fn causal_rows(
 ) -> Vec<Value> {
     hits.iter()
         .map(|h| {
-            let mut o = hit_json(h);
+            let mut o = hit_json(h, auth_of(db, h));
             let anc: Vec<Value> = if depth == 0 {
                 Vec::new()
             } else {
@@ -481,8 +481,8 @@ fn causal_prose(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit], depth: us
     out.join("\n")
 }
 
-fn hit_json(h: &neural_sgdb::Hit) -> Value {
-    // v1.1.28 (D2): `dist` só carrega informação onde a distância existe —
+fn hit_json(h: &neural_sgdb::Hit, authority: u8) -> Value {
+    // v1.1.28 (D2): `dist` só carrega informação onde a distância existe -
     // no lexical é constante 0.0 (a armadilha do "match perfeito"). O
     // consumidor usa `score` (BM25) e `path` como discriminante.
     let dist_val = match h.path {
@@ -496,6 +496,10 @@ fn hit_json(h: &neural_sgdb::Hit) -> Value {
         "text": h.text,
         "dist": dist_val,
         "score": h.score,
+        // v1.6.1 (AETHER F2/F5): authority no hit — a borda cita com
+        // proveniência social visível (quarentena 60-120, HITL 255). Antes
+        // o recall não expunha o byte v8 e a citação ficava cega (auth=0).
+        "authority": authority,
         "path": path_label(h.path),
         "matched_terms": h.matched_terms,
         "validity": h.validity.map(|(f, u)| json!([f, u])),
@@ -541,19 +545,29 @@ fn hit_json(h: &neural_sgdb::Hit) -> Value {
 }
 
 /// Serializa hits como array JSON (param `format=json`).
-fn hits_json(hits: &[neural_sgdb::Hit]) -> String {
-    let arr: Vec<Value> = hits.iter().map(hit_json).collect();
+fn hits_json(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit]) -> String {
+    let arr: Vec<Value> = hits
+        .iter()
+        .map(|h| hit_json(h, auth_of(db, h)))
+        .collect();
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
 }
 
 /// v1.5.8: como `hit_json`, anexando a proveniencia da fusao RRF quando o
 /// chamador pediu `explain=true`. Campo ausente em todo o resto (default
 /// byte-identico).
+/// Autoridade efetiva de um hit (byte v8 do doc; 0 = learned na mesh).
+/// O(1) por hit — `k` ≤ 20 no recall.
+fn auth_of(db: &mut neural_sgdb::Sgdb, h: &neural_sgdb::Hit) -> u8 {
+    db.authority_of(&h.key).unwrap_or(0)
+}
+
 fn hit_json_explained(
     h: &neural_sgdb::Hit,
     rrf: Option<&neural_sgdb::RrfBreakdown>,
+    authority: u8,
 ) -> Value {
-    let mut obj = hit_json(h);
+    let mut obj = hit_json(h, authority);
     if let Some(br) = rrf {
         let side = |c: Option<neural_sgdb::RrfContribution>| match c {
             Some(c) => json!({"rank": c.rank, "weight": c.weight}),
@@ -2405,7 +2419,7 @@ fn main() {
                                 "all_scopes": true,
                                 "errors": errors,
                                 "hits": rows.iter().map(|(s, h)| {
-                                    let mut v = hit_json(h);
+                                    let mut v = hit_json(h, auth_of(&mut db, h));
                                     v["scope"] = json!(s);
                                     v
                                 }).collect::<Vec<_>>()
@@ -2480,7 +2494,7 @@ fn main() {
                             // duas vazio, mas a CAUSA e diferente e o consumidor
                             // precisa distinguir (nao inventamos evidencia).
                             let text = if json_fmt {
-                                hits_json(&hits)
+                                hits_json(&mut db, &hits)
                             } else if namespaces.is_empty() {
                                 format!("nenhuma regra de ativacao casa com '{path}' (registre com curate op=set_trigger)")
                             } else if hits.is_empty() {
@@ -2500,7 +2514,7 @@ fn main() {
                             // `hits` no structuredContent: mesma forma do
                             // recall (quem le o JSON nao depende da prosa).
                             let structured = json!({
-                                "hits": hits.iter().map(hit_json).collect::<Vec<_>>(),
+                                "hits": hits.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
                                 "hit_count": hits.len(),
                                 "path": path,
                                 "namespaces": namespaces,
@@ -2638,10 +2652,17 @@ fn main() {
                         let hits_value: Value = if explain {
                             json!(page
                                 .iter()
-                                .map(|h| hit_json_explained(h, rrf_by_key.get(&h.key)))
+                                .map(|h| hit_json_explained(
+                                    h,
+                                    rrf_by_key.get(&h.key),
+                                    auth_of(&mut db, h)
+                                ))
                                 .collect::<Vec<_>>())
                         } else {
-                            json!(page.iter().map(hit_json).collect::<Vec<_>>())
+                            json!(page
+                                .iter()
+                                .map(|h| hit_json(h, auth_of(&mut db, h)))
+                                .collect::<Vec<_>>())
                         };
                         // v1.2.0 (b): preview opt-in — default = full (compat).
                         if let Some(mb) = args["max_payload_bytes"].as_u64() {
@@ -2767,7 +2788,7 @@ fn main() {
                             _ => rag_context_for_mcp(&mut db, &mode, &emb, query, k, rerank)
                                 .map(|(context, hits, route)| {
                                     let text = if json_fmt {
-                                        hits_json(&hits)
+                                        hits_json(&mut db, &hits)
                                     } else if hits.is_empty() {
                                         "nenhum contexto recuperado".to_string()
                                     } else if mode == "semantic" {
@@ -2841,14 +2862,14 @@ fn main() {
                                 let (page, next) = paginate(&hs, args["cursor"].as_str(), size);
                                 let json_fmt = args["format"].as_str().unwrap_or("") == "json";
                                 let text = if json_fmt {
-                                    hits_json(&page)
+                                    hits_json(&mut db, &page)
                                 } else if page.is_empty() {
                                     "nenhuma memoria valida em at".into()
                                 } else {
                                     page.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                 };
                                 let structured = json!({
-                                    "hits": page.iter().map(hit_json).collect::<Vec<_>>(),
+                                    "hits": page.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
                                     "scope": scope,
                                     "mode": "temporal",
                                     "at": at,
@@ -2908,14 +2929,14 @@ fn main() {
                                 let (page, next) = paginate(&hs, args["cursor"].as_str(), size);
                                 let json_fmt = args["format"].as_str().unwrap_or("") == "json";
                                 let text = if json_fmt {
-                                    hits_json(&page)
+                                    hits_json(&mut db, &page)
                                 } else if page.is_empty() {
                                     "nenhuma memoria com essas entidades".into()
                                 } else {
                                     page.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                 };
                                 let structured = json!({
-                                    "hits": page.iter().map(hit_json).collect::<Vec<_>>(),
+                                    "hits": page.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
                                     "entities": entities,
                                     "scope": scope,
                                     "mode": "entities",
@@ -3044,7 +3065,7 @@ fn main() {
                                         "first_tick":e.first_tick,"last_tick":e.last_tick}))
                                     .collect();
                                 let text = if args["format"].as_str().unwrap_or("") == "json" {
-                                    let hits: Vec<Value> = r.hits.iter().map(hit_json).collect();
+                                    let hits: Vec<Value> = r.hits.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect();
                                     serde_json::to_string(&json!({
                                         "hits": hits, "absences": absences, "recorded": r.recorded}))
                                     .unwrap_or_else(|_| String::from("{}"))
