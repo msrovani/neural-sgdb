@@ -2136,12 +2136,20 @@ fn main() {
                                 // probe de existência (v1.2.0 #2): a MESMA
                                 // memória sob key diferente é achada por
                                 // entidade (1-hop) ou token exato do texto.
+                                // FIX (JARBAS Fase 2): o probe era GLOBAL
+                                // (recall_entities/recall_lexical com
+                                // scope=None → doutrina null-scoping só
+                                // devolve globais), então memórias com scope
+                                // NUNCA eram achadas e if_exists nunca
+                                // disparava p/ escopos. Usar as variantes
+                                // *_scoped com o scope do pedido.
                                 let existing = if if_exists == "add" {
                                     None
                                 } else {
                                     let ents: Vec<String> = merged["entities"].as_array()
                                         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                                         .unwrap_or_default();
+                                    let probe_scope = merged["scope"].as_str().filter(|s| !s.is_empty());
                                     if ents.is_empty() {
                                         // sem entidades: probe lexical com os
                                         // 3 primeiros tokens do texto
@@ -2151,14 +2159,22 @@ fn main() {
                                         };
                                         if probe.is_empty() { None }
                                         else {
-                                            db.recall_lexical(&probe, 1).ok()
+                                            let hit = match probe_scope {
+                                                Some(s) => db.recall_lexical_scoped(&probe, 1, s).ok(),
+                                                None => db.recall_lexical(&probe, 1).ok(),
+                                            };
+                                            hit
                                               .and_then(|h| h.into_iter().next())
                                               .filter(|h| h.text == itext)
                                               .map(|h| h.key)
                                         }
                                     } else {
                                         let refs: Vec<&str> = ents.iter().map(|s| s.as_str()).collect();
-                                        db.recall_entities(&refs, 1).ok()
+                                        let hit = match probe_scope {
+                                            Some(s) => db.recall_entities_scoped(&refs, 1, s).ok(),
+                                            None => db.recall_entities(&refs, 1).ok(),
+                                        };
+                                        hit
                                           .and_then(|h| h.into_iter().next())
                                           .filter(|h| h.text == itext)
                                           .map(|h| h.key)
