@@ -10,7 +10,18 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Tokeniza em termos alfanuméricos lowercased (sem stopwords/deps).
+/// Stop-words mínimas pt/en: não discriminam relevância e inflam o BM25 com
+/// IDF~0 — "previsão do tempo amanhã" casava fatos de capital só por causa
+/// de "a"/"do" (achado do ciclo JARBAS F3, gate de abstenção calibrada).
+const STOP_WORDS: &[&str] = &[
+    "a", "o", "as", "os", "de", "do", "da", "dos", "das", "em", "no", "na",
+    "nos", "nas", "um", "uma", "uns", "umas", "que", "para", "por", "com",
+    "se", "ao", "aos", "à", "às", "ou", "sua", "seu", "suas", "seus", "ser",
+    "foi", "the", "of", "to", "in", "is", "it", "and", "or", "at", "by",
+];
+
+/// Tokeniza em termos alfanuméricos lowercased, sem stop-words e sem tokens
+/// de 1 char (deps zero).
 /// `pub(crate)` — o rerank por ancoragem lexical (v1.1.6 item 4) reusa.
 pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -25,6 +36,9 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
+    out.retain(|tok| {
+        tok.chars().count() > 1 && !STOP_WORDS.contains(&tok.as_str())
+    });
     out
 }
 
