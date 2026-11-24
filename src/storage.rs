@@ -167,6 +167,14 @@ pub trait Storage: Send {
         Ok(())
     }
 
+    /// Compacta o backend: reescreve o live set e remove o lixo do
+    /// append-log (overwrites antigos, tombstones, órfãos). Default no-op —
+    /// backends RAM/append-only não têm o que reescrever. Exposto por
+    /// `Sgdb::compact()` e por `curate op=compact` (v1.6.0).
+    fn compact(&mut self) -> Result<(), SgdbError> {
+        Ok(())
+    }
+
     /// Capacidade total do backend em BYTES (`None` = ilimitado / desconhecido).
     ///
     /// Triagem s413 ISSUE 3 (o `oob` do consumidor embedded): sem este seam o
@@ -645,6 +653,11 @@ impl FileStorage {
 impl Storage for FileStorage {
     fn name(&self) -> &'static str {
         "file"
+    }
+    /// Rewrite atômico do append-log (temp + rename) — o único caminho que
+    /// devolve o espaço de versões mortas ao sistema de arquivos.
+    fn compact(&mut self) -> Result<(), SgdbError> {
+        FileStorage::compact(self)
     }
     fn used_bytes(&self) -> Option<u64> {
         // Arquivo CRESCENTE: `capacity_bytes` é `None` (não tem teto) mas o

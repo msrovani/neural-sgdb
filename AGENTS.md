@@ -1565,3 +1565,36 @@ incremental). Vale como checklist para a proxima.
 - **`git checkout -- arquivo` + restore por copia** e uma forma segura de medir
   "HEAD vs worktree" (usada para provar que a falha de um teste era minha) —
   copie para fora do repo antes e restaure logo depois.
+
+## v1.6.0 — friccoes do uso real + 5 issues (2026-11-24)
+
+Lote decidido pelo uso do MCP (nao por leitura de codigo): cinco issues de plano e
+doze friccoes relatadas. Entrou o que era defeito de contrato; o que mudaria
+contrato de storage ficou registrado como pendencia.
+
+- **Early-return engole validacao que vem depois.** `remember(author=system, layer=)`
+  retornava antes do bloco que parseava `expect_version`/`create_only`: o CAS era
+  anunciado, testado no caminho agent, e nao rodava no caminho operacional.
+  Regra: parse/validacao ANTES de qualquer `return` de modo alternativo, e o teste
+  tem de exercitar o caminho que retorna cedo (`cas_applies_to_operational_layer_path`).
+- **Probe de dedupe e uma LEITURA: usa o filtro do write.** `if_exists` consultava a
+  key no pool global; com a mesma key em dois escopos, `add` pulava escrita
+  legitima. Mesma familia do `recall(path=)` global-only da 1.5.6 — resolver o
+  escopo num lugar so e reaproveitar essa resolucao, nunca reimplementar.
+- **0 hits sob filtro nao e "nao existe".** O silencio custou rodadas de depuracao
+  ao consumidor; `recall(path=)`/`recall_entities` agora devolvem `hint` com o
+  escopo aplicado (`zero_hit_scope_hint`).
+- **`gc` nao encolhe arquivo.** Remover doc deixa espaco morto no append-log; sem
+  `curate op=compact` o `.db` so cresce. `compact` = reescrever o live set; o
+  default no-op do trait mantem backends sem append-log sem custo.
+- **"Servido mas nao anunciado", de novo.** `op=compact` entrou no enum e no
+  handler e NAO no `description` do schema — mesma classe da 1.1.23 (`view` do
+  health) e da 1.4.4 (`index_key` fixo no handler). Enum, handler e `description`
+  andam no mesmo commit; o modelo so ve o schema.
+- **`MCP_CONTRACT_VERSION` == `CARGO_PKG_VERSION`.** O hot test compara os dois
+  (`serverInfo.version`), entao bumpar so o `Cargo.toml` deixa o gate vermelho.
+  Pins que andam no MESMO commit: `contract.json`,
+  `connectors/mcp_client/client.py` (`EXPECTED_CONTRACT`), `docs/MCP.md` e a matriz
+  `docs/generated/gate-matrix.json` (regenerada por `bash scripts/gate-all.sh`).
+- **Matriz e medicao, nao prosa.** `docs/generated/gate-matrix.json` registra
+  crate/contrato e as contagens; `gate-all.sh check` falha se a medicao divergir.

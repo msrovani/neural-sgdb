@@ -273,6 +273,12 @@ impl AiosDatabaseEngine {
         self.storage.put_many(items)
     }
 
+    /// Compacta o backend de storage (rewrite do live set). Delega ao trait
+    /// `Storage` — backends sem compactação usam o default no-op.
+    pub fn storage_compact(&mut self) -> Result<(), SgdbError> {
+        self.storage.compact()
+    }
+
     /// Scan CRU do storage por prefixo (P2-3, `Sgdb::health`/`validate`):
     /// a fonte da verdade é o storage — os índices (ART/BQ/lexical) são
     /// derivados. `no_std`-safe.
