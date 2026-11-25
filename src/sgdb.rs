@@ -921,6 +921,14 @@ pub struct CandidateSignals {
 }
 
 impl Sgdb {
+    /// Compacta o storage (rewrite do live set; libera o espaço morto do
+    /// append-log). É a rotina de manutenção que faltava no contrato MCP:
+    /// `gc` remove docs, mas não reescreve o arquivo — só `compact` encolhe
+    /// o `.db`. Exposta como `curate op=compact` (v1.6.0).
+    pub fn compact(&mut self) -> Result<(), SgdbError> {
+        self.engine.storage_compact()
+    }
+
     /// Opens with a storage backend (`InMemory` for tests, `FileStorage`
     /// for file persistence, or your own `Storage` impl).
     /// Rebuilds ART/BQ from persisted docs — **propagates rebuild errors**

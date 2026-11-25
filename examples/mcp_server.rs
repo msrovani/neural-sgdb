@@ -236,6 +236,18 @@ fn remember_one(
         // a feature existia na lib e era invisível para quem lê o schema.
         index_key: params["index_key"].as_bool().unwrap_or(false),
     };
+    // v1.6.0 (issue #2): o parse do CAS sobe para ANTES do early-return do
+    // caminho operacional (`author=system`). Antes ele era lido so depois do
+    // return e a escrita operacional (traces/tasks) ignorava a condicao:
+    // duplicata silenciosa.
+    let expect_version = params["expect_version"].as_str();
+    let create_only = params["create_only"].as_bool().unwrap_or(false);
+    if create_only && expect_version.is_some() {
+        return Err(
+            "create_only e expect_version sao exclusivos: criar novo OU casar a versao corrente"
+                .into(),
+        );
+    }
     // v1.4.4 — ISSUE 2 do relatório do consumidor: escrita OPERACIONAL.
     // Dado de SISTEMA próprio do host (`sys/`, `hw/`, config): indexa nos
     // derivados mas NÃO ticka o relógio nem promove o watermark — escrever
@@ -276,6 +288,24 @@ fn remember_one(
             layer,
             neural_sgdb::MemoryLayer::L4Semantic | neural_sgdb::MemoryLayer::L5Procedural
         );
+        // CAS no caminho operacional: compara a versao da storage key EXATA
+        // da camada (nao `resolve_known_key`: a mesma key crua pode existir
+        // em outra camada). `Conflict` e resultado legitimo, nao erro.
+        if expect_version.is_some() || create_only {
+            let sk = format!("md/{}/{}", layer.as_str(), key);
+            let current = db
+                .meta(&sk)
+                .map_err(mcp_actionable_error)?
+                .map(|m| m.version_id);
+            if create_only && current.is_some() {
+                return Ok(RememberOneResult::Conflict { current_version: current });
+            }
+            if let Some(exp) = expect_version {
+                if current.as_deref() != Some(exp) {
+                    return Ok(RememberOneResult::Conflict { current_version: current });
+                }
+            }
+        }
         let out = db
             .remember_operational(layer, &key, text, emb.as_deref(), opts)
             .map_err(mcp_actionable_error)?;
@@ -285,8 +315,6 @@ fn remember_one(
     // v1.5.9: escrita CONDICIONAL (CAS otimista). Recusa em voz alta fora do
     // caminho textual: no L4 a versao depende do embedding do host, entao
     // "casar a versao" ali exigiria versionar tambem o vetor.
-    let expect_version = params["expect_version"].as_str();
-    let create_only = params["create_only"].as_bool().unwrap_or(false);
     if expect_version.is_some() || create_only {
         if semantic {
             return Err(
@@ -437,7 +465,7 @@ fn causal_rows(
 ) -> Vec<Value> {
     hits.iter()
         .map(|h| {
-            let mut o = hit_json(h, auth_of(db, h));
+            let mut o = hit_json(h);
             let anc: Vec<Value> = if depth == 0 {
                 Vec::new()
             } else {
@@ -481,8 +509,8 @@ fn causal_prose(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit], depth: us
     out.join("\n")
 }
 
-fn hit_json(h: &neural_sgdb::Hit, authority: u8) -> Value {
-    // v1.1.28 (D2): `dist` só carrega informação onde a distância existe -
+fn hit_json(h: &neural_sgdb::Hit) -> Value {
+    // v1.1.28 (D2): `dist` só carrega informação onde a distância existe —
     // no lexical é constante 0.0 (a armadilha do "match perfeito"). O
     // consumidor usa `score` (BM25) e `path` como discriminante.
     let dist_val = match h.path {
@@ -496,10 +524,6 @@ fn hit_json(h: &neural_sgdb::Hit, authority: u8) -> Value {
         "text": h.text,
         "dist": dist_val,
         "score": h.score,
-        // v1.6.1 (AETHER F2/F5): authority no hit — a borda cita com
-        // proveniência social visível (quarentena 60-120, HITL 255). Antes
-        // o recall não expunha o byte v8 e a citação ficava cega (auth=0).
-        "authority": authority,
         "path": path_label(h.path),
         "matched_terms": h.matched_terms,
         "validity": h.validity.map(|(f, u)| json!([f, u])),
@@ -545,29 +569,19 @@ fn hit_json(h: &neural_sgdb::Hit, authority: u8) -> Value {
 }
 
 /// Serializa hits como array JSON (param `format=json`).
-fn hits_json(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit]) -> String {
-    let arr: Vec<Value> = hits
-        .iter()
-        .map(|h| hit_json(h, auth_of(db, h)))
-        .collect();
+fn hits_json(hits: &[neural_sgdb::Hit]) -> String {
+    let arr: Vec<Value> = hits.iter().map(hit_json).collect();
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
 }
 
 /// v1.5.8: como `hit_json`, anexando a proveniencia da fusao RRF quando o
 /// chamador pediu `explain=true`. Campo ausente em todo o resto (default
 /// byte-identico).
-/// Autoridade efetiva de um hit (byte v8 do doc; 0 = learned na mesh).
-/// O(1) por hit — `k` ≤ 20 no recall.
-fn auth_of(db: &mut neural_sgdb::Sgdb, h: &neural_sgdb::Hit) -> u8 {
-    db.authority_of(&h.key).unwrap_or(0)
-}
-
 fn hit_json_explained(
     h: &neural_sgdb::Hit,
     rrf: Option<&neural_sgdb::RrfBreakdown>,
-    authority: u8,
 ) -> Value {
-    let mut obj = hit_json(h, authority);
+    let mut obj = hit_json(h);
     if let Some(br) = rrf {
         let side = |c: Option<neural_sgdb::RrfContribution>| match c {
             Some(c) => json!({"rank": c.rank, "weight": c.weight}),
@@ -658,7 +672,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// NÃºmero de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.5.12";
+const MCP_CONTRACT_VERSION: &str = "1.6.0";
 const BUILD_GIT: &str = env!("NEURAL_SGDB_BUILD_GIT");
 
 /// Lista pÃºblica: 5 tools. Os 40 nomes antigos continuam vÃ¡lidos em `tools/call`.
@@ -688,6 +702,7 @@ const CORE_ALIASES: &[&str] = &[
     "explain",
     "feedback",
     "forget",
+    "gc",
     "profile",
     "rag_context",
     "recall_entities",
@@ -712,7 +727,6 @@ const DEPRECATED_ALIASES: &[&str] = &[
     "deprecate_run",
     "expire_ttl",
     "forget_absence",
-    "gc",
     "merge_memories",
     "note_absence",
     "promote_run",
@@ -1011,9 +1025,9 @@ fn mcp_listed_tools() -> Value {
          }},
          "annotations":{"readOnlyHint":true}},
         {"name":"curate",
-         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
+         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
          "inputSchema":{"type":"object","properties":{
-           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since"]},
+           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since"]},
            "key":{"type":"string"},
            "delta":{"type":"number"},
            "positive":{"type":"boolean"},
@@ -1193,6 +1207,26 @@ fn embedder_model_id_for(label: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// v1.6.0 (friccao #1): 0 hits sob null-scoping NAO e "nao existe": a
+/// memoria pode estar em outro escopo. A resposta de 0 hits lista os
+/// escopos que TEM memoria, para corrigir a chamada em 1 round trip.
+fn zero_hit_scope_hint(db: &mut neural_sgdb::Sgdb) -> Option<String> {
+    let probes = db.scope_probes().ok()?;
+    let mut labels: Vec<String> = probes.legacy.iter().map(|(l, _)| l.clone()).collect();
+    labels.extend(probes.dims_only.into_iter().map(|(l, _)| l));
+    labels.sort();
+    labels.dedup();
+    if labels.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = labels.iter().take(8).cloned().collect();
+    Some(format!(
+        "0 hits com o filtro atual (null-scoping): {} escopo(s) tem memoria; passe scope= (ou scope_user/agent/app/run) ou use recall(all_scopes=true). escopos: {}",
+        labels.len(),
+        shown.join(", ")
+    ))
 }
 
 /// Erros acionÃ¡veis para o agente (S1/era guard, contrato de embedding).
@@ -2136,45 +2170,45 @@ fn main() {
                                 // probe de existência (v1.2.0 #2): a MESMA
                                 // memória sob key diferente é achada por
                                 // entidade (1-hop) ou token exato do texto.
-                                // FIX (JARBAS Fase 2): o probe era GLOBAL
-                                // (recall_entities/recall_lexical com
-                                // scope=None → doutrina null-scoping só
-                                // devolve globais), então memórias com scope
-                                // NUNCA eram achadas e if_exists nunca
-                                // disparava p/ escopos. Usar as variantes
-                                // *_scoped com o scope do pedido.
                                 let existing = if if_exists == "add" {
                                     None
                                 } else {
                                     let ents: Vec<String> = merged["entities"].as_array()
                                         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                                         .unwrap_or_default();
-                                    let probe_scope = merged["scope"].as_str().filter(|s| !s.is_empty());
+                                    // v1.6.0 (issue #1): o probe era GLOBAL. Com
+                                    // null-scoping, memoria escopada nunca era
+                                    // achada: `supersede`/`reinforce`/`reject`
+                                    // nao disparavam para o caso normal (workspace).
+                                    let probe_dims = mcp_scope_filter(&merged);
+                                    let probe_scope = db.resolve_scope_param(merged["scope"].as_str());
                                     if ents.is_empty() {
                                         // sem entidades: probe lexical com os
-                                        // 3 primeiros tokens do texto
+                                        // 3 primeiros tokens do texto, ESCOPADO
                                         let probe: String = {
                                             let toks = neural_sgdb::tokenize_for_rerank(itext);
                                             toks.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
                                         };
                                         if probe.is_empty() { None }
                                         else {
-                                            let hit = match probe_scope {
-                                                Some(s) => db.recall_lexical_scoped(&probe, 1, s).ok(),
-                                                None => db.recall_lexical(&probe, 1).ok(),
+                                            let got = if !probe_dims.is_global_only() {
+                                                db.recall_lexical_dims(&probe, 1, &probe_dims)
+                                            } else {
+                                                db.recall_lexical_scoped(&probe, 1, &probe_scope)
                                             };
-                                            hit
+                                            got.ok()
                                               .and_then(|h| h.into_iter().next())
                                               .filter(|h| h.text == itext)
                                               .map(|h| h.key)
                                         }
                                     } else {
                                         let refs: Vec<&str> = ents.iter().map(|s| s.as_str()).collect();
-                                        let hit = match probe_scope {
-                                            Some(s) => db.recall_entities_scoped(&refs, 1, s).ok(),
-                                            None => db.recall_entities(&refs, 1).ok(),
+                                        let got = if !probe_dims.is_global_only() {
+                                            db.recall_entities_dims(&refs, 1, &probe_dims)
+                                        } else {
+                                            db.recall_entities_scoped(&refs, 1, &probe_scope)
                                         };
-                                        hit
+                                        got.ok()
                                           .and_then(|h| h.into_iter().next())
                                           .filter(|h| h.text == itext)
                                           .map(|h| h.key)
@@ -2314,9 +2348,16 @@ fn main() {
                             None => db.remember_episodic(user, response, now),
                         };
                         match written {
-                            Ok((ku, ka)) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":format!("episodio verbatim armazenado:\nuser: {ku}\nasst: {ka}")}],
-                                "isError":false}})),
+                            Ok((ku, ka)) => {
+                                // v1.6.0 (friccao #2): as keys iam SO na prosa;
+                                // o consumidor tinha de parsear texto para achar
+                                // `md/L2/<ts>/u` e `/a`. `structuredContent` aditivo.
+                                let prose = format!("episodio verbatim armazenado:\nuser: {ku}\nasst: {ka}");
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":prose}],
+                                    "structuredContent":{"user_key":ku,"asst_key":ka},
+                                    "isError":false}}))
+                            }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
@@ -2435,7 +2476,7 @@ fn main() {
                                 "all_scopes": true,
                                 "errors": errors,
                                 "hits": rows.iter().map(|(s, h)| {
-                                    let mut v = hit_json(h, auth_of(&mut db, h));
+                                    let mut v = hit_json(h);
                                     v["scope"] = json!(s);
                                     v
                                 }).collect::<Vec<_>>()
@@ -2505,12 +2546,17 @@ fn main() {
                             if let Some(mb) = args["max_payload_bytes"].as_u64() {
                                 preview_text(&mut hits, mb as usize);
                             }
+                            let zero_hit_hint = if hits.is_empty() {
+                                zero_hit_scope_hint(&mut db)
+                            } else {
+                                None
+                            };
                             let json_fmt = args["format"].as_str().unwrap_or("") == "json";
                             // sem regra que case != regra que casou sem hit: as
                             // duas vazio, mas a CAUSA e diferente e o consumidor
                             // precisa distinguir (nao inventamos evidencia).
                             let text = if json_fmt {
-                                hits_json(&mut db, &hits)
+                                hits_json(&hits)
                             } else if namespaces.is_empty() {
                                 format!("nenhuma regra de ativacao casa com '{path}' (registre com curate op=set_trigger)")
                             } else if hits.is_empty() {
@@ -2530,9 +2576,10 @@ fn main() {
                             // `hits` no structuredContent: mesma forma do
                             // recall (quem le o JSON nao depende da prosa).
                             let structured = json!({
-                                "hits": hits.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
+                                "hits": hits.iter().map(hit_json).collect::<Vec<_>>(),
                                 "hit_count": hits.len(),
                                 "path": path,
+                                "hint": zero_hit_hint,
                                 "namespaces": namespaces,
                                 "activated": !namespaces.is_empty(),
                                 "mode": "entities",
@@ -2668,17 +2715,10 @@ fn main() {
                         let hits_value: Value = if explain {
                             json!(page
                                 .iter()
-                                .map(|h| hit_json_explained(
-                                    h,
-                                    rrf_by_key.get(&h.key),
-                                    auth_of(&mut db, h)
-                                ))
+                                .map(|h| hit_json_explained(h, rrf_by_key.get(&h.key)))
                                 .collect::<Vec<_>>())
                         } else {
-                            json!(page
-                                .iter()
-                                .map(|h| hit_json(h, auth_of(&mut db, h)))
-                                .collect::<Vec<_>>())
+                            json!(page.iter().map(hit_json).collect::<Vec<_>>())
                         };
                         // v1.2.0 (b): preview opt-in — default = full (compat).
                         if let Some(mb) = args["max_payload_bytes"].as_u64() {
@@ -2804,7 +2844,7 @@ fn main() {
                             _ => rag_context_for_mcp(&mut db, &mode, &emb, query, k, rerank)
                                 .map(|(context, hits, route)| {
                                     let text = if json_fmt {
-                                        hits_json(&mut db, &hits)
+                                        hits_json(&hits)
                                     } else if hits.is_empty() {
                                         "nenhum contexto recuperado".to_string()
                                     } else if mode == "semantic" {
@@ -2878,14 +2918,14 @@ fn main() {
                                 let (page, next) = paginate(&hs, args["cursor"].as_str(), size);
                                 let json_fmt = args["format"].as_str().unwrap_or("") == "json";
                                 let text = if json_fmt {
-                                    hits_json(&mut db, &page)
+                                    hits_json(&page)
                                 } else if page.is_empty() {
                                     "nenhuma memoria valida em at".into()
                                 } else {
                                     page.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                 };
                                 let structured = json!({
-                                    "hits": page.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
+                                    "hits": page.iter().map(hit_json).collect::<Vec<_>>(),
                                     "scope": scope,
                                     "mode": "temporal",
                                     "at": at,
@@ -2945,15 +2985,21 @@ fn main() {
                                 let (page, next) = paginate(&hs, args["cursor"].as_str(), size);
                                 let json_fmt = args["format"].as_str().unwrap_or("") == "json";
                                 let text = if json_fmt {
-                                    hits_json(&mut db, &page)
+                                    hits_json(&page)
                                 } else if page.is_empty() {
                                     "nenhuma memoria com essas entidades".into()
                                 } else {
                                     page.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                 };
+                                let zero_hit_hint = if hs.is_empty() {
+                                    zero_hit_scope_hint(&mut db)
+                                } else {
+                                    None
+                                };
                                 let structured = json!({
-                                    "hits": page.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect::<Vec<_>>(),
+                                    "hits": page.iter().map(hit_json).collect::<Vec<_>>(),
                                     "entities": entities,
+                                    "hint": zero_hit_hint,
                                     "scope": scope,
                                     "mode": "entities",
                                     "hit_count": page.len(),
@@ -3081,7 +3127,7 @@ fn main() {
                                         "first_tick":e.first_tick,"last_tick":e.last_tick}))
                                     .collect();
                                 let text = if args["format"].as_str().unwrap_or("") == "json" {
-                                    let hits: Vec<Value> = r.hits.iter().map(|h| hit_json(h, auth_of(&mut db, h))).collect();
+                                    let hits: Vec<Value> = r.hits.iter().map(hit_json).collect();
                                     serde_json::to_string(&json!({
                                         "hits": hits, "absences": absences, "recorded": r.recorded}))
                                     .unwrap_or_else(|_| String::from("{}"))
@@ -3843,6 +3889,21 @@ fn main() {
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
                     }
+                    "compact" => {
+                        // v1.6.0 (friccao #10): `gc` remove docs mas NAO
+                        // reescreve o append-log; o arquivo so encolhe com
+                        // compact(). Antes nao havia rota MCP para isso.
+                        match db.compact() {
+                            Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                mcp_tool_result(
+                                    "storage compactado (live set reescrito; espaco morto liberado)",
+                                    json!({"compacted": true}),
+                                    false)})),
+                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":mcp_actionable_error(e)}],
+                                "isError":true,"structuredContent":mcp_error_data(&e)}})),
+                        }
+                    }
                     "gc" => {
                         let now = args["now"].as_u64().unwrap_or_else(|| {
                             std::time::SystemTime::now()
@@ -4592,6 +4653,36 @@ mod tests {
     }
 
     /// P0.2: `contract.json` é o contrato publicado — pinado contra drift.
+    /// v1.6.0 (issue #2): `author=system`/`layer=` retornava ANTES do branch
+    /// condicional; `create_only`/`expect_version` eram ignorados e a
+    /// escrita operacional duplicava em silencio.
+    #[test]
+    fn cas_applies_to_operational_layer_path() {
+        let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
+        let params = serde_json::json!({
+            "text": "trace operacional",
+            "key": "op/cas/1",
+            "author": "system",
+            "layer": "L3",
+            "create_only": true,
+        });
+        let first = remember_one(&mut db, &params, None, None).expect("primeira escrita");
+        assert!(matches!(first, RememberOneResult::Written { .. }));
+        let second = remember_one(&mut db, &params, None, None).expect("segunda escrita");
+        assert!(
+            matches!(second, RememberOneResult::Conflict { .. }),
+            "create_only ignorado no caminho author=system/layer="
+        );
+        let mut bump = params.clone();
+        bump["create_only"] = serde_json::json!(false);
+        bump["expect_version"] = serde_json::json!("versao-errada");
+        let third = remember_one(&mut db, &bump, None, None).expect("terceira escrita");
+        assert!(
+            matches!(third, RememberOneResult::Conflict { .. }),
+            "expect_version ignorado no caminho author=system/layer="
+        );
+    }
+
     #[test]
     fn contract_json_is_pinned() {
         let doc: Value =

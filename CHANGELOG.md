@@ -6,7 +6,39 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-11-24 (friccoes do uso real + 5 issues: probe escopado, CAS em system, entidades, created_tick, GC/compact)
+
 ### Added
+
+- **`remember(if_exists=...)` decide no ESCOPO do write** (friccao #1): o probe
+  era GLOBAL, entao duas memorias com a mesma key em escopos diferentes faziam o
+  `add` pular escrita legitima e o `supersede` casar com a memoria do outro
+  escopo. Passa por `resolve_scope_param` + `mcp_scope_filter` (lexical/entities,
+  scoped/dims) antes de decidir.
+
+- **CAS cobre `author=system`** (issue #2): `expect_version`/`create_only` eram
+  parseados DEPOIS do early-return da escrita operacional, entao
+  `remember(author=system, layer=...)` aceitava versao velha em silencio. O parse
+  sobe para antes do return, a checagem roda sobre `md/{layer}/{key}`, e
+  `create_only` + `expect_version` juntos viram erro em vez de precedencia
+  silenciosa. Teste `cas_applies_to_operational_layer_path` (vermelho sem o fix).
+
+- **`remember_episodic` devolve as keys** (friccao #2): `structuredContent
+  {user_key, asst_key}` — a prosa ja dizia onde a memoria caiu, o campo faltava e
+  o consumidor tinha de parsear texto para achar a key.
+
+- **0 hits sob filtro agora se explica** (friccao #1): `recall(path=)` e
+  `recall_entities` sem resultado devolvem `hint` (`zero_hit_scope_hint`) com o
+  escopo aplicado. 0 hits sob null-scoping nao e "nao existe".
+
+- **`curate op=compact`** (issue #10): `gc` remove docs, mas o append-log nao
+  encolhe — o `.db` so cresce. `Storage::compact` (default no-op) +
+  `FileStorage::compact` (rewrite atomico) + `Engine::storage_compact` +
+  `Sgdb::compact`, roteados por `curate op=compact`.
+
+- **`gc` volta a `stable`** (issue #10): e a unica rotina de coleta do core e
+  estava anunciada como `deprecated` em `contract.json`; voltou para
+  `CORE_ALIASES` (o alias nunca deixou de funcionar).
 
 - **`changes_since` reporta AUSENCIA: delecao vira tombstone `deleted=true`**
   (v1.5.12). `Sgdb::delete` (e por consequencia `forget_purge`) grava
@@ -32,6 +64,19 @@ All notable changes to this project. Format based on
 
 ### Docs
 
+- **`docs/MCP.md` §"Contrato de uso e limites (v1.6.0)"**: os dois canais de erro
+  (`-32602` para pedido nao executavel vs `isError` para operacao que falhou),
+  entidades sao responsabilidade do caller (ADR-0008), `created_tick` e contador
+  deterministico (nao relogio de parede), limites de paginacao (`k`/`pageSize`
+  ate 20, `nextCursor`), `NEURAL_SGDB_EMBEDDER=demo` NAO e semantico, um escritor
+  por DB, e a diferenca `gc` (remove docs) vs `compact` (devolve espaco).
+- **Contrato MCP 1.6.0 em todos os pins**: `contract.json`,
+  `MCP_CONTRACT_VERSION` (`examples/mcp_server.rs`),
+  `connectors/mcp_client/client.py` (`EXPECTED_CONTRACT` — estava parado em
+  1.5.11 desde a 1.5.11) e `docs/MCP.md`. Crate 1.6.0 no `Cargo.toml`: o hot test
+  exige `serverInfo.version == CARGO_PKG_VERSION`.
+- `curate` anunciado no schema passa a listar `op=compact` (enum + handler +
+  `description` juntos; ver a licao da 1.4.4 sobre `index_key`).
 - **Licoes da linha 1.5.7–1.5.11 registradas** (documentacao apenas, sem mudanca
   de versao/contrato): `docs/negative-results.md` ganhou o resultado medido da
   fusao RRF por memoria (hit@5 0.932 -> 0.840 no modo `hybrid` do LongMemEval-S,

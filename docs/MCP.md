@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.5.12)
+## Contrato atual (v1.6.0)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.5.12` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.6.0` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,13 +53,13 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.5.12`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (20 stable, 20 deprecated)
+**MCP contract `1.6.0`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
-Aliases `stable` (20): `associate`, `conflicts`, `consolidate`, `decay`, `diary`, `era_report`, `expire_old`, `explain`, `feedback`, `forget`, `profile`, `rag_context`, `recall_entities`, `recall_temporal`, `reinforce`, `related_to`, `remember_episodic`, `resolve_conflict`, `supersede`, `validate`
+Aliases `stable` (21): `associate`, `conflicts`, `consolidate`, `decay`, `diary`, `era_report`, `expire_old`, `explain`, `feedback`, `forget`, `gc`, `profile`, `rag_context`, `recall_entities`, `recall_temporal`, `reinforce`, `related_to`, `remember_episodic`, `resolve_conflict`, `supersede`, `validate`
 
-Aliases `deprecated` (20): `audit_checkpoint`, `audit_verify`, `close_event`, `commit_run`, `contradicts`, `deprecate_run`, `expire_ttl`, `forget_absence`, `gc`, `merge_memories`, `note_absence`, `promote_run`, `recall_absences`, `recall_ann`, `recall_candidates`, `recall_ledger`, `rollback_to`, `set_event`, `set_ttl`, `timeline`
+Aliases `deprecated` (19): `audit_checkpoint`, `audit_verify`, `close_event`, `commit_run`, `contradicts`, `deprecate_run`, `expire_ttl`, `forget_absence`, `merge_memories`, `note_absence`, `promote_run`, `recall_absences`, `recall_ann`, `recall_candidates`, `recall_ledger`, `rollback_to`, `set_event`, `set_ttl`, `timeline`
 <!-- END GENERATED: mcp-surface -->
 
 **v1.1.21 — erro de tool desconhecida e util:** a falha continua sendo erro
@@ -301,7 +301,7 @@ O host decide quando governar a memória. O core expõe operações explícitas;
 | `decay_importance(now, cfg)` | Diário (ou a cada 24h) | Curva Ebbinghaus. Preset conservador: `half_life_ms = 7*24*3600*1000`, `floor = 0.05`, `decay_state_at = 0.05`, `decay_confidence = true`. Ajuste por domínio. |
 | `consolidate_recurrences(cfg)` | Diário | L2 episódicos verbatim repetidos → L3 fato determinístico. Preset: `min_repeats = 3`, `min_len = 24`, `max_new = 16` (limita churn). |
 | `audit_checkpoint(now)` + `audit_verify()` | Por ciclo / antes de operações críticas | Anexa elo à hash-chain; `audit_verify()` deve retornar `chain_intact=true`. |
-| GC/compactação | Sob demanda ou por pressão | Use `compact()` do backend quando houver tombstones/órfãos acumulados. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
+| GC/compactação | Sob demanda ou por pressão | Use `curate op=compact` (reescreve o append-log) quando houver tombstones/órfãos acumulados. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
 
 Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 
@@ -414,9 +414,39 @@ Recusa nao e erro: a resposta traz `written: false` e
 CAS). No batch (`memories[]`), a recusa entra em `results` com `written:false`
 e conta como `skipped`.
 
-Limites declarados: so o caminho textual (sem `embedding`) e `author=agent`;
-`create_only` + `expect_version` juntos e `-32602`. O CAS e otimista contra o
+Limites declarados: `author=agent` sem `embedding` (caminho textual) e
+`author=system` com `layer=` (caminho operacional); em L4/L5 o CAS e recusado
+em voz alta (versionar o vetor e outra release). `create_only` + `expect_version`
+juntos e `-32602`. O CAS e otimista contra o
 estado LOCAL do processo — nao ha lock entre processos.
+
+## Contrato de uso e limites (v1.6.0)
+
+- **Dois canais de erro.** Pedido que nem pode ser executado (argumento
+  obrigatorio faltando) responde erro JSON-RPC `-32602` (o cliente levanta);
+  falha de OPERACAO responde `isError: true` + `structuredContent.error` como
+  resultado normal do tool. Regra: nao executavel -> `-32602`; executado e
+  falhou -> `isError`. O consumidor precisa tratar os dois.
+- **Entidades sao responsabilidade do caller.** O core NUNCA extrai entidade do
+  texto (ADR-0008): `remember(entities=[...])` indexa exatamente as strings
+  fornecidas e `recall_entities` casa strings identicas (1-hop). Episodicos
+  (`remember_episodic`) nao indexam entidades; para rastrear um trace use
+  `recall(mode=lexical)` ou grave com `entities`.
+- **`created_tick` e contador deterministico, nao relogio de parede.** Ele
+  ordena versoes (maior = mais nova) e alimenta o state-first. Para wall-clock,
+  use o `now` do `remember_episodic` (codificado na key) ou grave um timestamp
+  como entidade (`ts/<epoch_ms>`).
+- **Limites de paginacao.** `k` e `pageSize` vao ate 20. "Listar tudo" e
+  paginacao: siga `nextCursor`/`cursor`; nao existe dump numa unica resposta.
+- **`NEURAL_SGDB_EMBEDDER=demo` NAO e semantico.** O demo e hash de trigramas
+  (ADR-0008): bom para palavra-chave, nao para parafrase. Use um embedder real
+  (`examples/embedder_http`, `crates/nsgdb-embed`) ou passe `embedding=`.
+- **Um escritor por DB.** O servidor MCP fala stdio e cada consumidor abre o
+  proprio processo; dois processos escrevendo no MESMO arquivo e uma corrida
+  silenciosa. De um DB por consumidor (ou um unico dono do arquivo).
+- **Manutencao.** `curate op=gc` remove docs mortos; `curate op=compact`
+  reescreve o append-log e devolve o espaco ao disco (o arquivo so encolhe com
+  compact). Rode `compact` apos limpezas grandes.
 
 ## Feed incremental: `curate op=changes_since` (v1.5.12)
 
