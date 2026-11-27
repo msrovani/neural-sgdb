@@ -1,10 +1,10 @@
 {
   "generated_by": "scripts/gate-all.sh",
-  "crate": "1.6.1",
-  "mcp_contract": "1.6.1",
+  "crate": "1.6.2",
+  "mcp_contract": "1.6.2",
   "checks": {
-    "lib": { "command": "cargo test --lib", "total": 467, "failed": 0 },
-    "p2p": { "command": "cargo test --features p2p --lib", "total": 483, "failed": 0 },
+    "lib": { "command": "cargo test --lib", "total": 468, "failed": 0 },
+    "p2p": { "command": "cargo test --features p2p --lib", "total": 484, "failed": 0 },
     "no_std": { "command": "cargo test --no-default-features --lib", "total": 396, "failed": 0 },
     "multi_agent": { "command": "cargo test --test multi_agent", "total": 21, "failed": 0 },
     "hot_test": { "command": "cargo run --example mcp_client", "total": 230, "failed": 0 },

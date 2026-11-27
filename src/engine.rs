@@ -279,6 +279,12 @@ impl AiosDatabaseEngine {
         self.storage.compact()
     }
 
+    /// O backend aberto tem compactação real? (`Storage::supports_compact`).
+    /// O MCP consulta antes de afirmar `compacted:true` (v1.6.2).
+    pub fn storage_supports_compact(&self) -> bool {
+        self.storage.supports_compact()
+    }
+
     /// Scan CRU do storage por prefixo (P2-3, `Sgdb::health`/`validate`):
     /// a fonte da verdade é o storage — os índices (ART/BQ/lexical) são
     /// derivados. `no_std`-safe.

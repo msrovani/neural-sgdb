@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.6.1 (agentic MCP contract 1.6.1, hot test 230/0):** Vocabulário ÚNICO
+**Shipped crate is 1.6.2 (agentic MCP contract 1.6.2, hot test 230/0):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **230/0**. Lib tests **467 / 483 / 396** (+ **21** de integração
+`nsgdb://session`. Hot test **230/0**. Lib tests **468 / 484 / 396** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1157,7 +1157,7 @@ Apache-2.0**. OS interop via byte-identical NMD1 and TKLV formats.
    rustdoc + goldens + wire_fuzz + target no_std + conectores + host crates +
    hot test, imprime o resumo de **todas** as quebras (não para na primeira) e
    sai != 0 se qualquer uma falhar. `SKIP_HOT=1` pula o hot test (o lento).
-   Matriz atual: **467** default, **483** `--features p2p`, **396**
+   Matriz atual: **468** default, **484** `--features p2p`, **396**
    `--no-default-features`, **21** integração, **4** goldens, hot test
    **230/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
    repo não é rustfmt-clean).
@@ -1227,8 +1227,8 @@ hash, not a semantic model). Restart opencode after changing the config.
 ## Running tests
 
 ```bash
-cargo test                                 # 467+2 tests (InMemory/FileStorage/TickvFile)
-cargo test --features p2p                  # 483 (includes CRDT sync + mesh harness)
+cargo test                                 # 468+2 tests (InMemory/FileStorage/TickvFile)
+cargo test --features p2p                  # 484 (includes CRDT sync + mesh harness)
 cargo test --no-default-features           # 396+2 (no_std core, host test harness)
 cargo check --no-default-features --target x86_64-unknown-none   # no_std gate
 cargo clippy --all-targets --all-features -- -D warnings          # lint gate (P0-5)
@@ -1627,3 +1627,46 @@ nao prosa`) e o `## Running tests` tambem carregavam a matriz antiga
 
 Nao muda codigo nem formato: so prosa. `docs-version-gate.sh` verde e
 `git diff --check` limpo depois da correcao.
+## Release 1.6.2 — `compact` honesto no TickvFile + drift de docs (2026-11-27)
+
+Release de correcao que fecha a linha 1.6.x como estavel. Dois achados de
+codigo e um de prosa:
+
+- **`compact` no `TickvFile` era no-op pelo trait.** O `TickvFile::compact`
+  inerente existia (live set + TKCK + rename atomico), mas o
+  `impl Storage for TickvFile` nao declarava `compact` — o mesmo modo de falha
+  do 1.6.1, agora do lado do BACKEND e nao do `Box`. `Sgdb::compact()` /
+  `curate op=compact` caia no default no-op e o volume TKLV so crescia.
+  Regra: **implementar o metodo inerente nao basta; o `impl Storage` precisa
+  declara-lo**, e o teste tem de passar pelo dispatch do trait
+  (`tickvfile_compact_through_box_shrinks_volume`).
+- **Sucesso so onde ha rewrite.** Novo `Storage::supports_compact()` (default
+  `false`; `true` em `FileStorage`/`TickvFile`, com forward no
+  `Box<dyn Storage>`). `curate op=compact` passou a devolver
+  `structuredContent {compacted, supported, backend}`; backend RAM/append-only
+  puro responde `{compacted:false, supported:false}` — ausencia declarada, nao
+  erro. O default do trait e o que impede a prosa de mentir.
+- **Drift de versao nos docs vivos:** `ROADMAP.md` (cabecalho e bloco v1.6.0
+  `PLANNED`), `docs/PLAN.md` (release line e fase 6 `nsgdb-hook`, prometida
+  para 1.6.0 e nunca entregue), `docs/implementation-status.md` (snapshot
+  1.5.11, matriz 448/464/378/223 e `no_std 364+2`), `docs/architecture/README.md`
+  (v1.5.0) e `docs/api.md` (v1.5.0).
+
+Reconciliacao do bloco v1.6.0 do ROADMAP com o codigo: `ResolutionRecord`
+(TMB2), `Sgdb::resolution_chain` e a validacao de dims em `MemoryDoc::try_encode`
+estao ENTREGUES; seguem abertos a auto-resolution (`Engine::create_resolution_record_if_concurrent`
+existe mas e `#[allow(dead_code)]`, sem call site), `include_resolution` em
+`changes_since` (nao existe) e o adaptive default com `embedding=` (continua
+opt-in).
+
+Estado verificado: crate/contrato **1.6.2**; lib **468/0**, p2p **484/0**,
+no_std **396/0**, multi_agent **21/0**, hot test **230/0**; bare-metal, clippy,
+`gen-mcp-surface.sh check` e `docs-version-gate.sh` limpos; conectores 5/5.
+
+**Licao de EOL (corrige a nota anterior):** `AGENTS.md` e CRLF como o resto do
+repo (1628/1628 linhas), NAO LF; e o repo NAO e uniformemente CRLF — `src/tickv.rs`
+esta em LF enquanto `src/storage.rs` esta em CRLF. Script de edicao deve
+detectar por arquivo/ancora (tentar CRLF e LF, exigir `count == 1`) em vez de
+assumir; e nunca cortar a ancora no meio de uma linha (uma ancora que parava em
+`// Pareado com a realidade do modo` falhou porque a linha continua com
+`: buffered = ...`).

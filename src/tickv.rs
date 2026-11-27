@@ -600,6 +600,15 @@ impl crate::storage::Storage for TickvFile {
                 .unwrap_or(self.append_off),
         )
     }
+    /// v1.6.2: o `impl Storage` NÃO declarava `compact`, então `Sgdb::compact()`
+    /// (`curate op=compact`) caía no default no-op do trait mesmo com o
+    /// `TickvFile::compact` inerente pronto — o volume TKLV só crescia.
+    fn compact(&mut self) -> Result<(), crate::storage::SgdbError> {
+        TickvFile::compact(self)
+    }
+    fn supports_compact(&self) -> bool {
+        true
+    }
     fn durability(&self) -> crate::storage::Durability {
         // Pareado com a realidade do modo: buffered = os records podem estar
         // só no buffer do handle até o próximo flush (checkpoint/sync).
@@ -1097,6 +1106,44 @@ mod tests {
             let mut s = TickvFile::open(&path).unwrap();
             assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn tickvfile_compact_through_box_shrinks_volume() {
+        // v1.6.2: prova pelo dispatch de TRAIT (`Box<dyn Storage>`, o caminho
+        // real do `Engine`) que `compact` chega ao live set e encolhe o volume;
+        // antes ele caía no default no-op e só o método inerente funcionava.
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_compact_box.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut s: Box<dyn Storage> = Box::new(TickvFile::open(&path).unwrap());
+            assert!(s.supports_compact(), "TickvFile deve declarar compactacao real");
+            for i in 0..100 {
+                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes())
+                    .unwrap();
+            }
+            for i in (0..100).step_by(2) {
+                s.delete(format!("k/{i:03}").as_bytes()).unwrap(); // 50 tombstones
+            }
+            let before = std::fs::metadata(&path).unwrap().len();
+            s.compact().unwrap();
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                after < before,
+                "compact via trait deveria encolher o volume ({after} !< {before})"
+            );
+            assert_eq!(s.get(b"k/001").unwrap(), Some(b"v1".to_vec()));
+            assert!(s.get(b"k/000").unwrap().is_none());
+        }
+        // O compact grava o TKCK como ULTIMO record -> reopen faz fast-mount.
+        let mut s = TickvFile::open(&path).unwrap();
+        assert_eq!(s.map.len(), 50);
+        assert_eq!(s.get(b"k/099").unwrap(), Some(b"v99".to_vec()));
+        assert!(s.get(b"k/000").unwrap().is_none());
         let _ = std::fs::remove_file(&path);
     }
 

@@ -672,7 +672,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// NÃºmero de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.6.1";
+const MCP_CONTRACT_VERSION: &str = "1.6.2";
 const BUILD_GIT: &str = env!("NEURAL_SGDB_BUILD_GIT");
 
 /// Lista pÃºblica: 5 tools. Os 40 nomes antigos continuam vÃ¡lidos em `tools/call`.
@@ -1025,7 +1025,7 @@ fn mcp_listed_tools() -> Value {
          }},
          "annotations":{"readOnlyHint":true}},
         {"name":"curate",
-         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
+         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db); v1.6.2: op=compact nomeia o backend e so diz compacted=true quando ha compactacao real (backend sem suporte responde compacted=false, supported=false) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
          "inputSchema":{"type":"object","properties":{
            "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since"]},
            "key":{"type":"string"},
@@ -3892,16 +3892,29 @@ fn main() {
                     "compact" => {
                         // v1.6.0 (friccao #10): `gc` remove docs mas NAO
                         // reescreve o append-log; o arquivo so encolhe com
-                        // compact(). Antes nao havia rota MCP para isso.
-                        match db.compact() {
-                            Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                        // compact(). v1.6.2: o resultado nomeia o BACKEND e so
+                        // afirma `compacted:true` quando ele compacta de fato —
+                        // backend RAM/append-only puro responde
+                        // `{compacted:false, supported:false}` (nada a reescrever,
+                        // nao e falha).
+                        let backend = db.backend();
+                        if !db.supports_compact() {
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":
                                 mcp_tool_result(
-                                    "storage compactado (live set reescrito; espaco morto liberado)",
-                                    json!({"compacted": true}),
-                                    false)})),
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":mcp_actionable_error(e)}],
-                                "isError":true,"structuredContent":mcp_error_data(&e)}})),
+                                    &format!("storage `{backend}` sem compactacao (nada a reescrever)"),
+                                    json!({"compacted": false, "supported": false, "backend": backend}),
+                                    false)}))
+                        } else {
+                            match db.compact() {
+                                Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(
+                                        &format!("storage `{backend}` compactado (live set reescrito; espaco morto liberado)"),
+                                        json!({"compacted": true, "supported": true, "backend": backend}),
+                                        false)})),
+                                Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":mcp_actionable_error(e)}],
+                                    "isError":true,"structuredContent":mcp_error_data(&e)}})),
+                            }
                         }
                     }
                     "gc" => {

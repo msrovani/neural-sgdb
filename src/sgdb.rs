@@ -929,6 +929,13 @@ impl Sgdb {
         self.engine.storage_compact()
     }
 
+    /// `true` sse o backend aberto compacta DE VERDADE (reescreve o live set).
+    /// Backends RAM/append-only puro devolvem `false` e `compact()` é no-op —
+    /// o `curate op=compact` reporta `compacted:false` em vez de fingir.
+    pub fn supports_compact(&self) -> bool {
+        self.engine.storage_supports_compact()
+    }
+
     /// Opens with a storage backend (`InMemory` for tests, `FileStorage`
     /// for file persistence, or your own `Storage` impl).
     /// Rebuilds ART/BQ from persisted docs — **propagates rebuild errors**

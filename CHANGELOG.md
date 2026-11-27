@@ -6,6 +6,29 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+## [1.6.2] — 2026-11-27 (fix: `compact` honesto no `TickvFile` + drift de docs)
+
+### Fixed
+
+- **`compact` no `TickvFile` era no-op pelo trait** (1.6.1): o `impl Storage`
+  nao declarava `compact`, entao `Sgdb::compact()`/`curate op=compact` caia no
+  default no-op do trait mesmo com o `TickvFile::compact` inerente pronto —
+  o volume TKLV nunca encolhia. O trait impl agora delega ao rewrite real
+  (live set + TKCK + rename atomico); o teste
+  `tickvfile_compact_through_box_shrinks_volume` prova pelo dispatch do trait.
+- **`curate op=compact` reporta o backend** em vez de afirmar sucesso sempre:
+  o trait ganhou `Storage::supports_compact()` (default `false`; `true` em
+  `FileStorage`/`TickvFile`, com forward pelo `Box<dyn Storage>`) e o retorno
+  passou a `structuredContent {compacted, supported, backend}`. Backend
+  RAM/append-only puro responde `{compacted:false, supported:false}` — nao e
+  falha, e ausencia declarada.
+- **Drift de versao nos docs vivos**: `ROADMAP.md`, `docs/PLAN.md`,
+  `docs/implementation-status.md` e `docs/architecture/README.md` ainda
+  anunciavam 1.5.x; o bloco v1.6.0 do ROADMAP foi reconciliado com o codigo
+  (ResolutionRecord/`resolution_chain`/validacao de dims entregues;
+  auto-resolution sem call site, `include_resolution` e adaptive default
+  seguem abertos).
+
 ## [1.6.1] — 2026-11-27 (fix: `curate op=compact` era placebo)
 
 ### Fixed

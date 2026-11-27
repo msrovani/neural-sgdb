@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.6.1)
+## Contrato atual (v1.6.2)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.6.1` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.6.2` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,7 +53,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.6.1`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.6.2`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -301,7 +301,7 @@ O host decide quando governar a memória. O core expõe operações explícitas;
 | `decay_importance(now, cfg)` | Diário (ou a cada 24h) | Curva Ebbinghaus. Preset conservador: `half_life_ms = 7*24*3600*1000`, `floor = 0.05`, `decay_state_at = 0.05`, `decay_confidence = true`. Ajuste por domínio. |
 | `consolidate_recurrences(cfg)` | Diário | L2 episódicos verbatim repetidos → L3 fato determinístico. Preset: `min_repeats = 3`, `min_len = 24`, `max_new = 16` (limita churn). |
 | `audit_checkpoint(now)` + `audit_verify()` | Por ciclo / antes de operações críticas | Anexa elo à hash-chain; `audit_verify()` deve retornar `chain_intact=true`. |
-| GC/compactação | Sob demanda ou por pressão | Use `curate op=compact` (reescreve o append-log) quando houver tombstones/órfãos acumulados. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
+| GC/compactação | Sob demanda ou por pressão | Use `curate op=compact` (reescreve o append-log) quando houver tombstones/órfãos acumulados. `FileStorage` e `TickvFile` reescrevem de verdade; backend sem compactação responde `structuredContent {compacted:false, supported:false}` — nunca finge. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
 
 Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 
@@ -311,7 +311,7 @@ Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 |---------|--------------|--------------|-------------|-------|
 | `InMemory` | Nenhuma | VOLATILE | N/A | Testes/prototipagem. Dados perdidos ao encerrar processo. |
 | `FileStorage` | Arquivo append-log (`.db`) | FLUSHED por padrão; `sync_durable()` para fsync | CRC recovery: truncar tail corrupto, last-wins por chave, skip tombstones. Rebuild de índices derivado no `open()`. | Compaction atômica disponível. Lazy handle após writes. |
-| `TickvFile` | Volume TKLV/TKCK byte-exact | FLUSHED por padrão; `sync_durable()` para fsync | Fast-mount via TKCK quando válido; fallback para `scan_volume`. Invalidação in-place antes de append. | OS-readable, checkpoint como último registro. |
+| `TickvFile` | Volume TKLV/TKCK byte-exact | FLUSHED por padrão; `sync_durable()` para fsync | Fast-mount via TKCK quando válido; fallback para `scan_volume`. Invalidação in-place antes de append. | OS-readable, checkpoint como último registro; `compact()` reescreve live set + TKCK (v1.6.2). |
 
 **Semântica de retenção:** `set_state`/`supersede`/`forget` são lógicas (side-tables). `delete` é físico (tombstone + limpeza de índices/side-tables). `expire_old` invalida por janela temporal. Decay marca estado `Decayed` abaixo do limiar (recall `active-only` ignora; histórico via `recall_historical`).
 
@@ -420,7 +420,7 @@ em voz alta (versionar o vetor e outra release). `create_only` + `expect_version
 juntos e `-32602`. O CAS e otimista contra o
 estado LOCAL do processo — nao ha lock entre processos.
 
-## Contrato de uso e limites (v1.6.1)
+## Contrato de uso e limites (v1.6.2)
 
 - **Dois canais de erro.** Pedido que nem pode ser executado (argumento
   obrigatorio faltando) responde erro JSON-RPC `-32602` (o cliente levanta);
@@ -446,7 +446,7 @@ estado LOCAL do processo — nao ha lock entre processos.
   silenciosa. De um DB por consumidor (ou um unico dono do arquivo).
 - **Manutencao.** `curate op=gc` remove docs mortos; `curate op=compact`
   reescreve o append-log e devolve o espaco ao disco (o arquivo so encolhe com
-  compact). Rode `compact` apos limpezas grandes.
+  compact). Rode `compact` apos limpezas grandes — o `structuredContent` diz `compacted`/`supported`/`backend`, entao `supported:false` significa que o backend nao tem live set a reescrever.
 
 ## Feed incremental: `curate op=changes_since` (v1.5.12)
 

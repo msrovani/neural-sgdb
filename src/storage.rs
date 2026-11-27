@@ -149,6 +149,11 @@ impl Storage for Box<dyn Storage> {
     fn compact(&mut self) -> Result<(), SgdbError> {
         (**self).compact()
     }
+    /// Fix 1.6.2: mesma armadilha do `compact` — sem o forward o MCP leria o
+    /// default `false` e reportaria "sem compactação" num backend que compacta.
+    fn supports_compact(&self) -> bool {
+        (**self).supports_compact()
+    }
     /// Idem para o batch opcional: o default faria um `put` por item e
     /// perderia o `write_all` único dos backends `Flushed`.
     fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
@@ -184,6 +189,14 @@ pub trait Storage: Send {
     /// `Sgdb::compact()` e por `curate op=compact` (v1.6.0).
     fn compact(&mut self) -> Result<(), SgdbError> {
         Ok(())
+    }
+
+    /// O backend tem compactação REAL? Default `false`: `compact()` acima é um
+    /// no-op (RAM / append-only puro não tem live set a reescrever) e o chamador
+    /// deve reportar isso em vez de afirmar que compactou. `FileStorage` e
+    /// `TickvFile` sobrescrevem com `true` (v1.6.2).
+    fn supports_compact(&self) -> bool {
+        false
     }
 
     /// Capacidade total do backend em BYTES (`None` = ilimitado / desconhecido).
@@ -670,6 +683,9 @@ impl Storage for FileStorage {
     fn compact(&mut self) -> Result<(), SgdbError> {
         FileStorage::compact(self)
     }
+    fn supports_compact(&self) -> bool {
+        true
+    }
     fn used_bytes(&self) -> Option<u64> {
         // Arquivo CRESCENTE: `capacity_bytes` é `None` (não tem teto) mas o
         // consumo é honesto — é o número que o operador precisa antes de
@@ -782,12 +798,16 @@ mod tests {
                 COMPACTS.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
+            fn supports_compact(&self) -> bool {
+                true
+            }
             fn put_many(&mut self, _items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
                 BATCHES.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         }
         let mut boxed: Box<dyn Storage> = Box::new(Spy);
+        assert!(boxed.supports_compact(), "Box engoliu supports_compact");
         boxed.compact().unwrap();
         boxed.put_many(&[(b"k" as &[u8], b"v" as &[u8])]).unwrap();
         assert_eq!(COMPACTS.load(Ordering::SeqCst), 1, "Box engoliu compact");
