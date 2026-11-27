@@ -663,6 +663,19 @@ impl crate::storage::Storage for TickvFile {
         }
         Ok(out)
     }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut crate::storage::VisitFn<'_>,
+    ) -> Result<(), crate::storage::SgdbError> {
+        let p = String::from_utf8_lossy(prefix).into_owned();
+        for (k, v) in self.map.iter() {
+            if k.starts_with(&p) {
+                visit(k.as_bytes(), v)?;
+            }
+        }
+        Ok(())
+    }
     fn delete(&mut self, key: &[u8]) -> Result<(), crate::storage::SgdbError> {
         let ks = String::from_utf8_lossy(key).into_owned();
         // #6: invalida o record vigente in-place antes do tombstone por append

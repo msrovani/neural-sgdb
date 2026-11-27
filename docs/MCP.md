@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.6.2)
+## Contrato atual (v1.7.0)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.6.2` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.7.0` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,7 +53,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.6.2`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.7.0`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -420,7 +420,38 @@ em voz alta (versionar o vetor e outra release). `create_only` + `expect_version
 juntos e `-32602`. O CAS e otimista contra o
 estado LOCAL do processo — nao ha lock entre processos.
 
-## Contrato de uso e limites (v1.6.2)
+## Foco/atencao (EXPERIMENTAL, v1.7.0)
+
+> **EXPERIMENTAL** — pode mudar ou sair em release minor. Contrato completo,
+> rubrica e criterio de remocao: `docs/attention-experimental.md`.
+
+| chamada | args | devolve |
+|---|---|---|
+| `remember` | `attention` (`critical|urgent|verify|watch`), `attention_ttl_ms?`, `attention_reason?` | aplica a cada key escrita; `ttl`/`reason` sem `attention` = erro |
+| `curate op=set_attention` | `key, class, ttl_ms?|due_at?, reason?, now?` | `{key, class, due_at, set_tick, reason, experimental:true}` |
+| `curate op=ack_attention` | `key, now?` | `{key, class, ack_tick, state:"acknowledged", experimental:true}` (idempotente) |
+| `curate op=attention` | `now?, class?, include_acknowledged?, limit?` | `{experimental:true, now, counts:{critical,urgent,verify,watch,overdue}, items:[...]}` |
+| `health view=attention` | `now?` | `{experimental:true, counts, oldest_overdue_key, oldest_overdue_ms}` |
+| `explain full=true` | — | ecoa `attention` quando existe |
+
+Ordem: `critical > urgent > verify > watch`, depois `due_at` asc (0 por
+ultimo), depois `key` asc. `state` e' **derivado** (`open|overdue|acknowledged`)
+— nao existe job de expiracao. **O `recall` NAO ordena nem filtra por atencao**
+(foco != relevancia): a ordem e' byte-identica com ou sem marcacao.
+
+## Resolucao e feed (v1.7.0)
+
+- Layout `sys/resolution/<memory_id>/<tick:016x>` (append-only; ordem
+  lexicografica = cronologica). Produtor no `put_inner` para **L4/L5** quando a
+  versao muda (L0-L3 fora: medido >5% no write — `docs/BENCHMARKS.md`).
+- `curate op=changes_since` ganha `include_resolution` (default `false`):
+  com `true`, `structuredContent.resolutions[]` =
+  `{key,tick,latest_tick,winner_version_id,lost_votes,reason}` no MESMO stream
+  por tick. Com `false` a resposta e' **byte-identica** a 1.6.2.
+- `recall` ganha `adaptive`/`adaptive_max_oversample` (default off) e ecoa
+  `{oversample_used, escalations, boundary_decisive}`.
+
+## Contrato de uso e limites (v1.7.0)
 
 - **Dois canais de erro.** Pedido que nem pode ser executado (argumento
   obrigatorio faltando) responde erro JSON-RPC `-32602` (o cliente levanta);

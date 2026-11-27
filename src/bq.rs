@@ -94,10 +94,26 @@ pub fn hamming_path() -> &'static str {
     hamming_dispatch::path_name()
 }
 
+/// v1.7.0 (P4): insercao no heap limitado — a MESMA politica do `top_k`.
+#[inline]
+fn push_bounded(heap: &mut alloc::collections::BinaryHeap<Cand>, k: usize, cand: Cand) {
+    if heap.len() < k {
+        heap.push(cand);
+    } else if let Some(worst) = heap.peek() {
+        if cand < *worst {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+}
+
 #[inline]
 pub fn hamming(a: &[u64], b: &[u64]) -> u32 {
     hamming_dispatch_fn(a, b)
 }
+
+/// Resultado de um top-k BQ: `(id, hamming)` em ordem `(dist, id)`.
+pub type BqHits = Vec<(u64, u32)>;
 
 pub struct BqFlatIndex {
     pub ids: Vec<u64>,
@@ -335,6 +351,54 @@ impl BqFlatIndex {
 
     pub fn top_k_f32(&self, query: &[f32], k: usize) -> Vec<(u64, u32)> {
         self.top_k(&quantize_f32(query), k)
+    }
+
+    /// v1.7.0 (P4): duas queries numa UNICA passada sobre o `flat`.
+    /// Equivale a `top_k(a,k)` + `top_k(b,k)` (mesmo conjunto e mesma ordem
+    /// `(dist, id)`) — pinado pelo teste diferencial abaixo.
+    pub fn top_k_pair(
+        &self,
+        a: &[u64],
+        b: &[u64],
+        k: usize,
+    ) -> (BqHits, BqHits) {
+        let w = self.words_per_vec;
+        if w == 0 || self.ids.is_empty() || k == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let k = k.min(self.ids.len());
+        if k >= self.ids.len() {
+            let mut sa: Vec<(u64, u32)> = Vec::with_capacity(self.ids.len());
+            let mut sb: Vec<(u64, u32)> = Vec::with_capacity(self.ids.len());
+            for (i, id) in self.ids.iter().enumerate() {
+                let start = i * w;
+                let vec = &self.flat[start..start + w];
+                sa.push((*id, hamming(a, vec)));
+                sb.push((*id, hamming(b, vec)));
+            }
+            for s in [&mut sa, &mut sb] {
+                s.sort_by(|x, y| x.1.cmp(&y.1).then(x.0.cmp(&y.0)));
+            }
+            (sa, sb)
+        } else {
+            let mut ha: alloc::collections::BinaryHeap<Cand> =
+                alloc::collections::BinaryHeap::with_capacity(k);
+            let mut hb: alloc::collections::BinaryHeap<Cand> =
+                alloc::collections::BinaryHeap::with_capacity(k);
+            for (i, id) in self.ids.iter().enumerate() {
+                let start = i * w;
+                let vec = &self.flat[start..start + w];
+                push_bounded(&mut ha, k, Cand { dist: hamming(a, vec), id: *id });
+                push_bounded(&mut hb, k, Cand { dist: hamming(b, vec), id: *id });
+            }
+            let conv = |h: alloc::collections::BinaryHeap<Cand>| {
+                h.into_sorted_vec()
+                    .into_iter()
+                    .map(|c| (c.id, c.dist))
+                    .collect::<Vec<_>>()
+            };
+            (conv(ha), conv(hb))
+        }
     }
 
     /// top-k com query re-centrada (#4) — alternativa ótima para queries com
@@ -616,5 +680,29 @@ mod tests {
         let full = idx.top_k(&q, 64); // k >= len → full sort
         let full_top: Vec<(u64, u32)> = full.into_iter().take(5).collect();
         assert_eq!(heap_top, full_top, "heap ≠ full sort no top-5");
+    }
+
+
+    /// v1.7.0 (P4): a passada unica devolve EXATAMENTE o mesmo que duas
+    /// chamadas separadas (conjunto, distancias e ordem `(dist, id)`).
+    #[test]
+    fn top_k_pair_matches_two_calls() {
+        let a: alloc::vec::Vec<f32> = (0..8).map(|d| (d % 5) as f32).collect();
+        let b: alloc::vec::Vec<f32> = (0..8).map(|d| ((d + 3) % 4) as f32).collect();
+        let qa = quantize_f32(&a);
+        let qb = quantize_f32(&b);
+        let mut ids = alloc::vec::Vec::new();
+        let mut flat = alloc::vec::Vec::new();
+        for i in 0..37u64 {
+            let v: alloc::vec::Vec<f32> = (0..8).map(|d| ((i * 7 + d) % 11) as f32).collect();
+            ids.push(i);
+            flat.extend(quantize_f32(&v));
+        }
+        let idx = BqFlatIndex { ids, flat, words_per_vec: qa.len() };
+        for k in [1usize, 5, 37, 64] {
+            let (pa, pb) = idx.top_k_pair(&qa, &qb, k);
+            assert_eq!(pa, idx.top_k(&qa, k), "pair a divergiu em k={k}");
+            assert_eq!(pb, idx.top_k(&qb, k), "pair b divergiu em k={k}");
+        }
     }
 }

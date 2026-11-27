@@ -9,8 +9,10 @@ The crate README is the entry point; this file is the plan behind it.
 
 ## Status
 
-- Release line: **v1.6.2** (crate `version` in `Cargo.toml`, MCP contract
-  `1.6.2`). `1.6.0` entregou as cinco fricções do uso real; `1.6.1` corrigiu o
+- Release line: **v1.7.0** (crate `version` in `Cargo.toml`, MCP contract
+  `1.7.0`). `1.7.0` entrega a cadeia de resolucao real, o foco/atencao
+  **EXPERIMENTAL** (`docs/attention-experimental.md`) e performance medida
+  (`docs/BENCHMARKS.md`). `1.6.0` entregou as cinco fricções do uso real; `1.6.1` corrigiu o
   `curate op=compact` placebo (forward no `Box<dyn Storage>`) e `1.6.2` fecha o
   `compact` honesto no `TickvFile` + o drift de versão nos docs vivos.
   `1.5.11` = feed incremental (`changes_since`) do plano de ideias copiadas
@@ -120,7 +122,7 @@ o sexto item vira **1.6.0**. Cinco fases em 1.5.7–1.5.11, a sexta em 1.6.0.
 | 3 | Escrita condicional (`expect_version`/`create_only`) | **1.5.9** | recusa `precondition_failed` com `expected` e `current`; nenhuma escrita parcial; mutação provada |
 | 4 | Feed incremental (`changes_since` + cursor) | **1.5.10** | upsert **e delete** visíveis; cursor estável e re-leitura sem repetição |
 | 5 | Retenção por tier + breadth | **1.5.11** | λ por camada com default bit-idêntico ao escalar; só executar se a fase 1 mostrar que aging importa |
-| 6 | Captura por hooks (`nsgdb-hook`) | **não entregue** (candidata a 1.7.0; 1.6.0 saiu sem ela) | hook grava → recall acha; orçamento de 200 ms; spool quando o DB está ocupado |
+| 6 | Captura por hooks (`nsgdb-hook`) | **1.8.0** (remarcada; 1.6.0/1.7.0 sairam sem ela) | hook grava → recall acha; orçamento de 200 ms; spool quando o DB está ocupado |
 
 **Fora de escopo, por decisão:** markdown como fonte da verdade (quebraria
 `no_std` e a paridade byte-exata; o princípio "índice derivado e reconstruível"

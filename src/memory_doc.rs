@@ -718,9 +718,14 @@ impl ResolutionRecord {
         })
     }
 
-    /// Returns the storage key for this resolution record.
+    /// Storage key do record: `sys/resolution/<memory_id>/<tick:016x>`.
+    ///
+    /// v1.7.0: a versao anterior (`sys/resolution/<memory_id>`, sem tick) so
+    /// cabia UM record por memoria — a "chain" append-only nunca existiu. O
+    /// tick em hex de largura fixa ordena a cadeia e respeita a regra de
+    /// non-prefix keys da ART.
     pub fn storage_key(&self, memory_id: &str) -> String {
-        alloc::format!("sys/resolution/{}", memory_id)
+        alloc::format!("sys/resolution/{}/{:016x}", memory_id, self.tick)
     }
 
     /// Returns the latest tick from a chain of resolution records.
@@ -2408,7 +2413,7 @@ mod v144_golden_tests {
     fn resolution_record_storage_key() {
         let rr = ResolutionRecord::new(100, "mem_abc", "ver_xyz", 0, "test");
         let key = rr.storage_key("my_memory_id");
-        assert_eq!(key, "sys/resolution/my_memory_id");
+        assert_eq!(key, "sys/resolution/my_memory_id/0000000000000064"); // tick 100, hex fixo
     }
 
     #[test]

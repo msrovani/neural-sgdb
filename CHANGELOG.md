@@ -6,6 +6,75 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-11-27 (resolucao real, foco/atencao EXPERIMENTAL, performance medida)
+
+### Added (EXPERIMENTAL)
+
+- **Foco/atencao (`curate op=set_attention|ack_attention|attention`,
+  `health(view=attention)`, `remember.attention*`)** — marcado **EXPERIMENTAL:
+  pode mudar ou sair em minor**. A classe vem da **consequencia para a proxima
+  acao**, nao da importancia do tema: `critical` (bloqueia/risco, sem prazo),
+  `urgent` (agir nesta sessao, 24h), `verify` (premissa a conferir, 72h),
+  `watch` (acompanhar, 7d). Side-table `sys/attention/<storage_key>` (codec
+  `ATN1`, 32B de header + reason <=512B), estado **derivado** de `now`/`due_at`/
+  `ack_tick` (`open|overdue|acknowledged`) — sem job de escrita. `ack` e
+  idempotente e preserva historico; `delete` limpa a side-table; `validate`
+  varre orfas; `explain(full=true)` ecoa o registro; `nsgdb://session`
+  publica `next_actions` com `op=attention` quando ha abertos.
+  **`recall` NAO ordena nem filtra por atencao** (foco != relevancia) — a
+  ordem e byte-identica; a side-table e local ao no (fora do `export_delta`).
+  Rubrica, contrato e criterios de graduacao/remocao em
+  `docs/attention-experimental.md`; instrumento em `examples/attention_eval.rs`
+  (PASS em 1.7.0: 5/5 classes, foco em 1 chamada vs 5 leituras ad-hoc, 0 stale
+  apos ack).
+- **`changes_since(include_resolution=true)`** — `structuredContent.resolutions[]`
+  (`key,tick,latest_tick,winner_version_id,lost_votes,reason`) no MESMO stream
+  por tick; `next_cursor` cobre docs e resolucoes. Default `false` = resposta
+  1.6.x **byte-identica** (a chave `resolutions` nem aparece).
+- **`recall(adaptive=true, adaptive_max_oversample=8)`** — recall adaptativo
+  exposto, com echo `{oversample_used, escalations, boundary_decisive}`.
+  Default **off**: escalar o pool muda a ORDEM dos hits. `recall(adaptive=true)`
+  exige embedding.
+- `examples/bench_hotpaths.rs` — bench de hot paths (write/recall/delete/
+  changes/open/compact + comparacoes P1/P4 no mesmo processo).
+
+### Changed
+
+- **Cadeia de resolucao de verdade.** O layout era `sys/resolution/<memory_id>`
+  (sem tick) e o produtor so gravava "se ausente" — no maximo UM record por
+  memoria, e `resolution_chain` varria a ART (onde records nunca entram):
+  devolvia vazio. Agora `sys/resolution/<memory_id>/<tick:016x>` (append-only,
+  ordem lexicografica = cronologica) e o **produtor roda no `put_inner`** quando
+  ja havia meta e a versao mudou.
+- **Escopo do produtor: L4/L5** (nao L0-L3). Medido em `bench_hotpaths`
+  (release): incluir L3 custava **+27..46%** no write L3 (0.013 -> 0.019 ms/op
+  em 10k) — acima do teto de 5% da release; pela regra do plano, a cadeia fica
+  no conhecimento vetorial (overwrite raro e significativo) e L0-L3 saem do
+  caminho quente. `persist_meta` passou a devolver `(prior, escrita)` para o
+  produtor nao pagar leituras extras.
+- **`Storage::scan_prefix_visit`** (default delega a `scan_prefix`; `InMemory`,
+  `FileStorage`, `SnapshotStorage` e `TickvFile` emprestam `(k,v)` do proprio
+  mapa). O `rebuild_indices_from_storage` deixou de clonar todos os docs:
+  varredura medida **7-13x** mais rapida (10k: 1.576 -> 0.121 ms) — ver
+  `docs/BENCHMARKS.md`.
+- **Rebuild:** um unico `clock.entries()` (antes dois) e sem temporarios no
+  `clock_index`.
+- **`LexicalIndex`** ganhou o reverso `doc -> termos`: `remove` e O(termos do
+  doc) em vez de O(vocabulario); indice restaurado de snapshot continua
+  correto (fallback com varredura). Goldens BM25 e `index_fingerprint`
+  intocados.
+- **BQ dual (ADC-lite)** passou a fazer as duas consultas numa **unica
+  passada** sobre o `flat` (`top_k_pair`), com teste diferencial contra
+  `top_k`+`top_k` (mesma ordem `(dist,id)`). Ganho medido modesto
+  (1.03-1.25x): o custo e dominado pelo hamming, nao pelo numero de passadas.
+- `recall_adaptive_default` deixou de passar `max_oversample=1` (nunca
+  escalava); o default do `recall` continua intocado.
+
+### Fixed
+
+- `resolution_chain` lia a ART; agora le a storage (`sys/resolution/`), a fonte
+  real dos records.
+
 ## [1.6.2] — 2026-11-27 (fix: `compact` honesto no `TickvFile` + drift de docs)
 
 ### Fixed

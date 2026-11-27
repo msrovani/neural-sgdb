@@ -193,6 +193,46 @@ enum RememberOneResult {
 /// v1.2.0 (a): write de UMA memoria a partir de params JSON - a MESMA logica
 /// do handler single, fatorada para o batch (`memories[]`) reusar sem
 /// duplicacao. Devolve o `RememberOutput` + se o path foi semantico.
+/// Relogio do host em ms (o core nunca le o relogio do sistema).
+fn host_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// v1.7.0 (EXPERIMENTAL): aplica `attention*` aos params de `remember`. A
+/// classe vem da CONSEQUENCIA para a proxima acao (nao da importancia do
+/// tema); sem `attention` nao marca nada — e `ttl_ms`/`reason` sem classe sao
+/// erro, nao silencio (anunciado == servido).
+fn apply_attention_from_params(
+    db: &mut Sgdb,
+    params: &Value,
+    out: &neural_sgdb::RememberOutcome,
+) -> Result<(), String> {
+    let Some(class_s) = params["attention"].as_str() else {
+        if params["attention_ttl_ms"].is_number() || params["attention_reason"].is_string() {
+            return Err("attention_ttl_ms/attention_reason exigem attention=<classe>".into());
+        }
+        return Ok(());
+    };
+    let class = neural_sgdb::AttentionClass::from_label(class_s)
+        .ok_or_else(|| format!("attention invalido (critical|urgent|verify|watch): {class_s}"))?;
+    let now = host_now();
+    let due_at = match params["attention_ttl_ms"].as_u64() {
+        Some(0) => 0,
+        Some(t) => now.saturating_add(t),
+        None => match class.default_ttl_ms() {
+            0 => 0,
+            d => now.saturating_add(d),
+        },
+    };
+    let reason = params["attention_reason"].as_str().unwrap_or("");
+    db.set_attention(&out.storage_key, class, due_at, reason)
+        .map_err(mcp_actionable_error)?;
+    Ok(())
+}
+
 fn remember_one(
     db: &mut Sgdb,
     params: &Value,
@@ -309,6 +349,7 @@ fn remember_one(
         let out = db
             .remember_operational(layer, &key, text, emb.as_deref(), opts)
             .map_err(mcp_actionable_error)?;
+        apply_attention_from_params(db, params, &out)?;
         return Ok(RememberOneResult::Written { out: Box::new(out), semantic });
     }
     let semantic = has_caller_embedding(params) || host.is_some();
@@ -324,6 +365,7 @@ fn remember_one(
         }
         return match db.remember_text_if_match(&key, text, expect_version, create_only, opts) {
             Ok(neural_sgdb::ConditionalWrite::Written(out)) => {
+                apply_attention_from_params(db, params, &out)?;
                 Ok(RememberOneResult::Written { out, semantic: false })
             }
             Ok(neural_sgdb::ConditionalWrite::Conflict { current_version }) => {
@@ -338,9 +380,9 @@ fn remember_one(
     } else {
         db.remember_text_with(&key, text, opts)
     };
-    written
-        .map(|out| RememberOneResult::Written { out: Box::new(out), semantic })
-        .map_err(mcp_actionable_error)
+    let out = written.map_err(mcp_actionable_error)?;
+    apply_attention_from_params(db, params, &out)?;
+    Ok(RememberOneResult::Written { out: Box::new(out), semantic })
 }
 
 /// #8 â€” parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
@@ -672,7 +714,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// NÃºmero de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.6.2";
+const MCP_CONTRACT_VERSION: &str = "1.7.0";
 const BUILD_GIT: &str = env!("NEURAL_SGDB_BUILD_GIT");
 
 /// Lista pÃºblica: 5 tools. Os 40 nomes antigos continuam vÃ¡lidos em `tools/call`.
@@ -983,7 +1025,10 @@ fn mcp_listed_tools() -> Value {
            "layer":{"type":"string","enum":["L0","L1","L2","L3","L4","L5","L6","L7"],"description":"v1.4.4: camada EXPLICITA, so com author=system (com author=agent e recusado - memoria cognitiva tem camada por tipo, ADR-0008). v1.5.0: L4/L5 exigem embedding= e gravam o texto no companion /L2/ (Hit.text/text_of)."},
            "expect_version":{"type":"string","description":"v1.5.9: escrita CONDICIONAL (CAS otimista) — grava so se a versao corrente da key for esta. Divergencia devolve written=false + conflict.current_version, sem escrever. Exclusivo com create_only; so no caminho textual (sem embedding)"},
            "create_only":{"type":"boolean","default":false,"description":"v1.5.9: grava so se a key NAO existe (nunca sobrescreve). Se existe, written=false + conflict.current_version. Exclusivo com expect_version; so no caminho textual (sem embedding)"},
-           "index_key":{"type":"boolean","default":false,"description":"v1.4.4 (ISSUE 12): indexa os tokens da KEY no lexical — busca pelo NOME da key acha o que o payload não contém. Default false = só payload."}
+           "index_key":{"type":"boolean","default":false,"description":"v1.4.4 (ISSUE 12): indexa os tokens da KEY no lexical — busca pelo NOME da key acha o que o payload não contém. Default false = só payload."},
+           "attention":{"type":"string","enum":["critical","urgent","verify","watch"],"description":"v1.7.0 EXPERIMENTAL (pode mudar ou sair em minor): marca FOCO nesta memoria. A classe vem da consequencia para a PROXIMA acao, nao da importancia do tema: critical=bloqueia/risco (sem prazo), urgent=agir nesta sessao (TTL 24h), verify=premissa a conferir antes de reutilizar (72h), watch=acompanhar (7d). Quem fecha e o host (curate op=ack_attention). Nao afeta recall."},
+           "attention_ttl_ms":{"type":"integer","minimum":0,"description":"v1.7.0 EXPERIMENTAL: prazo em ms a partir de agora (0 = sem prazo, so ack fecha). Exige attention=; default = TTL da classe."},
+           "attention_reason":{"type":"string","description":"v1.7.0 EXPERIMENTAL: por que isso precisa de foco (<=512 bytes). Exige attention=."}
          }},
          "annotations":{"destructiveHint":true,"idempotentHint":true}},
         {"name":"recall",
@@ -997,6 +1042,8 @@ fn mcp_listed_tools() -> Value {
            "max_payload_bytes":{"type":"integer","description":"v1.2.0: preview opt-in — corta o text de cada hit em N bytes (marca …). Default = full."},
            "embedding":{"type":"array","items":{"type":"number"}},
            "k":{"type":"integer","minimum":1,"maximum":20,"default":5},
+           "adaptive":{"type":"boolean","default":false,"description":"v1.7.0: recall ADAPTATIVO — escala o oversample (1->4->8->16) so quando a fronteira do top-k e ambigua. Exige embedding. Default off: o pool maior pode mudar a ORDEM dos hits. Echo em structuredContent.adaptive {oversample_used, escalations, boundary_decisive}."},
+           "adaptive_max_oversample":{"type":"integer","minimum":1,"default":8,"description":"v1.7.0: teto do degrau adaptativo (1 = desliga o escalonamento)"},
            "scope":{"type":"string"},
            "scope_user":{"type":"string"},
            "scope_agent":{"type":"string"},
@@ -1018,16 +1065,16 @@ fn mcp_listed_tools() -> Value {
         {"name":"health",
          "description":"Observabilidade. view=status (default): onboarding+doutrina+dims. view=validate: integridade. view=era: era_report ADR-0007. view=tensions: conflitos/superseded/unseen. view=staleness: TTL/Decay/contradicts/aging (read-only). view=index: index_fingerprint (orcaulo do estado derivado, ADR-0011) + custo de open (ADR-0009 §4) — opt-in, O(n log n). Chame cedo. Resource nsgdb://session.",
          "inputSchema":{"type":"object","properties":{
-           "view":{"type":"string","enum":["status","validate","era","tensions","staleness","index"],"default":"status"},
+           "view":{"type":"string","enum":["status","validate","era","tensions","staleness","index","attention"],"default":"status"},
            "now":{"type":"integer","description":"Relogio host p/ view=staleness (TTL/aging)"},
            "limit":{"type":"integer","description":"Max items em view=staleness"},
            "scope":{"type":"string","description":"Filtro de scope em view=staleness"}
          }},
          "annotations":{"readOnlyHint":true}},
         {"name":"curate",
-         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db); v1.6.2: op=compact nomeia o backend e so diz compacted=true quando ha compactacao real (backend sem suporte responde compacted=false, supported=false) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
+         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db); v1.6.2: op=compact nomeia o backend e so diz compacted=true quando ha compactacao real (backend sem suporte responde compacted=false, supported=false) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). v1.7.0 EXPERIMENTAL (pode mudar ou sair em minor): set_attention(key,class,ttl_ms|due_at,reason) marca foco; ack_attention(key,now) fecha (idempotente); attention(now,class?,include_acknowledged?,limit?) lista por urgencia com counts. Foco != relevancia: o recall NAO ordena por atencao. Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
          "inputSchema":{"type":"object","properties":{
-           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since"]},
+           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since","set_attention","ack_attention","attention"]},
            "key":{"type":"string"},
            "delta":{"type":"number"},
            "positive":{"type":"boolean"},
@@ -1036,6 +1083,11 @@ fn mcp_listed_tools() -> Value {
            "node_id":{"type":"integer"},
            "limit":{"type":"integer"},
            "open_only":{"type":"boolean","description":"v1.4.4 (op=conflicts): so conflitos ABERTOS (o host nao filtra mais em memoria)"},
+           "include_resolution":{"type":"boolean","default":false,"description":"v1.7.0 (op=changes_since): inclui `resolutions[]` (cadeia append-only: quem venceu o overwrite) no MESMO stream por tick. Default false = resposta 1.6.x identica."},
+           "class":{"type":"string","enum":["critical","urgent","verify","watch"],"description":"v1.7.0 EXPERIMENTAL: classe em op=set_attention / filtro em op=attention"},
+           "ttl_ms":{"type":"integer","minimum":0,"description":"v1.7.0 EXPERIMENTAL (op=set_attention): prazo relativo a now (0 = sem prazo). Sem ttl_ms/due_at vale o TTL default da classe."},
+           "due_at":{"type":"integer","description":"v1.7.0 EXPERIMENTAL (op=set_attention): prazo absoluto em ms (0 = sem prazo)"},
+           "include_acknowledged":{"type":"boolean","default":false,"description":"v1.7.0 EXPERIMENTAL (op=attention): inclui fechadas (state=acknowledged)"},
            "full":{"type":"boolean","description":"v1.4.4 (op=explain):proveniencia COMPLETA numa chamada (authority, clock, audit_refs, meta) p/ o consumidor justificar a resposta"},
            "reason":{"type":"string","description":"v1.4.4: motivo do forget_purge / audit_resolve (o digest do elo FORGET/RESOLVE e o hash deste texto)"},
            "since":{"type":"integer","description":"v1.4.4 (op=audit_trail|export_delta): cursor — elo/memoria a partir daqui. v1.5.11 (op=changes_since): tick do `next_cursor` da pagina anterior (0 = desde o inicio)"},
@@ -1698,6 +1750,22 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         .collect();
     // P1.2: `next_actions` da cold-start — o que fazer AGORA, dado o estado.
     let mut next_actions: Vec<Value> = Vec::new();
+    // v1.7.0 (EXPERIMENTAL): foco/atencao aberto e' a acao mais barata — 1
+    // chamada responde "o que olhar agora" em vez de N leituras ad-hoc.
+    let attn_now = host_now();
+    if let Ok(page) = db.list_attention(attn_now, None, false, 0) {
+        let open = page.counts.critical
+            + page.counts.urgent
+            + page.counts.verify
+            + page.counts.watch;
+        if open > 0 {
+            next_actions.push(json!({
+                "action": "curate",
+                "args": {"op": "attention", "now": attn_now},
+                "why": format!("{open} aberto(s), {} vencido(s)", page.counts.overdue)
+            }));
+        }
+    }
     if !scopes_to_probe.is_empty() {
         next_actions.push(json!({
             "action": "recall_scoped",
@@ -2855,7 +2923,7 @@ fn main() {
                                     (text, hits, route)
                                 }),
                         };
-                        let (result_text, hits, route) = match out {
+                        let (mut result_text, mut hits, route) = match out {
                             Ok(v) => v,
                             Err(e) => {
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":
@@ -2863,13 +2931,63 @@ fn main() {
                                 continue;
                             }
                         };
+                        // v1.7.0: recall ADAPTATIVO exposto por flag (default
+                        // off — escalar o pool muda a ORDEM; ver AdaptiveRecall).
+                        let adaptive_echo: Option<Value> = if args["adaptive"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        {
+                            let max_ov = args["adaptive_max_oversample"]
+                                .as_u64()
+                                .unwrap_or(8)
+                                .max(1) as usize;
+                            let scoped = args["scope"]
+                                .as_str()
+                                .or(args["scope_user"].as_str())
+                                .filter(|s| !s.is_empty());
+                            let ar = match scoped {
+                                Some(s) => db.recall_adaptive_scoped(&emb, k, max_ov, s),
+                                None => db.recall_adaptive(&emb, k, max_ov),
+                            };
+                            match ar {
+                                Ok(ar) => {
+                                    result_text = if args["format"].as_str() == Some("json") {
+                                        hits_json(&ar.hits)
+                                    } else if ar.hits.is_empty() {
+                                        "nenhum contexto recuperado".to_string()
+                                    } else {
+                                        ar.hits.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
+                                    };
+                                    hits = ar.hits;
+                                    Some(json!({
+                                        "oversample_used": ar.oversample_used,
+                                        "escalations": ar.escalations,
+                                        "boundary_decisive": ar.boundary_decisive,
+                                    }))
+                                }
+                                Err(e) => {
+                                    send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                        mcp_core_error_result(&e)}));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let recall = recall_route(
                             &mode,
                             route,
                             hits.len(),
                             scope_filter_echo("", &filter),
                         );
-                        let structured = json!({"context": result_text, "recall": recall});
+                        let structured = match &adaptive_echo {
+                            Some(echo) => json!({
+                                "context": result_text,
+                                "recall": recall,
+                                "adaptive": echo
+                            }),
+                            None => json!({"context": result_text, "recall": recall}),
+                        };
                         send(&json!({"jsonrpc":"2.0","id":id,"result":
                             mcp_tool_result(&result_text, structured, false)}));
                     }
@@ -3215,6 +3333,21 @@ fn main() {
                                     obj.insert("clock".into(), clock);
                                     obj.insert("audit_refs".into(), json!(refs));
                                     obj.insert("meta".into(), meta_view);
+                                    // v1.7.0 EXPERIMENTAL: full=true ecoa a marcacao de
+                                    // foco (side-table ATN1) — "por que olhar isso agora".
+                                    if let Ok(Some(att)) = db.attention_of(key) {
+                                        let now = host_now();
+                                        obj.insert("attention".into(), json!({
+                                            "experimental": true,
+                                            "class": att.class.as_str(),
+                                            "state": att.state_at(now).as_str(),
+                                            "set_tick": att.set_tick,
+                                            "due_at": att.due_at,
+                                            "due_in_ms": att.due_in_ms(now),
+                                            "ack_tick": att.ack_tick,
+                                            "reason": att.reason,
+                                        }));
+                                    }
                                 }
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":serde_json::to_string_pretty(&doc).unwrap_or_default()}],
@@ -3433,7 +3566,9 @@ fn main() {
                     "changes_since" => {
                         let since = args["since"].as_u64().unwrap_or(0);
                         let limit = args["limit"].as_u64().unwrap_or(100) as usize;
-                        match db.changes_since(since, limit) {
+                        let include_resolution =
+                            args["include_resolution"].as_bool().unwrap_or(false);
+                        match db.changes_since_with(since, limit, include_resolution) {
                             Ok(page) => {
                                 let items: Vec<Value> = page.changes.iter().map(|c| json!({
                                     "key": c.key, "tick": c.tick,
@@ -3444,13 +3579,31 @@ fn main() {
                                     "changes_since(since={since}): {} mudanca(s), next_cursor={}",
                                     items.len(), page.next_cursor
                                 );
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "content":[{"type":"text","text":text}], "isError":false,
-                                    "structuredContent": json!({
+                                // v1.7.0: `false` = mapa 1.6.x byte-identico (sem
+                                // a chave `resolutions`); `true` junta a cadeia no
+                                // MESMO stream por tick (o cursor cobre ambos).
+                                let structured = if include_resolution {
+                                    let resolutions: Vec<Value> = page.resolutions.iter().map(|r| json!({
+                                        "key": r.key, "tick": r.tick, "latest_tick": r.latest_tick,
+                                        "winner_version_id": r.winner_version_id,
+                                        "lost_votes": r.lost_votes, "reason": r.reason,
+                                    })).collect();
+                                    json!({
+                                        "changes": items,
+                                        "resolutions": resolutions,
+                                        "next_cursor": page.next_cursor,
+                                        "more": page.more
+                                    })
+                                } else {
+                                    json!({
                                         "changes": items,
                                         "next_cursor": page.next_cursor,
                                         "more": page.more
-                                    })}}));
+                                    })
+                                };
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":text}], "isError":false,
+                                    "structuredContent": structured}}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
@@ -3672,6 +3825,45 @@ fn main() {
                                 Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                             }
+                        } else if view == "attention" {
+                            // v1.7.0 EXPERIMENTAL: so contagens (barato, sem items).
+                            let now = args["now"].as_u64().unwrap_or_else(host_now);
+                            match db.list_attention(now, None, false, 200) {
+                                Ok(page) => {
+                                    let mut oldest_key: Option<String> = None;
+                                    let mut oldest_ms: u64 = 0;
+                                    for it in &page.items {
+                                        if it.record.state_at(now)
+                                            == neural_sgdb::AttentionState::Overdue
+                                        {
+                                            let over = now.saturating_sub(it.record.due_at);
+                                            if oldest_key.is_none() || over > oldest_ms {
+                                                oldest_ms = over;
+                                                oldest_key = Some(it.key.clone());
+                                            }
+                                        }
+                                    }
+                                    let payload = json!({
+                                        "experimental": true,
+                                        "view": "attention",
+                                        "now": now,
+                                        "counts": {
+                                            "critical": page.counts.critical,
+                                            "urgent": page.counts.urgent,
+                                            "verify": page.counts.verify,
+                                            "watch": page.counts.watch,
+                                            "overdue": page.counts.overdue,
+                                        },
+                                        "oldest_overdue_key": oldest_key,
+                                        "oldest_overdue_ms": oldest_ms,
+                                    });
+                                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                    send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                        mcp_tool_result(&text, payload, false)}));
+                                }
+                                Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                            }
                         } else {
                             let payload = health_payload(&mut db, &db_path, &embedder_effective);
                             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -3827,6 +4019,127 @@ fn main() {
                                 "content":[{"type":"text","text":format!("rollback para seq={seq}: {n} metadados restaurados (payloads intocados — ADD-only)")}],"isError":false}})),
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                        }
+                    }
+                    // v1.7.0 EXPERIMENTAL: foco/atencao. Side-table ATN1; o
+                    // core ARMAZENA e REPORTA, nao reordena recall (foco !=
+                    // relevancia). Quem fecha e o host (ack).
+                    "set_attention" => {
+                        let key = args["key"].as_str().unwrap_or("");
+                        let class_s = args["class"].as_str().unwrap_or("");
+                        let Some(class) = neural_sgdb::AttentionClass::from_label(class_s) else {
+                            let e = format!(
+                                "class invalida (critical|urgent|verify|watch): {class_s}"
+                            );
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            continue;
+                        };
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        let due_at = match args["ttl_ms"].as_u64() {
+                            Some(0) => 0,
+                            Some(t) => now.saturating_add(t),
+                            None => match args["due_at"].as_u64() {
+                                Some(d) => d,
+                                None => match class.default_ttl_ms() {
+                                    0 => 0,
+                                    d => now.saturating_add(d),
+                                },
+                            },
+                        };
+                        let reason = args["reason"].as_str().unwrap_or("");
+                        match db.set_attention(key, class, due_at, reason) {
+                            Ok(rec) => {
+                                let payload = json!({
+                                    "experimental": true,
+                                    "key": key, "class": rec.class.as_str(),
+                                    "due_at": rec.due_at, "set_tick": rec.set_tick,
+                                    "reason": rec.reason,
+                                });
+                                let text = format!(
+                                    "attention {key} -> {} (due_at={})",
+                                    rec.class.as_str(), rec.due_at
+                                );
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
+                        }
+                    }
+                    "ack_attention" => {
+                        let key = args["key"].as_str().unwrap_or("");
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        match db.ack_attention(key, now) {
+                            Ok(rec) => {
+                                let payload = json!({
+                                    "experimental": true,
+                                    "key": key, "class": rec.class.as_str(),
+                                    "ack_tick": rec.ack_tick, "state": "acknowledged",
+                                });
+                                let text = format!("attention {key} fechada (ack_tick={})", rec.ack_tick);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
+                        }
+                    }
+                    "attention" => {
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        let class = args["class"].as_str().and_then(neural_sgdb::AttentionClass::from_label);
+                        let include_acknowledged =
+                            args["include_acknowledged"].as_bool().unwrap_or(false);
+                        let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+                        match db.list_attention(now, class, include_acknowledged, limit) {
+                            Ok(page) => {
+                                let items: Vec<Value> = page.items.iter().map(|it| {
+                                    json!({
+                                        "key": it.key,
+                                        "class": it.record.class.as_str(),
+                                        "state": it.record.state_at(now).as_str(),
+                                        "set_tick": it.record.set_tick,
+                                        "due_at": it.record.due_at,
+                                        "due_in_ms": it.record.due_in_ms(now),
+                                        "ack_tick": it.record.ack_tick,
+                                        "reason": it.record.reason,
+                                    })
+                                }).collect();
+                                let payload = json!({
+                                    "experimental": true,
+                                    "now": now,
+                                    "counts": {
+                                        "critical": page.counts.critical,
+                                        "urgent": page.counts.urgent,
+                                        "verify": page.counts.verify,
+                                        "watch": page.counts.watch,
+                                        "overdue": page.counts.overdue,
+                                    },
+                                    "items": items,
+                                });
+                                let text = format!(
+                                    "attention: {} aberto(s), {} vencido(s) — critical>urgent>verify>watch, depois due_at",
+                                    page.counts.critical + page.counts.urgent + page.counts.verify + page.counts.watch,
+                                    page.counts.overdue
+                                );
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
                         }
                     }
                     "set_ttl" => {
@@ -4829,5 +5142,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(demo_host, "hybrid");
+    }
+
+    /// v1.7.0 — anunciado == servido: o schema e o `expand_tool` concordam com
+    /// o que o handler faz. Sem isto a feature existe na lib e e' invisivel
+    /// (ou pior: anunciada e nao servida).
+    #[test]
+    fn v170_surface_announces_attention_resolution_and_adaptive() {
+        let tools = mcp_listed_tools();
+        let by_name = |n: &str| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == n)
+                .unwrap_or_else(|| panic!("tool {n} ausente"))
+        };
+        let enum_of = |t: &serde_json::Value, path: &str| -> Vec<String> {
+            let mut v = t.clone();
+            for seg in path.split('.') {
+                v = v[seg].clone();
+            }
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect()
+        };
+        let curate = by_name("curate");
+        let ops = enum_of(&curate, "inputSchema.properties.op.enum");
+        for op in ["set_attention", "ack_attention", "attention"] {
+            assert!(ops.iter().any(|o| o == op), "curate nao anuncia {op}: {ops:?}");
+            // o dispatcher de `curate` casa pelo NOME da op (expand_tool ->
+            // arm); anunciar no enum e remapear para outra tool seria o bug.
+            assert_eq!(
+                expand_tool("curate", &serde_json::json!({"op": op})),
+                op,
+                "{op} anunciada mas nao roteada"
+            );
+        }
+        let props = &curate["inputSchema"]["properties"];
+        assert!(props["include_resolution"].is_object(), "include_resolution ausente");
+        assert!(props["class"].is_object());
+        assert!(props["include_acknowledged"].is_object());
+
+        let health_views = enum_of(by_name("health"), "inputSchema.properties.view.enum");
+        assert!(health_views.iter().any(|v| v == "attention"), "{health_views:?}");
+
+        let rem = &by_name("remember")["inputSchema"]["properties"];
+        assert!(rem["attention"].is_object());
+        assert!(rem["attention_ttl_ms"].is_object());
+        assert!(rem["attention_reason"].is_object());
+
+        let rcl = &by_name("recall")["inputSchema"]["properties"];
+        assert!(rcl["adaptive"].is_object());
+        assert!(rcl["adaptive_max_oversample"].is_object());
+
+        // servido de ponta a ponta no core (mesma semantica do handler)
+        use neural_sgdb::attention::AttentionClass;
+        let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
+        let out = db
+            .remember_text_with("att/a", "checar o patch", neural_sgdb::RememberOptions::default())
+            .unwrap();
+        db.set_attention(&out.storage_key, AttentionClass::Verify, 1_000, "teste")
+            .unwrap();
+        let page = db.list_attention(500, None, false, 10).unwrap();
+        assert_eq!(page.counts.verify, 1);
+        assert_eq!(page.items.len(), 1);
+        let acked = db.ack_attention(&out.storage_key, 600).unwrap();
+        assert_eq!(acked.ack_tick, 600);
+        assert_eq!(db.list_attention(600, None, false, 10).unwrap().items.len(), 0);
     }
 }

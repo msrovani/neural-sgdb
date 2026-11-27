@@ -111,6 +111,8 @@ pub enum Durability {
 /// Resultado de `scan_prefix`: pares (key, val) em ordem lexicográfica.
 /// Alias evita `type_complexity` no trait público (API estável).
 pub type ScanResult = Vec<(Vec<u8>, Vec<u8>)>;
+/// Visitante de varredura sem materializar (v1.7.0).
+pub type VisitFn<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), SgdbError> + 'a;
 
 /// v1.2.1: forward impl p/ `Box<dyn Storage>` — hosts que escolhem o backend
 /// em runtime (ex.: MCP server com TickvFile buffered opt-in) passam o box
@@ -127,6 +129,13 @@ impl Storage for Box<dyn Storage> {
     }
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<ScanResult, SgdbError> {
         (**self).scan_prefix(prefix)
+    }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut VisitFn<'_>,
+    ) -> Result<(), SgdbError> {
+        (**self).scan_prefix_visit(prefix, visit)
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
         (**self).delete(key)
@@ -166,6 +175,22 @@ pub trait Storage: Send {
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError>;
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SgdbError>;
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<ScanResult, SgdbError>;
+
+    /// Varredura SEM materializar: visita `(key, value)` EMPRESTADOS.
+    ///
+    /// v1.7.0 (open): o default conservador delega a `scan_prefix` (copia),
+    /// backends que conseguem emprestar do proprio mapa sobrescrevem — o
+    /// `rebuild_indices_from_storage` deixa de clonar TODOS os docs.
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut VisitFn<'_>,
+    ) -> Result<(), SgdbError> {
+        for (k, v) in self.scan_prefix(prefix)? {
+            visit(&k, &v)?;
+        }
+        Ok(())
+    }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError>;
 
     /// Nível de durabilidade garantido pelo `put` deste backend.
@@ -321,6 +346,18 @@ impl Storage for SnapshotStorage {
         }
         Ok(out)
     }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut VisitFn<'_>,
+    ) -> Result<(), SgdbError> {
+        for (k, v) in self.map.iter() {
+            if k.starts_with(prefix) {
+                visit(k, v)?;
+            }
+        }
+        Ok(())
+    }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
         self.map.remove(key);
         Ok(())
@@ -360,6 +397,18 @@ impl Storage for InMemory {
             }
         }
         Ok(out)
+    }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut VisitFn<'_>,
+    ) -> Result<(), SgdbError> {
+        for (k, v) in self.map.iter() {
+            if k.starts_with(prefix) {
+                visit(k, v)?;
+            }
+        }
+        Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
         self.map.remove(key);
@@ -736,6 +785,18 @@ impl Storage for FileStorage {
             }
         }
         Ok(out)
+    }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut VisitFn<'_>,
+    ) -> Result<(), SgdbError> {
+        for (k, v) in self.map.iter() {
+            if k.starts_with(prefix) {
+                visit(k, v)?;
+            }
+        }
+        Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
         self.append(key, &[])?;

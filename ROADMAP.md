@@ -345,6 +345,36 @@ NoProto-inspired do NMD1 (`src/memory_doc.rs`), ART de Leis 2013
 - **No prefix keys in the ART** — rejected at the API boundary (ADR-0005).
 - **No Chrome Web Store / browser auto-capture as product** — `extension/`
   is parked (stub). Agents speak MCP; the core does not scrape tabs.
+## v1.7.0 — Resolucao real, foco/atencao (EXPERIMENTAL) e performance medida (SHIPPED 2026-11-27)
+
+✅ **Cadeia de resolucao de verdade**
+   - Layout `sys/resolution/<memory_id>/<tick:016x>` (append-only, ordem
+     lexicografica = cronologica); `storage_key()` inclui o tick
+   - Produtor no `put_inner` (**L4/L5**; L0-L3 fora por medicao >5% no write)
+   - `changes_since(include_resolution=true)` -> `resolutions[]` no MESMO
+     stream por tick; default byte-identico a 1.6.2
+   - `resolution_chain` le a storage (antes varria a ART e devolvia vazio)
+
+✅ **Foco/atencao — EXPERIMENTAL**
+   - `curate op=set_attention|ack_attention|attention`, `health(view=attention)`,
+     `remember.attention*`, side-table `ATN1`, estado derivado
+   - Teste pina: **recall nao muda de ordem** ao marcar
+   - Rubrica + eval + criterio de graduacao/remocao:
+     `docs/attention-experimental.md`, `examples/attention_eval.rs`
+
+✅ **Performance medida** (`examples/bench_hotpaths.rs`, `docs/BENCHMARKS.md`)
+   - P1 `Storage::scan_prefix_visit`: varredura do rebuild 7-13x
+   - P2 rebuild: um `clock.entries()`, sem temporarios
+   - P3 `LexicalIndex` reverso `doc->termos` (remove O(termos))
+   - P4 BQ dual numa passada (`top_k_pair`) — ganho modesto, reportado
+   - P5 IDX2: **nao flipado** (sem evidencia >=2x) — resultado negativo
+
+✅ **Recall adaptativo exposto** (`adaptive=true`, `adaptive_max_oversample`,
+   echo `oversample_used/escalations/boundary_decisive`; default off)
+
+🔜 **1.8.0**: `nsgdb-hook` (fase 6), delete replicado, transporte autenticado,
+   P4 com corpus real, graduacao da atencao (promover ou remover com numero)
+
 ## v1.6.0 — Append-Evolution & Chain-of-Truth Release (SHIPPED 2026-11-24)
 
 ✅ **ResolutionRecord struct with TMB2 encode/decode — Phase 4 innovation**

@@ -38,6 +38,10 @@ pub fn tokenize_for_rerank(text: &str) -> Vec<String> {
 pub struct LexicalIndex {
     postings: BTreeMap<String, BTreeMap<String, u32>>,
     doc_len: BTreeMap<String, u32>,
+    /// v1.7.0 (P3): doc -> termos UNICOS que ele publicou. O `remove` deixa
+    /// de varrer o vocabulario inteiro (O(termos do doc) em vez de O(V)).
+    /// Nao entra no fingerprint: e' derivavel das postings.
+    terms_of: BTreeMap<String, Vec<String>>,
     n_docs: u32,
 }
 
@@ -63,6 +67,8 @@ impl LexicalIndex {
         for t in &toks {
             *tf.entry(t.clone()).or_insert(0) += 1;
         }
+        let terms: Vec<String> = tf.keys().cloned().collect();
+        self.terms_of.insert(String::from(key), terms);
         for (t, f) in tf {
             self.postings.entry(t).or_default().insert(String::from(key), f);
         }
@@ -76,16 +82,33 @@ impl LexicalIndex {
         };
         // recontagem simples: subtrai o doc removido (n_docs >= 1 garantido)
         self.n_docs = self.n_docs.saturating_sub(1);
-        // remove o key de todos os postings (varredura — rebuild é o comum)
-        let mut empty = Vec::new();
-        for (term, plist) in self.postings.iter_mut() {
-            plist.remove(key);
-            if plist.is_empty() {
-                empty.push(term.clone());
+        match self.terms_of.remove(key) {
+            // caminho normal (add/rebuild): so os termos DESTE doc
+            Some(terms) => {
+                for t in terms {
+                    if let Some(plist) = self.postings.get_mut(&t) {
+                        plist.remove(key);
+                        if plist.is_empty() {
+                            self.postings.remove(&t);
+                        }
+                    }
+                }
             }
-        }
-        for t in empty {
-            self.postings.remove(&t);
+            // indice restaurado de snapshot (IDX1): sem o reverso, varre — e
+            // reconstroi o reverso a partir do que este doc publicou.
+            None => {
+                let mut terms = Vec::new();
+                for (term, plist) in self.postings.iter_mut() {
+                    if plist.remove(key).is_some() {
+                        terms.push(term.clone());
+                    }
+                }
+                for t in terms {
+                    if self.postings.get(&t).map(|p| p.is_empty()).unwrap_or(false) {
+                        self.postings.remove(&t);
+                    }
+                }
+            }
         }
         let _ = n;
     }
@@ -266,5 +289,34 @@ mod tests {
         }
         // b e d nao casam termo nenhum: BM25 exige match, nao cortesia.
         assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    /// v1.7.0 (P3): o reverso doc->termos nao pode mudar o estado observavel.
+    #[test]
+    fn reverse_index_remove_matches_full_rebuild() {
+        use alloc::vec;
+        let docs = [
+            ("md/L2/a", "rust memory database agent recall"),
+            ("md/L2/b", "python web framework routing"),
+            ("md/L2/c", "rust agent memory recall recall"),
+        ];
+        let mut idx = LexicalIndex::new();
+        for (k, t) in docs {
+            idx.add(k, t);
+        }
+        idx.remove("md/L2/c");
+        let mut rebuilt = LexicalIndex::new();
+        rebuilt.add("md/L2/a", docs[0].1);
+        rebuilt.add("md/L2/b", docs[1].1);
+        assert_eq!(idx.len(), rebuilt.len());
+        assert_eq!(idx.snapshot_postings(), rebuilt.snapshot_postings());
+        assert_eq!(idx.snapshot_doc_len(), rebuilt.snapshot_doc_len());
+        assert_eq!(idx.fp_mix_into(0), rebuilt.fp_mix_into(0));
+        // upsert continua sem duplicar tf
+        idx.add("md/L2/a", "rust memory database agent recall");
+        assert_eq!(idx.len(), 2);
+        let got = idx.search("recall", 2);
+        assert!(got.iter().all(|(k, _, _)| k != "md/L2/c"), "{got:?}");
+        let _ = vec![0u8];
     }
 }

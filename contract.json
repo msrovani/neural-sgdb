@@ -1,5 +1,5 @@
 {
-  "mcp_contract_version": "1.6.2",
+  "mcp_contract_version": "1.7.0",
   "tools": [
     "remember",
     "recall",

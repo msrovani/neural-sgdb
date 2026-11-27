@@ -431,7 +431,40 @@ impl AiosDatabaseEngine {
             self.storage.put(sk.as_bytes(), &blob)?;
         }
 
-        self.persist_meta(&sk, &doc, tick_local)?;
+        // `persist_meta` ja le a meta existente: devolve (prior, escrita) para
+        // o produtor de resolucao NAO pagar leituras extras no caminho quente.
+        let (prior_meta, new_meta) = self.persist_meta(&sk, &doc, tick_local)?;
+        // v1.7.0 (chain-of-truth): overwrite de CONHECIMENTO registra a
+        // resolucao numa cadeia append-only.
+        //
+        // MEDIDO (bench_hotpaths, release): incluir L3 custava +27..46% no
+        // write L3 (0.013 -> 0.019 ms/op em 10k) — acima do teto de 5% da
+        // release. Pela regra do plano ("se >5%, restringir"), a cadeia fica
+        // em L4/L5 (conhecimento vetorial, overwrite raro e significativo);
+        // L0-L3 saem do caminho quente. Ver docs/BENCHMARKS.md.
+        if matches!(
+            doc.layer,
+            MemoryLayer::L4Semantic | MemoryLayer::L5Procedural
+        ) {
+            if let Some(prior) = prior_meta {
+                if prior.version_id != new_meta.version_id {
+                    let tick = doc.clock.counter_of(self.node_id);
+                    let reason = alloc::format!(
+                        "overwrite of {sk}: version {} supersedes {}",
+                        new_meta.version_id, prior.version_id
+                    );
+                    let rec = crate::memory_doc::ResolutionRecord::new(
+                        tick,
+                        &new_meta.memory_id,
+                        &new_meta.version_id,
+                        1,
+                        &reason,
+                    );
+                    let rk = rec.storage_key(&new_meta.memory_id);
+                    self.storage.put(rk.as_bytes(), &rec.encode())?;
+                }
+            }
+        }
         self.index_doc(id, &doc, &sk);
         self.puts += 1;
         Ok(id)
@@ -452,11 +485,14 @@ impl AiosDatabaseEngine {
         sk: &str,
         doc: &MemoryDoc,
         bump_version: bool,
-    ) -> Result<(), SgdbError> {
+    ) -> Result<(Option<MemoryMeta>, MemoryMeta), SgdbError> {
         let existing = match self.storage.get(&meta_key(sk)) {
             Ok(Some(b)) => MemoryMeta::decode(&b).ok(),
             _ => None,
         };
+        // v1.7.0: a meta anterior viaja para o produtor de resolucao — uma
+        // leitura so, no mesmo lugar que ja lia.
+        let prior_meta = existing.clone();
         let tick = doc.clock.counter_of(self.node_id);
         let mut m = match (existing, doc.meta.clone()) {
             (Some(e), d) if bump_version => {
@@ -530,7 +566,7 @@ impl AiosDatabaseEngine {
             .put(&version_key(&vid), &encode_version_entry(sk, &m))?;
         self.storage.put(&meta_key(sk), &m.encode())?;
         self.reindex_entities(sk, &m);
-        Ok(())
+        Ok((prior_meta, m))
     }
 
     /// Re-indexa as entidades de `sk` no `entity_index` (derivado da meta —
@@ -902,13 +938,15 @@ fn create_resolution_record_if_concurrent(
         // vínculo versão CRDT ↔ doc: para cada (nó, contador) do relógio.
         // O REVERSO (sk → entries) é preenchido junto — delete O(1).
         let entries = doc.clock.entries();
-        self.sk_clocks.insert(String::from(sk), entries.clone());
-        for (n, c) in entries {
+        // v1.7.0 (open): uma alocacao, nao duas — `entries` vai direto para o
+        // reverso depois de alimentar o `clock_index`.
+        for &(n, c) in &entries {
             let e = self.clock_index.entry((n, c)).or_default();
             if !e.iter().any(|k| k == sk) {
                 e.push(String::from(sk));
             }
         }
+        self.sk_clocks.insert(String::from(sk), entries);
         // path lexical (#7): textos L2/L3 alimentam o índice BM25-style
         match doc.layer {
             MemoryLayer::L2EpisodicShort | MemoryLayer::L3EpisodicLong => {
@@ -987,23 +1025,33 @@ fn create_resolution_record_if_concurrent(
                 }
             }
         }
-        let keys = self.storage.scan_prefix(b"md/")?;
-        for (sk_bytes, bytes) in keys {
-            let sk = String::from_utf8_lossy(&sk_bytes).into_owned();
+        // v1.7.0 (open P1): varredura por VISITA — o backend empresta `(k, v)`
+        // do proprio mapa e o decode acontece sem clonar todos os docs. O
+        // storage sai por `mem::replace` so durante a varredura porque o
+        // closure precisa de `&mut self` para indexar; InMemory e placeholder.
+        let mut storage = core::mem::replace(
+            &mut self.storage,
+            Box::new(crate::storage::InMemory::new()),
+        );
+        let scan = storage.scan_prefix_visit(b"md/", &mut |sk_bytes, bytes| {
+            let sk = String::from_utf8_lossy(sk_bytes).into_owned();
             if self.ram_l0l1.contains_key(&sk) {
-                continue;
+                return Ok(());
             }
-            if let Ok(doc) = MemoryDoc::decode(&bytes) {
+            if let Ok(doc) = MemoryDoc::decode(bytes) {
                 let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 self.index_doc(id, &doc, &sk);
                 n += 1;
-                // watermark: contador próprio nos docs (72B fixos)
+                // watermark: contador proprio nos docs (72B fixos)
                 let own = doc.clock.counter_of(self.node_id);
                 if own > self.own_clock_watermark {
                     self.own_clock_watermark = own;
                 }
             }
-        }
+            Ok(())
+        });
+        self.storage = storage;
+        scan?;
         // watermark também cobre o overflow (metas `sys/meta/`): um contador
         // próprio além do 8º nó não sobrevive no NMD1, mas persiste na meta
         let meta_keys = self.storage.scan_prefix(b"sys/meta/")?;
@@ -1622,11 +1670,16 @@ fn create_resolution_record_if_concurrent(
     /// o chamador trunca ao orçamento `cand` (rescore FP32 decide o ranking
     /// final). Sem média para a dim → só o path legado (zero regressão).
     pub fn bq_top_k_f32_dual(&self, query: &[f32], k: usize) -> Vec<(u64, u32)> {
-        let plain = self.bq_top_k_f32(query, k);
         let Some(mean) = self.corpus_mean(query.len()) else {
-            return plain;
+            return self.bq_top_k_f32(query, k);
         };
-        let centered = self.bq.top_k_f32_minus_mean(query, &mean, k);
+        // v1.7.0 (P4): UMA varredura do flat para as duas consultas (antes:
+        // duas). Empate e ordem final intocados — teste diferencial em bq.rs.
+        let (plain, centered) = self.bq.top_k_pair(
+            &crate::bq::quantize_f32(query),
+            &crate::bq::quantize_f32_minus_mean(query, &mean),
+            k,
+        );
         if centered.is_empty() {
             return plain;
         }

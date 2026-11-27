@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.6.2 (agentic MCP contract 1.6.2, hot test 230/0):** Vocabulário ÚNICO
+**Shipped crate is 1.7.0 (agentic MCP contract 1.7.0):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **230/0**. Lib tests **468 / 484 / 396** (+ **21** de integração
+`nsgdb://session`. Hot test **230/0**. Lib tests **478 / 494 / 406** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1157,7 +1157,7 @@ Apache-2.0**. OS interop via byte-identical NMD1 and TKLV formats.
    rustdoc + goldens + wire_fuzz + target no_std + conectores + host crates +
    hot test, imprime o resumo de **todas** as quebras (não para na primeira) e
    sai != 0 se qualquer uma falhar. `SKIP_HOT=1` pula o hot test (o lento).
-   Matriz atual: **468** default, **484** `--features p2p`, **396**
+   Matriz atual: **478** default, **494** `--features p2p`, **406**
    `--no-default-features`, **21** integração, **4** goldens, hot test
    **230/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
    repo não é rustfmt-clean).
@@ -1227,8 +1227,8 @@ hash, not a semantic model). Restart opencode after changing the config.
 ## Running tests
 
 ```bash
-cargo test                                 # 468+2 tests (InMemory/FileStorage/TickvFile)
-cargo test --features p2p                  # 484 (includes CRDT sync + mesh harness)
+cargo test                                 # 478+2 tests (InMemory/FileStorage/TickvFile)
+cargo test --features p2p                  # 494 (includes CRDT sync + mesh harness)
 cargo test --no-default-features           # 396+2 (no_std core, host test harness)
 cargo check --no-default-features --target x86_64-unknown-none   # no_std gate
 cargo clippy --all-targets --all-features -- -D warnings          # lint gate (P0-5)
@@ -1627,6 +1627,24 @@ nao prosa`) e o `## Running tests` tambem carregavam a matriz antiga
 
 Nao muda codigo nem formato: so prosa. `docs-version-gate.sh` verde e
 `git diff --check` limpo depois da correcao.
+## Release 1.7.0 — resolucao real + foco/atencao EXPERIMENTAL + performance (2026-11-27)
+
+- Cadeia de resolucao: `sys/resolution/<memory_id>/<tick:016x>`, produtor no
+  `put_inner` para **L4/L5** (L0-L3 fora por medicao >5%; ver
+  `docs/BENCHMARKS.md`), `changes_since_with(since, limit, include_resolution)`,
+  `ChangePage.resolutions[]` (default vazio; `ChangeEntry` intacto).
+- Atencao **EXPERIMENTAL** (`src/attention.rs`, `ATN1`): `set/ack/attention_of/
+  list_attention`, `delete`/`forget_purge` limpam a side-table, `validate`
+  varre orfas, `explain` ecoa, `session.next_actions` sugere `op=attention`.
+  **`recall` NAO ordena por atencao** (teste pina). Contrato/rubrica:
+  `docs/attention-experimental.md`; instrumento: `examples/attention_eval.rs`.
+- Performance: `scan_prefix_visit` (P1), rebuild com um `entries()` (P2),
+  lexical com reverso (P3), BQ `top_k_pair` (P4). Bench:
+  `cargo run --release --example bench_hotpaths` (`BENCH_N=...`).
+- Gate da release: rodar `bash scripts/gen-mcp-surface.sh gen` e
+  `bash scripts/gate-all.sh gen|check`; a matriz em `docs/generated/` e' a
+  fonte dos numeros citados em prosa.
+
 ## Release 1.6.2 — `compact` honesto no TickvFile + drift de docs (2026-11-27)
 
 Release de correcao que fecha a linha 1.6.x como estavel. Dois achados de

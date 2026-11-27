@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-11-27, v1.6.2).** Capability matrix vs the shipped
+> **Current snapshot (2026-11-27, v1.7.0).** Capability matrix vs the shipped
 > codebase. For the public contract see [`docs/api.md`](api.md); for architecture
 > narrative see [`docs/architecture/README.md`](architecture/README.md).
 > v1.4.3 = DX release (P0.1 semantic-on with a real embedder; P0.3 structured
@@ -28,9 +28,9 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Default tests | `cargo test --lib` | **468** (+2 doc-tests) |
-| P2P tests | `cargo test --features p2p --lib` | **484** |
-| no_std tests | `cargo test --no-default-features --lib` | **396** |
+| Default tests | `cargo test --lib` | **478** (+2 doc-tests) |
+| P2P tests | `cargo test --features p2p --lib` | **494** |
+| no_std tests | `cargo test --no-default-features --lib` | **406** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
 | Hot test (MCP) | `cargo run --release --example mcp_client` | **230/0 exit 0** |
@@ -188,7 +188,11 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.6.2**.
+MCP contract corrente = **1.7.0**.
+> v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
+> `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
+> `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
+> performance medida (`docs/BENCHMARKS.md`).
 
 ### Host connectors
 `connectors/` is host-side (not crate SemVer). Hermes `MemoryProvider` is
@@ -221,11 +225,13 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | CRDT/replicação | `export_delta`, `MemoryRecord` (MDR1) | `merge_remote`, `CrdtMemorySync`, `MemoryDelta` | mesh essay (3 nós, falhas) + byte-identical + dup record-level | Doc 04, §7 limites | IMPLEMENTED c/ limites |
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
-| Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait desde 1.6.2 (`supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.6.2) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **230/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
-| `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **396+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
+| Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.7.0) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **230/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **406+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |
+| Cadeia de resolucao | `sys/resolution/<id>/<tick>`, `changes_since(include_resolution)` | `ResolutionRecord`, `resolution_chain`, produtor no `put_inner` | `v170_resolution_chain_appends_per_version`, `v170_changes_since_with_resolution_is_opt_in_and_shares_cursor` | `MIGRATIONS.md`, `docs/BENCHMARKS.md` | IMPLEMENTED (L4/L5; L0-L3 fora por medição) |
+| Foco/atencao | `curate op=set_attention/ack_attention/attention`, `health(view=attention)` | `attention::*` (ATN1), `Sgdb::{set,ack,attention_of,list}_attention` | `attention_eval` PASS; golden/roundtrip/estado/ciclo | `docs/attention-experimental.md`, `docs/MCP.md` | **EXPERIMENTAL** (graduacao em 1.8.0) |
 | Delete replicado (tombstone set) | — | — | — | Doc 04 §7 | REMAINING (exige desenho de formato) |
 | Transporte autenticado | `SignedEnvelope` seam | referência em `signed_peer` | reference flow | `SECURITY.md`, ADR-0006 | REMAINING (host-side) |
 | Avaliação agêntica (P4) | — | `memory_arena_eval` (protocolo v2) | quiz 3/3 + SR/sPS | `docs/doctrine.md` | PARTIAL (harness ok, sem eval real) |

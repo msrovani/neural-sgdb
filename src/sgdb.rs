@@ -655,9 +655,31 @@ pub struct ChangeEntry {
 
 /// Pagina do feed incremental. `next_cursor` e o valor a passar de volta em
 /// `changes_since` para continuar; `more` avisa que ficou coisa para tras.
+/// Uma resolucao no feed incremental (v1.7.0, opt-in por
+/// `include_resolution`). `key` e a storage key da memoria resolvida quando a
+/// meta ainda existe (`""` quando nao ha meta — o `memory_id` identifica).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolutionChange {
+    pub key: String,
+    pub memory_id: String,
+    pub tick: u64,
+    pub latest_tick: u64,
+    pub winner_version_id: String,
+    pub lost_votes: u64,
+    pub reason: String,
+}
+
+/// Item interno do stream unico (docs e resolucoes ordenados pelo MESMO tick).
+enum FeedItem {
+    Change(ChangeEntry),
+    Resolution(ResolutionChange),
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ChangePage {
     pub changes: Vec<ChangeEntry>,
+    /// Vazio quando `include_resolution=false` (default) — compat 1.6.x.
+    pub resolutions: Vec<ResolutionChange>,
     pub next_cursor: u64,
     pub more: bool,
 }
@@ -1446,27 +1468,19 @@ impl Sgdb {
         };
         let memory_id = meta.memory_id.clone();
         
-        // Read all ResolutionRecords from sys/resolution/<memory_id>
-        let resolution_sk = format!("sys/resolution/{}", memory_id);
+        // v1.7.0: os records vivem na SIDE-TABLE (`sys/resolution/<id>/<tick>`,
+        // nunca na ART — a varredura antiga pela ART devolvia vazio). A storage
+        // e a fonte; a ordem das keys hex e a ordem cronologica.
+        let resolution_sk = alloc::format!("sys/resolution/{memory_id}/");
+        let rows = self.engine.scan_prefix_storage(resolution_sk.as_bytes())?;
         let mut records = Vec::new();
-        let mut latest_tick: u64 = 0;
-        
-        // Scan the ART for resolution records with this prefix
-        for (res_sk, _) in self.engine.art.scan_prefix(&resolution_sk) {
-            if let Ok(Some(bytes)) = self.engine.storage_get(res_sk.as_bytes()) {
-                // Clone to extend lifetime for decode
-                let bytes_clone = bytes.to_vec();
-                if let Ok(res_record) = ResolutionRecord::decode(&bytes_clone) {
-                    records.push(res_record.clone());
-                    if res_record.tick > latest_tick {
-                        latest_tick = res_record.tick;
-                    }
-                }
+        for (_, bytes) in rows {
+            if let Ok(res_record) = ResolutionRecord::decode(&bytes) {
+                records.push(res_record);
             }
         }
-
-        // Sort by tick (oldest first) for chronological history
         records.sort_by_key(|r| r.tick);
+        let latest_tick: u64 = records.iter().map(|r| r.tick).max().unwrap_or(0);
 
         Ok((latest_tick, records))
     }
@@ -3441,8 +3455,11 @@ impl Sgdb {
     /// * `Ok(Vec<Hit>)` - The recalled hits
     /// * `Err(SgdbError)` - If the query fails
     pub fn recall_adaptive_default(&mut self, query: &[f32], k: usize) -> Result<Vec<Hit>, SgdbError> {
-        // Adaptive recall: start at 1× oversample, escalate via RecallProbe
-        self.recall_adaptive_impl(query, k, 1, false, None).map(|ar| ar.hits)
+        // v1.7.0: `max_oversample = 1` degradava para o recall plano (nunca
+        // escalava) — o helper nao fazia o que o nome promete. Teto 8 como o
+        // exposto no MCP; `recall` default continua intocado.
+        self.recall_adaptive_impl(query, k, 8, true, None)
+            .map(|ar| ar.hits)
     }
 
     /// Recall que INCLUI memórias inativas (superseded/archived/decayed/
@@ -4657,6 +4674,153 @@ impl Sgdb {
         self.engine.set_ttl(&sk, expires_at)
     }
 
+    // ── Foco/atencao (v1.7.0, EXPERIMENTAL) ────────────────────────────────
+    // Side-table `sys/attention/<storage_key>` (ATN1). O core ARMAZENA e
+    // REPORTA; nao ordena recall nem executa nada — a doutrina ja diz que
+    // atencao pertence a camada superior (Doc 02).
+
+    /// Marca foco/atencao numa memoria viva. `due_at = 0` = sem prazo (so
+    /// `ack` fecha). `reason` <= 512 bytes.
+    pub fn set_attention(
+        &mut self,
+        key: &str,
+        class: crate::attention::AttentionClass,
+        due_at: u64,
+        reason: &str,
+    ) -> Result<crate::attention::AttentionRecord, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
+            return Err(SgdbError::Invalid(
+                "no memory at key (use the full canonical storage key, e.g. md/L4/<key>)",
+            ));
+        };
+        if matches!(
+            doc.layer,
+            crate::memory_doc::MemoryLayer::L0Sensory
+                | crate::memory_doc::MemoryLayer::L1Working
+        ) {
+            return Err(SgdbError::Invalid(
+                "attention requires a persisted layer (L2..L7)",
+            ));
+        }
+        let rec = crate::attention::AttentionRecord::new(
+            class,
+            self.engine.own_counter(),
+            due_at,
+            reason,
+        )
+        .map_err(SgdbError::Invalid)?;
+        let bytes = rec.encode().map_err(SgdbError::Invalid)?;
+        self.engine
+            .write_side_bytes(&crate::attention::storage_key(&sk), &bytes)?;
+        Ok(rec)
+    }
+
+    /// Fecha a pendencia (check de feito). Idempotente: devolve o `ack_tick`
+    /// existente se ja foi fechada.
+    pub fn ack_attention(
+        &mut self,
+        key: &str,
+        now: u64,
+    ) -> Result<crate::attention::AttentionRecord, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        let side = crate::attention::storage_key(&sk);
+        let Some(bytes) = self.engine.read_side_bytes(&side)? else {
+            return Err(SgdbError::Invalid(
+                "no attention record for key (use curate op=set_attention first)",
+            ));
+        };
+        let mut rec = crate::attention::AttentionRecord::decode(&bytes)
+            .map_err(SgdbError::Invalid)?;
+        if rec.ack_tick == 0 {
+            rec.ack_tick = now;
+            let blob = rec.encode().map_err(SgdbError::Invalid)?;
+            self.engine.write_side_bytes(&side, &blob)?;
+        }
+        Ok(rec)
+    }
+
+    /// Registro de atencao da memoria (None = sem marcacao).
+    pub fn attention_of(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<crate::attention::AttentionRecord>, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        match self
+            .engine
+            .read_side_bytes(&crate::attention::storage_key(&sk))?
+        {
+            Some(bytes) => Ok(crate::attention::AttentionRecord::decode(&bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Lista ordenada (classe desc, prazo asc, key asc). `limit = 0` devolve
+    /// so as contagens (usado pelo `health`).
+    pub fn list_attention(
+        &mut self,
+        now: u64,
+        class: Option<crate::attention::AttentionClass>,
+        include_acknowledged: bool,
+        limit: usize,
+    ) -> Result<crate::attention::AttentionPage, SgdbError> {
+        use crate::attention::AttentionState;
+        let rows = self
+            .engine
+            .scan_prefix_storage(crate::attention::KEY_PREFIX.as_bytes())?;
+        let mut counts = crate::attention::AttentionCounts::default();
+        let mut items: Vec<crate::attention::AttentionItem> = Vec::new();
+        for (stored, bytes) in rows {
+            let Ok(rec) = crate::attention::AttentionRecord::decode(&bytes) else {
+                continue;
+            };
+            let key = String::from_utf8_lossy(
+                &stored[crate::attention::KEY_PREFIX.len()..],
+            )
+            .into_owned();
+            let state = rec.state_at(now);
+            if state != AttentionState::Acknowledged {
+                match rec.class {
+                    crate::attention::AttentionClass::Critical => counts.critical += 1,
+                    crate::attention::AttentionClass::Urgent => counts.urgent += 1,
+                    crate::attention::AttentionClass::Verify => counts.verify += 1,
+                    crate::attention::AttentionClass::Watch => counts.watch += 1,
+                }
+                if state == AttentionState::Overdue {
+                    counts.overdue += 1;
+                }
+            }
+            if let Some(want) = class {
+                if rec.class != want {
+                    continue;
+                }
+            }
+            if state == AttentionState::Acknowledged && !include_acknowledged {
+                continue;
+            }
+            items.push(crate::attention::AttentionItem { key, record: rec });
+        }
+        items.sort_by(|a, b| {
+            b.record
+                .class
+                .rank()
+                .cmp(&a.record.class.rank())
+                .then_with(|| match (a.record.due_at, b.record.due_at) {
+                    (0, 0) => core::cmp::Ordering::Equal,
+                    (0, _) => core::cmp::Ordering::Greater,
+                    (_, 0) => core::cmp::Ordering::Less,
+                    (x, y) => x.cmp(&y),
+                })
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        if limit == 0 {
+            items.clear();
+        } else {
+            items.truncate(limit.min(200));
+        }
+        Ok(crate::attention::AttentionPage { now, counts, items })
+    }
+
     /// Lê o TTL (`None` = sem TTL).
     pub fn ttl_of(&mut self, key: &str) -> Result<Option<u64>, SgdbError> {
         let sk = self.resolve_known_key(key);
@@ -5204,6 +5368,19 @@ impl Sgdb {
     /// feed e local ao NO: escritas recebidas por replicacao entram com o
     /// counter do no de origem.
     pub fn changes_since(&mut self, since: u64, limit: usize) -> Result<ChangePage, SgdbError> {
+        self.changes_since_with(since, limit, false)
+    }
+
+    /// Feed com a cadeia de resolucao (v1.7.0): `include_resolution=true`
+    /// junta os records de `sys/resolution/` ao MESMO stream por tick. O
+    /// cursor e o tick, entao paginar as duas listas separadamente repetiria
+    /// ou perderia itens; `ChangePage.changes` continua identico com `false`.
+    pub fn changes_since_with(
+        &mut self,
+        since: u64,
+        limit: usize,
+        include_resolution: bool,
+    ) -> Result<ChangePage, SgdbError> {
         let node = self.engine.node_id;
         let rows = self.engine.changes_since_clock(node, since);
         let mut items: Vec<(u64, String, ChangeEntry)> = Vec::new();
@@ -5227,30 +5404,98 @@ impl Sgdb {
                 deleted: true,
             }));
         }
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut merged: Vec<(u64, u8, String, FeedItem)> = items
+            .into_iter()
+            .map(|(t, k, e)| (t, 0, k, FeedItem::Change(e)))
+            .collect();
+        if include_resolution {
+            merged.extend(self.resolution_feed_items(since)?);
+        }
+        merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let cap = limit.max(1);
         let mut changes: Vec<ChangeEntry> = Vec::new();
+        let mut resolutions: Vec<ResolutionChange> = Vec::new();
         let mut next_cursor = since;
         let mut more = false;
         let mut i = 0;
-        while i < items.len() {
-            let tick = items[i].0;
+        while i < merged.len() {
+            let tick = merged[i].0;
             let mut j = i;
-            while j < items.len() && items[j].0 == tick { j += 1; }
+            while j < merged.len() && merged[j].0 == tick { j += 1; }
             let group_len = j - i;
+            let delivered = changes.len() + resolutions.len();
             // O grupo INTEIRO de um tick entra ou nao: o cursor e o tick, e
             // parar no meio dele perderia as mudancas restantes para sempre.
-            if !changes.is_empty() && changes.len() + group_len > cap { more = true; break; }
-            if changes.is_empty() && group_len > cap { more = j < items.len(); }
-            for (_, _, e) in &items[i..j] {
-                changes.push(e.clone());
+            if delivered > 0 && delivered + group_len > cap { more = true; break; }
+            for (_, _, _, item) in &merged[i..j] {
+                match item {
+                    FeedItem::Change(c) => changes.push(c.clone()),
+                    FeedItem::Resolution(r) => resolutions.push(r.clone()),
+                }
             }
             next_cursor = tick;
             i = j;
-            if !more && changes.len() >= cap && i < items.len() { more = true; break; }
-            if more { break; }
+            if delivered + group_len >= cap && i < merged.len() { more = true; break; }
         }
-        Ok(ChangePage { changes, next_cursor, more })
+        Ok(ChangePage { changes, resolutions, next_cursor, more })
+    }
+
+    /// Records de resolucao com `tick > since` no formato do feed unico.
+    fn resolution_feed_items(
+        &mut self,
+        since: u64,
+    ) -> Result<Vec<(u64, u8, String, FeedItem)>, SgdbError> {
+        let rows = self.engine.scan_prefix_storage(b"sys/resolution/")?;
+        let mut records = Vec::new();
+        for (_, bytes) in rows {
+            if let Ok(r) = ResolutionRecord::decode(&bytes) {
+                records.push(r);
+            }
+        }
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut latest: alloc::collections::BTreeMap<String, u64> =
+            alloc::collections::BTreeMap::new();
+        for r in &records {
+            let e = latest.entry(r.winner_memory_id.clone()).or_insert(0);
+            if r.tick > *e {
+                *e = r.tick;
+            }
+        }
+        // memory_id -> storage key (a meta e a fonte; resolucao nao carrega key)
+        let mut keys: alloc::collections::BTreeMap<String, String> =
+            alloc::collections::BTreeMap::new();
+        if let Ok(metas) = self.engine.scan_prefix_storage(b"sys/meta/") {
+            for (mk, bytes) in metas {
+                if let Ok(m) = crate::memory_doc::MemoryMeta::decode(&bytes) {
+                    keys.insert(m.memory_id, String::from_utf8_lossy(&mk[9..]).into_owned());
+                }
+            }
+        }
+        Ok(records
+            .into_iter()
+            .filter(|r| r.tick > since)
+            .map(|r| {
+                let key = keys.get(&r.winner_memory_id).cloned().unwrap_or_default();
+                let latest_tick = *latest.get(&r.winner_memory_id).unwrap_or(&r.tick);
+                let sort_key = alloc::format!("{}/{:016x}", r.winner_memory_id, r.tick);
+                (
+                    r.tick,
+                    1u8,
+                    sort_key,
+                    FeedItem::Resolution(ResolutionChange {
+                        key,
+                        memory_id: r.winner_memory_id,
+                        tick: r.tick,
+                        latest_tick,
+                        winner_version_id: r.winner_version_id,
+                        lost_votes: r.lost_votes,
+                        reason: r.reason,
+                    }),
+                )
+            })
+            .collect())
     }
 
     /// Identidade de FUSAO de um hit (v1.5.10): a MEMORIA, nao a storage key.
@@ -6494,6 +6739,8 @@ impl Sgdb {
         let meta = self.engine.meta(&sk)?;
         let existed = self.engine.delete(&sk)?;
         if existed {
+            // v1.7.0: atencao e side-table — morre com a memoria (sem orfa).
+            let _ = self.engine.delete_side_key(b"sys/attention/", &sk);
             let tick = self.engine.bump_local_tick();
             let (mid, vid) = meta.map(|m| (m.memory_id, m.version_id)).unwrap_or_default();
             self.engine.put_delete_tombstone(&sk, tick, &mid, &vid)?;
@@ -6804,6 +7051,7 @@ impl Sgdb {
             "sys/validity/",
             "sys/meta/",
             "sys/ttl/",
+            "sys/attention/",
             "sys/event/",
         ] {
             if let Ok(rows) = self.engine.scan_prefix_storage(prefix.as_bytes()) {
@@ -13840,5 +14088,187 @@ mod changes_since_tests {
             1,
             "tombstone duplicado: {:?}", once.changes
         );
+    }
+
+    /// v1.7.0: a cadeia de resolucao cobre L4/L5 (medido: L3 custava >5%).
+    fn sem_write(db: &mut Sgdb, key: &str, text: &str) -> RememberOutcome {
+        let emb = crate::demo_embed(text);
+        db.remember_semantic_with(key, text, &emb, l3_opts()).unwrap()
+    }
+
+    fn l3_opts() -> RememberOptions<'static> {
+        RememberOptions {
+            scope: None,
+            entities: &[],
+            content_type: None,
+            scope_dims: None,
+            model_id: None,
+            index_key: false,
+        }
+    }
+
+    #[test]
+    fn v170_resolution_chain_appends_per_version() {
+        // Antes (<=1.6.x): storage_key sem tick + produtor "so se ausente" =
+        // no maximo UM record. Agora: um por overwrite real de L3-L5.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let first = sem_write(&mut db, "k", "v1");
+        let chain_key = first.storage_key.clone();
+        assert!(
+            db.resolution_chain(&chain_key).unwrap().1.is_empty(),
+            "1a escrita nao e resolucao"
+        );
+        let _second = sem_write(&mut db, "k", "v2");
+        let (latest, chain) = db.resolution_chain(&chain_key).unwrap();
+        assert_eq!(chain.len(), 1, "overwrite de L4 deve registrar 1 resolucao: {chain:?}");
+        assert_eq!(latest, chain[0].tick);
+        assert_eq!(chain[0].lost_votes, 1);
+        assert!(chain[0].reason.contains("supersedes"), "reason: {}", chain[0].reason);
+        // append-only: outra versao nao sobrescreve o record anterior
+        let _third = sem_write(&mut db, "k", "v3");
+        let (latest3, chain3) = db.resolution_chain(&chain_key).unwrap();
+        assert_eq!(chain3.len(), 2, "cadeia deve crescer: {chain3:?}");
+        assert!(latest3 > latest);
+        assert!(chain3[0].tick < chain3[1].tick);
+        // version_id inclui o tick: toda reescrita de L4/L5 e um evento de
+        // resolucao (a cadeia registra o overwrite, nao "conteudo diferente")
+        let _again = sem_write(&mut db, "k", "v3");
+        assert_eq!(db.resolution_chain(&chain_key).unwrap().1.len(), 3);
+        // L0-L3 ficam fora da cadeia (medido: >5% no write; ver BENCHMARKS)
+        db.remember_exchange("oi", "ola").unwrap();
+        let feed = db.changes_since_with(0, 10_000, true).unwrap();
+        assert!(
+            !feed.resolutions.iter().any(|r| r.key.contains("/L2/")),
+            "resolucao nao deve cobrir L0-L3"
+        );
+    }
+
+    #[test]
+    fn v170_changes_since_with_resolution_is_opt_in_and_shares_cursor() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let out = sem_write(&mut db, "k", "v1");
+        let mid = db.meta(&out.storage_key).unwrap().unwrap().memory_id.clone();
+        let _ = sem_write(&mut db, "k", "v2");
+
+        let plain = db.changes_since(0, 1000).unwrap();
+        assert!(plain.resolutions.is_empty(), "default nao pode trazer resolucoes");
+        let with = db.changes_since_with(0, 1000, true).unwrap();
+        assert_eq!(plain.changes, with.changes, "stream de docs deve ser identico");
+        assert_eq!(plain.next_cursor, with.next_cursor);
+        assert_eq!(with.resolutions.len(), 1, "{:?}", with.resolutions);
+        let r = &with.resolutions[0];
+        assert_eq!(r.memory_id, mid);
+        assert_eq!(r.key, out.storage_key, "key deve ser a storage key da memoria");
+        assert_eq!(r.latest_tick, r.tick);
+        assert_eq!(r.lost_votes, 1);
+
+        // retomar do cursor nao repete a resolucao
+        let again = db.changes_since_with(with.next_cursor, 1000, true).unwrap();
+        assert!(again.resolutions.is_empty(), "cursor repetiu resolucao: {:?}", again.resolutions);
+
+        // paginacao por tick: nenhum tick sai em duas paginas e o cursor cobre ambos
+        let mut cursor = 0u64;
+        // Um tick e' ATÔMICO: a pagina pode entregar o grupo inteiro mesmo com
+        // limit=1 (o cursor e' o tick). O invariante e' nao repetir ITEM.
+        let mut seen_ticks: Vec<(u64, String)> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = db.changes_since_with(cursor, 1, true).unwrap();
+            for c in &page.changes {
+                let item = (c.tick, c.key.clone());
+                if seen_ticks.contains(&item) {
+                    panic!("item repetido entre paginas: {item:?}");
+                }
+                seen_ticks.push(item);
+            }
+            for r in &page.resolutions {
+                assert!(r.tick > cursor, "resolucao antes do cursor: {r:?}");
+            }
+            pages += 1;
+            if !page.more {
+                break;
+            }
+            assert!(page.next_cursor > cursor, "cursor nao avancou");
+            cursor = page.next_cursor;
+            assert!(pages < 50, "paginacao nao termina");
+        }
+        let full = db.changes_since_with(0, 1000, true).unwrap();
+        assert_eq!(seen_ticks.len(), full.changes.len());
+    }
+
+    #[test]
+    fn v170_attention_lifecycle_and_validation() {
+        use crate::attention::{AttentionClass, AttentionState};
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let out = db.remember_text_with("k", "patch subiu?", l3_opts()).unwrap();
+        let key = out.storage_key.clone();
+
+        // sem registro = sem marcacao (nao inventa estado)
+        assert!(db.attention_of(&key).unwrap().is_none());
+
+        let rec = db.set_attention(&key, AttentionClass::Verify, 1_000, "checar deploy").unwrap();
+        assert_eq!(rec.due_at, 1_000);
+        assert!(rec.set_tick > 0);
+
+        let open = db.list_attention(500, None, false, 20).unwrap();
+        assert_eq!(open.counts.verify, 1);
+        assert_eq!(open.counts.overdue, 0);
+        assert_eq!(open.items.len(), 1);
+        assert_eq!(open.items[0].record.state_at(500), AttentionState::Open);
+
+        let overdue = db.list_attention(1_000, None, false, 20).unwrap();
+        assert_eq!(overdue.counts.overdue, 1);
+        assert_eq!(overdue.items[0].record.state_at(1_000), AttentionState::Overdue);
+        // filtro por classe
+        assert_eq!(db.list_attention(1_000, Some(AttentionClass::Urgent), false, 20).unwrap().items.len(), 0);
+
+        // ack fecha e e idempotente; a listagem default exclui fechadas
+        let acked = db.ack_attention(&key, 2_000).unwrap();
+        assert_eq!(acked.ack_tick, 2_000);
+        let again = db.ack_attention(&key, 3_000).unwrap();
+        assert_eq!(again.ack_tick, 2_000, "ack nao pode reescrever o tick");
+        assert_eq!(db.list_attention(9_999, None, false, 20).unwrap().items.len(), 0);
+        let with_ack = db.list_attention(9_999, None, true, 20).unwrap();
+        assert_eq!(with_ack.items.len(), 1);
+        assert_eq!(with_ack.items[0].record.state_at(9_999), AttentionState::Acknowledged);
+
+        // key inexistente e reason longa sao erro acionavel
+        assert!(db.set_attention("md/L3/nope", AttentionClass::Watch, 0, "").is_err());
+        assert!(db.set_attention(&key, AttentionClass::Watch, 0, &"x".repeat(513)).is_err());
+        assert!(db.ack_attention("md/L3/nope", 1).is_err());
+
+        // delete limpa a side-table (sem orfa)
+        assert!(db.delete(&key).unwrap());
+        assert!(db.attention_of(&key).unwrap().is_none());
+        assert_eq!(db.list_attention(1, None, true, 20).unwrap().items.len(), 0);
+        let issues = db.validate();
+        let attn: Vec<_> = issues
+            .iter()
+            .filter(|i| format!("{i:?}").contains("sys/attention/"))
+            .collect();
+        assert!(attn.is_empty(), "atencao orfa apos delete: {attn:?}");
+    }
+
+    #[test]
+    fn v170_attention_does_not_touch_recall() {
+        // Foco != relevancia: marcar atencao NAO muda a ordem nem o conjunto.
+        use crate::attention::AttentionClass;
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let a = db.remember_text_with("a", "gato dorme", l3_opts()).unwrap();
+        let _b = db.remember_text_with("b", "gato corre", l3_opts()).unwrap();
+        let before: Vec<String> = db
+            .recall_lexical("gato", 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        db.set_attention(&a.storage_key, AttentionClass::Critical, 0, "bloqueia").unwrap();
+        let after: Vec<String> = db
+            .recall_lexical("gato", 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        assert_eq!(before, after);
     }
 }

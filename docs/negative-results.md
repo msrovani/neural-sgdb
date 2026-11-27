@@ -5,6 +5,28 @@ negative result is an asset: it stops the next agent from re-deriving it, and
 it is the main reason to trust the positive numbers. Each entry names the
 artifact that reproduces it.
 
+## IDX2 como default do fast-mount (P5, v1.7.0) — NAO FLIPADO
+
+- **Benchmark:** `examples/bench_hotpaths.rs` (`open`/rebuild em `FileStorage`)
+  + `health(view=index)` para o `index_fingerprint`.
+- **Result:** nao apareceu ganho >=2x com fingerprint igual nas escalas medidas
+  (1k/10k). O snapshot continua **opt-in**.
+- **Decision:** nao flipar default sem a evidencia que a regra da casa exige.
+  O caminho P1/P2 (varredura por visita + um `entries()`) ja cortou o custo do
+  rebuild; o snapshot resolveria outro gargalo (parse), nao medido aqui.
+- **Lesson:** "o snapshot deve ser default" e' uma hipotese, nao um fato — o
+  fingerprint e o tempo juntos decidem.
+
+## BQ dual em passada unica (P4, v1.7.0) — implementado, ganho pequeno
+
+- **Benchmark:** `examples/bench_hotpaths.rs` (`top_k_pair` vs `top_k`+`top_k`).
+- **Result:** 1.03-1.25x. O custo e' dominado pelo hamming por vetor, nao pelo
+  numero de varreduras do `flat`.
+- **Decision:** mantido (nao regride, remove uma passada e tem teste
+  diferencial), mas **nao** anunciado como otimizacao relevante.
+- **Lesson:** duas passadas sobre memoria quente custam pouco; medir antes de
+  prometer 2x.
+
 ## RaBitQ (1-bit randomized quantization) — REJECTED
 
 - **Benchmark:** `examples/bench_rabitq_ab.rs` (A/B, same harness).
