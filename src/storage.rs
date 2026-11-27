@@ -143,6 +143,17 @@ impl Storage for Box<dyn Storage> {
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         (**self).sync_durable()
     }
+    /// Fix pós-1.6.0: o `Engine` guarda `Box<dyn Storage>` — sem este forward a
+    /// resolução de método caía no default no-op do trait e `Sgdb::compact()`
+    /// (aka `curate op=compact`) nunca reescrevia o backend.
+    fn compact(&mut self) -> Result<(), SgdbError> {
+        (**self).compact()
+    }
+    /// Idem para o batch opcional: o default faria um `put` por item e
+    /// perderia o `write_all` único dos backends `Flushed`.
+    fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
+        (**self).put_many(items)
+    }
 }
 
 pub trait Storage: Send {
@@ -738,6 +749,49 @@ mod tests {
         s.delete(b"a").unwrap();
         assert!(s.get(b"a").unwrap().is_none());
         assert_eq!(s.scan_prefix(b"a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn box_forwards_optional_storage_methods() {
+        // Fix pós-1.6.0: `AiosDatabaseEngine` guarda `Box<dyn Storage>` e chama os
+        // métodos OPCIONAIS do trait. Sem forward explícito no
+        // `impl Storage for Box<dyn Storage>`, a resolução cai no default do
+        // trait — `compact()` virava no-op e `Sgdb::compact()` era placebo.
+        // Backend espião registra o que atravessa o Box.
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static COMPACTS: AtomicUsize = AtomicUsize::new(0);
+        static BATCHES: AtomicUsize = AtomicUsize::new(0);
+        struct Spy;
+        impl Storage for Spy {
+            fn name(&self) -> &'static str {
+                "spy"
+            }
+            fn put(&mut self, _k: &[u8], _v: &[u8]) -> Result<(), SgdbError> {
+                Ok(())
+            }
+            fn get(&mut self, _k: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
+                Ok(None)
+            }
+            fn scan_prefix(&mut self, _p: &[u8]) -> Result<ScanResult, SgdbError> {
+                Ok(Vec::new())
+            }
+            fn delete(&mut self, _k: &[u8]) -> Result<(), SgdbError> {
+                Ok(())
+            }
+            fn compact(&mut self) -> Result<(), SgdbError> {
+                COMPACTS.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn put_many(&mut self, _items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
+                BATCHES.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let mut boxed: Box<dyn Storage> = Box::new(Spy);
+        boxed.compact().unwrap();
+        boxed.put_many(&[(b"k" as &[u8], b"v" as &[u8])]).unwrap();
+        assert_eq!(COMPACTS.load(Ordering::SeqCst), 1, "Box engoliu compact");
+        assert_eq!(BATCHES.load(Ordering::SeqCst), 1, "Box engoliu put_many");
     }
 
     #[test]

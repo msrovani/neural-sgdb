@@ -9106,6 +9106,56 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn compact_through_engine_shrinks_file_storage() {
+        // Fix pós-1.6.0: `Engine` guarda `Box<dyn Storage>` e `Sgdb::compact()` chegava
+        // ao trait object, cujo impl de `Box` não encaminhava `compact` — caía
+        // no default no-op e `curate op=compact` não reescrevia nada. Prova
+        // observável: overwrites + deletes inflam o append-log, e o arquivo SÓ
+        // encolhe se a compactação chegar de fato ao FileStorage.
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sgdb_compact.db");
+        let _ = std::fs::remove_file(&path);
+        let emb = [1.0f32, -1.0, 1.0, -1.0];
+        {
+            let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
+            // overwrites: cada versão fica no log; a anterior vira morta
+            for _ in 0..8 {
+                db.remember_semantic("viva", "texto vivo", &emb).unwrap();
+            }
+            // deletes: tombstones também só saem na compactação
+            for i in 0..40 {
+                let morta = format!("morta{i:02}");
+                db.remember_semantic(&morta, &format!("texto morto {i}"), &emb)
+                    .unwrap();
+            }
+            for i in 0..40 {
+                assert!(db.delete(&format!("md/L4/morta{i:02}")).unwrap());
+            }
+            let before = std::fs::metadata(&path).unwrap().len();
+            db.compact().unwrap();
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                after < before,
+                "Sgdb::compact não chegou ao FileStorage: {before} -> {after}"
+            );
+            // pós-rename: índice e mapa continuam íntegros
+            let hits = db.recall(&emb, 10).unwrap();
+            assert_eq!(hits.len(), 1, "só a memória viva deveria sobrar: {hits:?}");
+            assert!(hits[0].key.ends_with("/viva"));
+        }
+        // reopen: o live set sobreviveu ao rewrite; nenhum tombstone ressuscitou
+        let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
+        assert!(db.get(MemoryLayer::L4Semantic, "viva").unwrap().is_some());
+        assert!(db.get(MemoryLayer::L4Semantic, "morta0").unwrap().is_none());
+        let hits = db.recall(&emb, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].key.ends_with("/viva"));
+        let _ = std::fs::remove_file(&path);
+    }
+
     // ── Estágios explícitos do retrieval (item 4/16) ───────────────────────
 
     #[test]

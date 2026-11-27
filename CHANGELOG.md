@@ -6,6 +6,18 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+## [1.6.1] — 2026-11-27 (fix: `curate op=compact` era placebo)
+
+### Fixed
+
+- **`curate op=compact` era placebo** (1.6.0): o `Engine` guarda
+  `Box<dyn Storage>` e o `impl Storage for Box<dyn Storage>` nao encaminhava
+  `compact`, entao a chamada caia no default no-op do trait e o `.db` nunca
+  encolhia. O Box agora encaminha `compact` e `put_many` (batch unico dos
+  backends `Flushed` preservado), e o teste
+  `compact_through_engine_shrinks_file_storage` prova que um `FileStorage` com
+  overwrites + deletes encolhe de fato via `Sgdb::compact()`.
+
 ## [1.6.0] — 2026-11-24 (friccoes do uso real + 5 issues: probe escopado, CAS em system, entidades, created_tick, GC/compact)
 
 ### Added

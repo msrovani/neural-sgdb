@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.5.11 (agentic MCP contract 1.5.11, hot test 229/0):** Vocabulário ÚNICO
+**Shipped crate is 1.6.1 (agentic MCP contract 1.6.1, hot test 230/0):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **223/0**. Lib tests **457 / 473 / 387** (+ **21** de integração
+`nsgdb://session`. Hot test **230/0**. Lib tests **467 / 483 / 396** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1157,9 +1157,9 @@ Apache-2.0**. OS interop via byte-identical NMD1 and TKLV formats.
    rustdoc + goldens + wire_fuzz + target no_std + conectores + host crates +
    hot test, imprime o resumo de **todas** as quebras (não para na primeira) e
    sai != 0 se qualquer uma falhar. `SKIP_HOT=1` pula o hot test (o lento).
-   Matriz atual: **448** default, **464** `--features p2p`, **378**
+   Matriz atual: **467** default, **483** `--features p2p`, **396**
    `--no-default-features`, **21** integração, **4** goldens, hot test
-   **223/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
+   **230/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
    repo não é rustfmt-clean).
    *Por que um script e não "lembre-se de rodar": na 1.4.5, três gates do CI
    estavam vermelhos e nenhum tinha rodado (job `--shuffle` quebrado,
@@ -1202,7 +1202,7 @@ let facts = db.scan_prefix("md/L3/")?;                 // ART prefix scan
 ```bash
 cargo run --release --example bench        # benchmarks (ART/BQ/recall vs FP32)
 cargo run --release --example mcp_server   # MCP server for AI agents
-cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (223/0)
+cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (230/0)
 cargo run --release --example agent_protocol  # DECISION PROTOCOL (itens 2–6 + P1–P6): como o agente USA o DB
 cargo run --release --example two_ai_protocol # PROTOCOLO MÁQUINA→MÁQUINA (v1.1.6 itens 1–5): IA-A grava datum declarado, IA-B lê tipado
 cargo run --release --example memory_arena_eval # MEMORY-ARENA EVAL (P7): utilidade da memória em tarefas interdependentes
@@ -1227,9 +1227,9 @@ hash, not a semantic model). Restart opencode after changing the config.
 ## Running tests
 
 ```bash
-cargo test                                 # 448+2 tests (InMemory/FileStorage/TickvFile)
-cargo test --features p2p                  # 464 (includes CRDT sync + mesh harness)
-cargo test --no-default-features           # 378+2 (no_std core, host test harness)
+cargo test                                 # 467+2 tests (InMemory/FileStorage/TickvFile)
+cargo test --features p2p                  # 483 (includes CRDT sync + mesh harness)
+cargo test --no-default-features           # 396+2 (no_std core, host test harness)
 cargo check --no-default-features --target x86_64-unknown-none   # no_std gate
 cargo clippy --all-targets --all-features -- -D warnings          # lint gate (P0-5)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                   # doc gate (P0-6/P0-10)
@@ -1597,4 +1597,33 @@ contrato de storage ficou registrado como pendencia.
   `connectors/mcp_client/client.py` (`EXPECTED_CONTRACT`), `docs/MCP.md` e a matriz
   `docs/generated/gate-matrix.json` (regenerada por `bash scripts/gate-all.sh`).
 - **Matriz e medicao, nao prosa.** `docs/generated/gate-matrix.json` registra
-  crate/contrato e as contagens; `gate-all.sh check` falha se a medicao divergir.
+     crate/contrato e as contagens; `gate-all.sh check` falha se a medicao divergir.
+
+## Fix 1.6.1 — drift de numeros vivos no cabecalho (2026-11-27)
+
+O cabecalho deste arquivo ainda anunciava `Shipped crate is 1.5.11` (contrato
+1.5.11, hot test 229/0) e, na mesma regiao, `Hot test 223/0` + `Lib tests 457 /
+473 / 387` — tres numeros diferentes para o mesmo gate — enquanto `Cargo.toml`,
+`MCP_CONTRACT_VERSION`, `contract.json` e a matriz ja estavam em **1.6.1**
+(lib 467 / p2p 483 / no_std 396, hot test 230/0). A regra 7 (`Matriz e medicao,
+nao prosa`) e o `## Running tests` tambem carregavam a matriz antiga
+(448 / 464 / 378).
+
+- **Por que passou:** `scripts/docs-version-gate.sh` NAO cobre `AGENTS.md`
+  (lista README, `docs/api.md`, `implementation-status.md`,
+  `architecture/README.md`, `codemap.md`, `src/codemap.md`,
+  `examples/codemap.md`) e procura a versao ANTERIOR, nao contagens. Prosa com
+  numero nao e checada por gate nenhum; `gate-matrix.json` e medicao, o texto
+  ao redor nao.
+- **Regra ao fechar release:** alem do `grep` da versao anterior, `grep` pelos
+  NUMEROS antigos (lib/p2p/no_std, hot test, contagem de tools/aliases) e
+  comparar com `docs/generated/gate-matrix.json` + `Cargo.toml`. Numero vivo
+  que diverge da matriz e drift, mesmo quando a versao esta certa.
+- **Cuidado com o histórico:** as mesmas cifras aparecem em secoes de release
+  passadas (snapshot "Estado verificado nesta sessao", matrizes por release) e
+  DEVEM ficar. Julgar por contexto (cabecalho, regra de verification, bloco de
+  comandos = vivo; "## Release ..." / "## Sessao ..." = historico), nunca
+  substituir em massa.
+
+Nao muda codigo nem formato: so prosa. `docs-version-gate.sh` verde e
+`git diff --check` limpo depois da correcao.
