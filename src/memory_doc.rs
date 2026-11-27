@@ -594,7 +594,7 @@ pub struct LineageEntry {
 ///   concomitantes e 'identicos' gerando um terceiro registro, que validaria qual
 ///   é o melhor/mais atual"
 /// - ResolutionRecord captures the evolution chain without physical deletion
-/// - Backward compatible: existing sys/deltomb/<key> tombstones still work
+/// - Backward compatible: existing `sys/deltomb/<key>` tombstones still work
 /// - changes_since can include resolution entries for full chain analysis
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolutionRecord {
