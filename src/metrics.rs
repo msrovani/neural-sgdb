@@ -42,13 +42,30 @@ pub struct Metrics {
     /// Contador de processo, não durável — o histórico entre restarts é do
     /// HOST (`opens_per_hour` no ADR-0009 §4).
     pub opens: u64,
-    // recovery do append-log (AUD-W1-11)
+    // recovery do append-log (AUD-W1-11; nomes do contrato na AUD-W2-08)
     /// Bytes de lixo pulados na varredura de recovery (records inválidos no
     /// meio do stream). `0` = stream íntegro.
-    pub skipped_bytes: u64,
+    pub storage_skipped_bytes: u64,
+    /// AUD-W2-08: quantos records VÁLIDOS foram lidos DEPOIS da lacuna — prova
+    /// que o recovery não truncou writes que retornaram `Ok`.
+    pub storage_recovered_records: u64,
     /// `1` = o recovery pulou uma lacuna e ACHOU records válidos depois (não
     /// truncou writes que retornaram `Ok`). `0` = sem lacuna.
     pub recovered_after_gap: u64,
+    /// AUD-W2-01: linhas varridas pelo feed incremental no total. Uma página
+    /// de `limit` itens custa O(limit) aqui, não O(corpus) — é o contador que
+    /// prova a paginação.
+    pub feed_scanned: u64,
+    // compactação (AUD-W2-08)
+    /// Quantas compactações reais já rodaram (manual via `curate op=compact`
+    /// ou automática por `set_auto_compact`).
+    pub compactions: u64,
+    /// Bytes liberados somados das compactações (`used_bytes` antes − depois,
+    /// quando o backend conta).
+    pub compacted_bytes: u64,
+    /// Órfãos do BQ reempacotados por `reclaim_bq_orphans` (ids mortos que
+    /// ocupavam vetor até o próximo reclaim).
+    pub bq_orphans_reclaimed: u64,
 }
 
 impl Metrics {
@@ -71,8 +88,13 @@ impl Metrics {
             ("open_rebuild_ms_last", self.open_rebuild_ms_last),
             ("open_rebuild_ms_max", self.open_rebuild_ms_max),
             ("opens", self.opens),
-            ("skipped_bytes", self.skipped_bytes),
+            ("storage_skipped_bytes", self.storage_skipped_bytes),
             ("recovered_after_gap", self.recovered_after_gap),
+            ("storage_recovered_records", self.storage_recovered_records),
+            ("feed_scanned", self.feed_scanned),
+            ("compactions", self.compactions),
+            ("compacted_bytes", self.compacted_bytes),
+            ("bq_orphans_reclaimed", self.bq_orphans_reclaimed),
         ]
     }
 
@@ -119,5 +141,121 @@ mod tests {
         assert_eq!(m.value("open_rebuild_ms_last"), 42);
         assert_eq!(m.value("open_rebuild_ms_max"), 99);
         assert_eq!(m.value("opens"), 7);
+    }
+}
+
+#[cfg(all(test, feature = "file-storage"))]
+mod storage_tests {
+    use super::*;
+    use crate::memory_doc::{MemoryDoc, MemoryLayer};
+    use crate::storage::{FileStorage, Storage};
+    use crate::Sgdb;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "nsgdb-metrics-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// AUD-W2-08 — recovery com lacuna + compact: os contadores contam o que
+    /// aconteceu (bytes pulados, records recuperados, bytes liberados).
+    /// Mutação que falha: não somar `skipped_bytes`/`recovered_records`.
+    #[test]
+    fn metrics_after_recovery_and_compact() {
+        let path = temp_path("rec");
+        {
+            let mut st = FileStorage::open(&path).unwrap();
+            st.put(b"a", b"1").unwrap();
+            st.put(b"b", b"2").unwrap();
+            st.put(b"c", b"3").unwrap();
+        }
+        // 8 bytes de lixo no MEIO: record = 12 header + key + val (1+1 aqui),
+        // então o 2o record começa em 14. Records b e c continuam válidos.
+        let mut data = std::fs::read(&path).unwrap();
+        data.splice(14..14, b"GARBAGE!".iter().copied());
+        std::fs::write(&path, &data).unwrap();
+
+        let mut db = Sgdb::open(FileStorage::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            db.metrics().storage_skipped_bytes,
+            8,
+            "8 bytes de lixo no meio do stream"
+        );
+        assert_eq!(
+            db.metrics().storage_recovered_records,
+            2,
+            "b e c foram lidos DEPOIS da lacuna"
+        );
+        assert_eq!(db.metrics().recovered_after_gap, 1);
+
+        let used_before = db.storage_used().unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.metrics().compactions, 1);
+        assert!(
+            db.metrics().compacted_bytes >= 8,
+            "compact libera os 8 bytes de lixo: {}",
+            db.metrics().compacted_bytes
+        );
+        assert!(db.storage_used().unwrap() < used_before);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AUD-W2-08 — política de compactação automática: dispara UMA vez acima
+    /// do limiar (crescimento desde a última), preserva os dados e para
+    /// quando desligada.
+    #[test]
+    fn auto_compact_triggers_above_threshold() {
+        let path = temp_path("auto");
+        let mut db = Sgdb::open(FileStorage::open(&path).unwrap()).unwrap();
+        db.set_auto_compact(Some(1_024));
+
+        let mut writes = 0;
+        while db.metrics().compactions == 0 && writes < 50 {
+            let mut doc = MemoryDoc::new(
+                MemoryLayer::L3EpisodicLong,
+                "metrics/auto",
+                vec![writes as u8; 256],
+            );
+            doc.clock.set_counter(1, 100 + writes as u64);
+            db.put(doc).unwrap();
+            writes += 1;
+        }
+        assert_eq!(db.metrics().compactions, 1, "compactou uma vez ({writes} writes)");
+        assert!(
+            db.metrics().compacted_bytes > 0,
+            "o compact reclamou bytes mortos"
+        );
+
+        db.set_auto_compact(None);
+        for i in 0..5u32 {
+            let mut doc = MemoryDoc::new(
+                MemoryLayer::L3EpisodicLong,
+                "metrics/auto",
+                vec![i as u8; 256],
+            );
+            doc.clock.set_counter(1, 500 + i as u64);
+            db.put(doc).unwrap();
+        }
+        assert_eq!(
+            db.metrics().compactions,
+            1,
+            "desligada (None) não compacta mais"
+        );
+        let (layer, key) = (MemoryLayer::L3EpisodicLong, "metrics/auto");
+        let got = db.get(layer, key).unwrap().expect("dado intacto após compact");
+        assert_eq!(got.payload.len(), 256);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

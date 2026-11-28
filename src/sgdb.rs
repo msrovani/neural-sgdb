@@ -60,7 +60,10 @@ const SCORE_TIE_MARGIN: u32 = 50;
 /// Quantos `open` este PROCESSO já fez (v1.1.21, ADR-0009 §4, dor #2 — hosts
 /// que reabrem a DB por chat/reload). Contador de processo, NÃO durável: o
 /// histórico entre restarts é do HOST (o ADR atribui `opens_per_hour` a ele).
-static OPEN_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+///
+/// AUD-W2-09: `Counter` portátil — `AtomicU64` não existe em todo alvo
+/// 32-bit (`thumbv7em-none-eabihf`).
+static OPEN_COUNT: crate::counter::Counter = crate::counter::Counter::new(0);
 
 /// Mede `f` em milissegundos (v1.1.21, ADR-0009 §4).
 ///
@@ -928,6 +931,13 @@ pub struct Sgdb {
     /// 8.1): `None` = default `SCORE_TIE_MARGIN` (50 ≈ 0.005 de cosseno).
     /// POR INSTÂNCIA — dois bancos no mesmo processo calibram sem interferir.
     tie_margin: Option<u32>,
+    /// AUD-W2-08: limiar de auto-compactação em bytes (`None` = desligado, o
+    /// default). Disparado no `put`, sob o mesmo `&mut` — sem thread.
+    auto_compact_threshold: Option<u64>,
+    /// Uso do backend na última compactação: o gatilho mede o CRESCIMENTO
+    /// desde ele (`used >= base + threshold`), senão um DB 100% vivo
+    /// recompactaria a cada write sem liberar byte nenhum.
+    auto_compact_base: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -960,7 +970,45 @@ impl Sgdb {
     /// `gc` remove docs, mas não reescreve o arquivo — só `compact` encolhe
     /// o `.db`. Exposta como `curate op=compact` (v1.6.0).
     pub fn compact(&mut self) -> Result<(), SgdbError> {
-        self.engine.storage_compact()
+        let before = self.engine.storage_used();
+        self.engine.storage_compact()?;
+        // AUD-W2-08: só conta o que REALMENTE reescreveu o live set.
+        if self.engine.storage_supports_compact() {
+            self.metrics.compactions += 1;
+            if let (Some(b), Some(a)) = (before, self.engine.storage_used()) {
+                self.metrics.compacted_bytes += b.saturating_sub(a);
+            }
+        }
+        Ok(())
+    }
+
+    /// AUD-W2-08: liga a política de compactação automática (default OFF).
+    ///
+    /// `Some(threshold)` reescreve o live set quando o log passa de
+    /// `threshold` bytes — checado DEPOIS de cada `put` (o mesmo ponto em que
+    /// o log cresce), síncrono e sob o `&mut` do chamador. `Some(0)` =
+    /// compactar a cada write (só faz sentido em teste); `None` desliga.
+    /// Backends que não compactam de verdade (`InMemory`) não disparam nada.
+    pub fn set_auto_compact(&mut self, threshold_bytes: Option<u64>) {
+        self.auto_compact_threshold = threshold_bytes;
+        self.auto_compact_base = self.engine.storage_used().unwrap_or(0);
+    }
+
+    fn maybe_auto_compact(&mut self) -> Result<(), SgdbError> {
+        let Some(threshold) = self.auto_compact_threshold else {
+            return Ok(());
+        };
+        if !self.engine.storage_supports_compact() {
+            return Ok(());
+        }
+        match self.engine.storage_used() {
+            Some(used) if used >= self.auto_compact_base.saturating_add(threshold) => {
+                self.compact()?;
+                self.auto_compact_base = self.engine.storage_used().unwrap_or(0);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `true` sse o backend aberto compacta DE VERDADE (reescreve o live set).
@@ -997,8 +1045,9 @@ impl Sgdb {
             index_rebuilds: 1,
             open_rebuild_ms_last: rebuild_ms,
             open_rebuild_ms_max: rebuild_ms,
-            opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
-            skipped_bytes: engine.storage_recovery_skipped_bytes(),
+            opens: OPEN_COUNT.next() + 1,
+            storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+            storage_recovered_records: engine.storage_recovery_recovered_records(),
             recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
             ..crate::metrics::Metrics::default()
         };
@@ -1007,6 +1056,8 @@ impl Sgdb {
             metrics,
             default_scope: None,
             tie_margin: None,
+            auto_compact_threshold: None,
+            auto_compact_base: 0,
         })
     }
 
@@ -3127,8 +3178,9 @@ impl Sgdb {
                     index_rebuilds: 0,
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
-                    opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
-                    skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    opens: OPEN_COUNT.next() + 1,
+                    storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    storage_recovered_records: engine.storage_recovery_recovered_records(),
                     recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
@@ -3145,8 +3197,9 @@ impl Sgdb {
                     index_rebuilds: 1,
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
-                    opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
-                    skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    opens: OPEN_COUNT.next() + 1,
+                    storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    storage_recovered_records: engine.storage_recovery_recovered_records(),
                     recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
@@ -3157,6 +3210,8 @@ impl Sgdb {
             metrics,
             default_scope: None,
             tie_margin: None,
+            auto_compact_threshold: None,
+            auto_compact_base: 0,
         })
     }
 
@@ -5438,7 +5493,13 @@ impl Sgdb {
         include_resolution: bool,
     ) -> Result<ChangePage, SgdbError> {
         let node = self.engine.node_id;
-        let rows = self.engine.changes_since_clock(node, since);
+        let cap = limit.max(1);
+        // AUD-W2-01: a página é o RANGE do clock (tick ascendente), não o
+        // corpus ordenado. Coleta `cap+1` (sentinela de `more`).
+        let rows = self
+            .engine
+            .changes_since_clock_limited(node, since, cap.saturating_add(1));
+        let mut scanned = rows.len();
         let mut items: Vec<(u64, String, ChangeEntry)> = Vec::new();
         for (t, sk) in rows {
             if let Some(m) = self.engine.meta(&sk)? {
@@ -5451,22 +5512,65 @@ impl Sgdb {
                 }));
             }
         }
-        for (t, sk, mid, vid) in self.engine.delete_tombstones_since(since)? {
-            items.push((t, sk.clone(), ChangeEntry {
-                key: sk,
-                tick: t,
-                memory_id: mid,
-                version_id: vid,
-                deleted: true,
-            }));
-        }
         let mut merged: Vec<(u64, u8, String, FeedItem)> = items
             .into_iter()
             .map(|(t, k, e)| (t, 0, k, FeedItem::Change(e)))
             .collect();
         if include_resolution {
-            merged.extend(self.resolution_feed_items(since)?);
+            // Resoluções: índice por tick (`sys/restick/`), mesma página.
+            let (recs, res_scanned) = self
+                .engine
+                .resolution_records_since(since, cap.saturating_add(1))?;
+            scanned += res_scanned;
+            for (r, key) in recs {
+                // head GLOBAL da cadeia (não o maior tick da página)
+                let latest_tick = self
+                    .engine
+                    .resolution_latest_tick(&r.winner_memory_id)?
+                    .unwrap_or(r.tick)
+                    .max(r.tick);
+                let sort_key = alloc::format!("{}/{:016x}", r.winner_memory_id, r.tick);
+                merged.push((
+                    r.tick,
+                    1u8,
+                    sort_key,
+                    FeedItem::Resolution(ResolutionChange {
+                        key,
+                        memory_id: r.winner_memory_id,
+                        tick: r.tick,
+                        latest_tick,
+                        winner_version_id: r.winner_version_id,
+                        lost_votes: r.lost_votes,
+                        reason: r.reason,
+                    }),
+                ));
+            }
         }
+        // Tombstones: varredura própria (a side-table é por storage key, sem
+        // índice de tick). Só entram os que caem na JANELA desta página —
+        // os demais ficam para a próxima, então não há salto de cursor.
+        let window_max = merged.iter().map(|m| m.0).max();
+        for (t, sk, mid, vid) in self.engine.delete_tombstones_since(since)? {
+            scanned += 1;
+            if let Some(max) = window_max {
+                if t > max {
+                    continue;
+                }
+            }
+            merged.push((
+                t,
+                0u8,
+                sk.clone(),
+                FeedItem::Change(ChangeEntry {
+                    key: sk,
+                    tick: t,
+                    memory_id: mid,
+                    version_id: vid,
+                    deleted: true,
+                }),
+            ));
+        }
+        self.metrics.feed_scanned = self.metrics.feed_scanned.saturating_add(scanned as u64);
         merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let cap = limit.max(1);
         let mut changes: Vec<ChangeEntry> = Vec::new();
@@ -5494,64 +5598,6 @@ impl Sgdb {
             if delivered + group_len >= cap && i < merged.len() { more = true; break; }
         }
         Ok(ChangePage { changes, resolutions, next_cursor, more })
-    }
-
-    /// Records de resolucao com `tick > since` no formato do feed unico.
-    fn resolution_feed_items(
-        &mut self,
-        since: u64,
-    ) -> Result<Vec<(u64, u8, String, FeedItem)>, SgdbError> {
-        let rows = self.engine.scan_prefix_storage(b"sys/resolution/")?;
-        let mut records = Vec::new();
-        for (_, bytes) in rows {
-            if let Ok(r) = ResolutionRecord::decode(&bytes) {
-                records.push(r);
-            }
-        }
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut latest: alloc::collections::BTreeMap<String, u64> =
-            alloc::collections::BTreeMap::new();
-        for r in &records {
-            let e = latest.entry(r.winner_memory_id.clone()).or_insert(0);
-            if r.tick > *e {
-                *e = r.tick;
-            }
-        }
-        // memory_id -> storage key (a meta e a fonte; resolucao nao carrega key)
-        let mut keys: alloc::collections::BTreeMap<String, String> =
-            alloc::collections::BTreeMap::new();
-        if let Ok(metas) = self.engine.scan_prefix_storage(b"sys/meta/") {
-            for (mk, bytes) in metas {
-                if let Ok(m) = crate::memory_doc::MemoryMeta::decode(&bytes) {
-                    keys.insert(m.memory_id, String::from_utf8_lossy(&mk[9..]).into_owned());
-                }
-            }
-        }
-        Ok(records
-            .into_iter()
-            .filter(|r| r.tick > since)
-            .map(|r| {
-                let key = keys.get(&r.winner_memory_id).cloned().unwrap_or_default();
-                let latest_tick = *latest.get(&r.winner_memory_id).unwrap_or(&r.tick);
-                let sort_key = alloc::format!("{}/{:016x}", r.winner_memory_id, r.tick);
-                (
-                    r.tick,
-                    1u8,
-                    sort_key,
-                    FeedItem::Resolution(ResolutionChange {
-                        key,
-                        memory_id: r.winner_memory_id,
-                        tick: r.tick,
-                        latest_tick,
-                        winner_version_id: r.winner_version_id,
-                        lost_votes: r.lost_votes,
-                        reason: r.reason,
-                    }),
-                )
-            })
-            .collect())
     }
 
     /// Identidade de FUSAO de um hit (v1.5.10): a MEMORIA, nao a storage key.
@@ -6372,6 +6418,7 @@ impl Sgdb {
         let v = self.engine.put(doc)?;
         self.metrics.memory_writes += 1;
         self.metrics.clock_changes += 1;
+        self.maybe_auto_compact()?;
         Ok(v)
     }
 
@@ -6526,6 +6573,15 @@ impl Sgdb {
             }
         }
         Ok(out)
+    }
+
+    /// Storage keys com `clock.counter_of(node) > since`, na ordem do
+    /// `clock_index` (AUD-W2-05: base do cursor de página do `export_delta`).
+    ///
+    /// Leitura derivada: os mesmos keys que `export_delta` percorre, sem
+    /// materializar os records — é o que permite paginar sem varrer o DB.
+    pub fn keys_since_clock(&self, node: u8, since: u64) -> Vec<String> {
+        self.engine.keys_since_clock(node, since)
     }
 
     /// Storage keys cujo relógio tem `counter_of(node) == counter` — o
@@ -6871,7 +6927,10 @@ impl Sgdb {
     /// Só age quando os órfãos ≥ `threshold` (`0` = sempre). Retorna quantos
     /// removeu. Idempotente; `Sgdb::delete` chama com o default.
     pub fn reclaim_bq_orphans(&mut self, threshold: usize) -> usize {
-        self.engine.reclaim_bq_orphans(threshold)
+        let n = self.engine.reclaim_bq_orphans(threshold);
+        // AUD-W2-08: só conta o reclaim EFETIVO (0 = abaixo do limiar).
+        self.metrics.bq_orphans_reclaimed += n as u64;
+        n
     }
 
     // ── L6 associative memory (v0.8, roadmap Phase 12) ────────────────────
@@ -7112,6 +7171,7 @@ impl Sgdb {
                         SgdbError::Corrupt => "storage corrupt",
                         SgdbError::Storage(m) => m,
                         SgdbError::Invalid(m) => m,
+                        SgdbError::AlreadyLocked => "database locked by another process",
                     },
                 });
                 return issues;
@@ -12803,6 +12863,7 @@ mod tests {
         // corpus_sums com vetores VAZIOS fazia o validate acusar drift
         // fantasma. Regressão: mount → validate sem issue de corpus_sums.
         db2.rebuild_indices().unwrap(); // garante pool semântico antes de medir
+        drop(db2); // AUD-W2-04: um writer por path
         let mut db3 =
             Sgdb::open_with_snapshot(1, crate::FileStorage::open(&path).unwrap()).unwrap();
         let issues = db3.validate();

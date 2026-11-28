@@ -19,7 +19,10 @@ use crate::memory_doc::{
 use crate::storage::{ScanResult, Storage, SgdbError};
 
 /// Contador monotônico de handles internos (ART / BQ ids).
-static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+///
+/// AUD-W2-09: `Counter` é portátil (AtomicU64 onde existe; par hi/lo + lock
+/// em alvos 32-bit sem `target_has_atomic = "64"`).
+static NEXT_ID: crate::counter::Counter = crate::counter::Counter::new(1);
 
 /// Namespace lateral de estado lógico (`sys/state/<storage_key>` → u8).
 /// Persistido via Storage CRU (não NMD1) — o contrato byte-idêntico com o OS
@@ -29,6 +32,53 @@ fn state_key(sk: &str) -> Vec<u8> {
     k.extend_from_slice(b"sys/state/");
     k.extend_from_slice(sk.as_bytes());
     k
+}
+
+/// AUD-W2-01 — índice do feed de resoluções por tick.
+///
+/// `sys/restick/<bucket:016x>/<tick:016x>/<memory_id>` → `[sk_len u16][sk][record]`.
+/// O bucket (`tick >> 12`) deixa o feed pular direto para o bucket do cursor em
+/// vez de varrer `sys/resolution/` inteiro; a largura HEX fixa preserva a ordem
+/// numérica dentro do bucket. `sys/restick_head` = maior tick indexado: a
+/// ausência da head significa DB anterior à 1.7.1 e cai na varredura legada.
+const RESTICK_PREFIX: &[u8] = b"sys/restick/";
+const RESTICK_PREFIX_STR: &str = "sys/restick/";
+const RESTICK_HEAD_KEY: &[u8] = b"sys/restick_head";
+const RESTICK_BUCKET_SHIFT: u32 = 12;
+
+fn restick_key(tick: u64, memory_id: &str) -> Vec<u8> {
+    let bucket = tick >> RESTICK_BUCKET_SHIFT;
+    let mut k = Vec::with_capacity(RESTICK_PREFIX.len() + 16 + 1 + 16 + 1 + memory_id.len());
+    k.extend_from_slice(RESTICK_PREFIX);
+    k.extend_from_slice(format!("{bucket:016x}/{tick:016x}/").as_bytes());
+    k.extend_from_slice(memory_id.as_bytes());
+    k
+}
+
+/// `[sk_len u16 LE][sk][record]` — a key do feed de resoluções não pode
+/// carregar a storage key (tem `/`), então ela viaja no valor: 1 write por
+/// resolução e 1 read por item de página.
+fn encode_restick_entry(rec: &ResolutionRecord, sk: &str) -> Result<Vec<u8>, SgdbError> {
+    let rec_bytes = rec.try_encode().map_err(SgdbError::Invalid)?;
+    let sk_len = u16::try_from(sk.len()).map_err(|_| SgdbError::Invalid("sk too long"))?;
+    let mut v = Vec::with_capacity(2 + sk.len() + rec_bytes.len());
+    v.extend_from_slice(&sk_len.to_le_bytes());
+    v.extend_from_slice(sk.as_bytes());
+    v.extend_from_slice(&rec_bytes);
+    Ok(v)
+}
+
+fn decode_restick_entry(bytes: &[u8]) -> Option<(ResolutionRecord, String)> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let n = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if bytes.len() < 2 + n {
+        return None;
+    }
+    let sk = core::str::from_utf8(&bytes[2..2 + n]).ok()?.to_string();
+    let rec = ResolutionRecord::decode(&bytes[2 + n..]).ok()?;
+    Some((rec, sk))
 }
 
 /// AUD-W1-07 — marcador PERSISTENTE de esquecimento (`sys/forgotten/<memory_id>`
@@ -322,6 +372,11 @@ impl AiosDatabaseEngine {
         self.storage.recovery_after_gap()
     }
 
+    /// AUD-W2-08: records válidos lidos depois da lacuna do recovery.
+    pub fn storage_recovery_recovered_records(&self) -> u64 {
+        self.storage.recovery_recovered_records()
+    }
+
     pub fn storage_supports_compact(&self) -> bool {
         self.storage.supports_compact()
     }
@@ -448,7 +503,7 @@ impl AiosDatabaseEngine {
             self.own_clock_watermark = doc.clock.counter_of(self.node_id);
         }
 
-        let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let id = NEXT_ID.next();
         let sk = doc.storage_key();
         // Regra 4: ART não suporta prefix-key (chave nova que é prefixo de uma
         // existente, ou vice-versa). Guarda na borda: rejeita ANTES de gravar
@@ -529,6 +584,9 @@ impl AiosDatabaseEngine {
                     let rk = rec.storage_key(&new_meta.memory_id);
                     let rec_bytes = rec.try_encode().map_err(SgdbError::Invalid)?;
                     self.storage.put(rk.as_bytes(), &rec_bytes)?;
+                    // AUD-W2-01: mesmo write, dois índices — a cadeia por
+                    // memória e o feed por tick.
+                    self.put_resolution_index(&rec, &sk)?;
                 }
             }
         }
@@ -1105,7 +1163,7 @@ fn create_resolution_record_if_concurrent(
             .collect();
         for (sk, bytes) in ram_keys {
             if let Ok(doc) = MemoryDoc::decode(&bytes) {
-                let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let id = NEXT_ID.next();
                 self.index_doc(id, &doc, &sk);
                 n += 1;
                 let own = doc.clock.counter_of(self.node_id);
@@ -1128,7 +1186,7 @@ fn create_resolution_record_if_concurrent(
                 return Ok(());
             }
             if let Ok(doc) = MemoryDoc::decode(bytes) {
-                let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let id = NEXT_ID.next();
                 self.index_doc(id, &doc, &sk);
                 n += 1;
                 // watermark: contador proprio nos docs (72B fixos)
@@ -1157,11 +1215,11 @@ fn create_resolution_record_if_concurrent(
                 let sk_meta = String::from_utf8_lossy(&mk[9..]).into_owned();
                 let overflow = m.clock_overflow.clone();
                 self.index_clock_entries(&sk_meta, &overflow);
-                // re-escrita idempotente do índice reverso (derivado da meta;
-                // reconstruível — storage = fonte da verdade)
+                // AUD-W2-02: NADA de reescrever `sys/version/` aqui. A
+                // entrada nasce no put/import (`persist_meta`/`ensure_meta`);
+                // reabrir um DB consistente tem de ser read-only — senão cada
+                // restart anexa N records ao log append-only.
                 let sk = String::from_utf8_lossy(&mk[9..]).into_owned(); // strip sys/meta/
-                self.storage
-                    .put(&version_key(&m.version_id), &encode_version_entry(&sk, &m)?)?;
                 // índice de entidades (derivado, reconstruível)
                 self.reindex_entities(&sk, &m);
             }
@@ -1325,7 +1383,7 @@ fn create_resolution_record_if_concurrent(
         // carrega ids por design (ADR-0011).
         let mut n = 0usize;
         for sk in &snap.art_keys {
-            let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let id = NEXT_ID.next();
             self.art.insert(sk, id);
             self.id_to_sk.insert(id, sk.clone());
             n += 1;
@@ -1365,7 +1423,7 @@ fn create_resolution_record_if_concurrent(
         // resolve id→sk, então a pareamento preserva o fingerprint — e o
         // pool semântico funciona COMPLETO no mount (sem leitura de docs).
         for (sk, words) in &snap.bq_entries {
-            let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let id = NEXT_ID.next();
             self.bq.insert(id, words.clone());
             self.id_to_sk.entry(id).or_insert_with(|| sk.clone());
         }
@@ -1882,27 +1940,35 @@ fn create_resolution_record_if_concurrent(
     /// seu clock `(node, last_seen)` e recebe só as memórias escritas
     /// DEPOIS. Varre as entradas do `clock_index` para o nó (bounded pelo
     /// contador do nó, não pelo corpus todo).
-    /// Feed incremental (v1.5.11): pares `(tick local, storage key)` escritos
-    /// DEPOIS de `since`, em ordem CRESCENTE de tick.
-    ///
-    /// `keys_since_clock` perde o tick (devolve so as keys), e o cursor do feed
-    /// E o tick — sem ele o chamador nao consegue retomar de onde parou.
-    pub fn changes_since_clock(&self, node: u8, since: u64) -> Vec<(u64, String)> {
-        // AUD-W1-09: `since + 1` estourava com `u64::MAX` (panic em debug,
-        // wrap para 0 em release → devolvia o corpus inteiro). Cursor no teto
-        // = nada depois dele.
-        if since == u64::MAX {
+    /// AUD-W2-01: página do feed — para em `max`, mas nunca no MEIO de um
+    /// tick (o cursor é o tick; cortar o grupo perderia keys para sempre).
+    pub fn changes_since_clock_limited(
+        &self,
+        node: u8,
+        since: u64,
+        max: usize,
+    ) -> Vec<(u64, String)> {
+        if since == u64::MAX || max == 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for ((n, c), keys) in self
+        let mut out: Vec<(u64, String)> = Vec::with_capacity(max.min(64));
+        let mut last_tick: Option<u64> = None;
+        'outer: for ((n, c), keys) in self
             .clock_index
             .range((node, since.saturating_add(1))..=(node, u64::MAX))
         {
-            if *n == node {
-                for k in keys {
-                    out.push((*c, k.clone()));
+            if *n != node {
+                continue;
+            }
+            for k in keys {
+                if out.len() >= max {
+                    match last_tick {
+                        Some(t) if *c == t => {}
+                        _ => break 'outer,
+                    }
                 }
+                out.push((*c, k.clone()));
+                last_tick = Some(*c);
             }
         }
         out
@@ -2045,6 +2111,143 @@ fn create_resolution_record_if_concurrent(
         }
         out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(out)
+    }
+
+    // ── Feed de resoluções por tick (AUD-W2-01) ───────────────────────────
+
+    /// Indexa um record de resolução no feed por tick (`sys/restick/`).
+    /// Side-table local ao nó, como `sys/resolution/` — não é wire type.
+    pub fn put_resolution_index(
+        &mut self,
+        rec: &ResolutionRecord,
+        sk: &str,
+    ) -> Result<(), SgdbError> {
+        let v = encode_restick_entry(rec, sk)?;
+        self.storage
+            .put(&restick_key(rec.tick, &rec.winner_memory_id), &v)?;
+        if self.resolution_head_tick()?.is_none_or(|h| rec.tick > h) {
+            self.storage
+                .put(RESTICK_HEAD_KEY, &rec.tick.to_le_bytes())?;
+        }
+        // Topo da cadeia POR MEMÓRIA: `latest_tick` do feed é o head real,
+        // não o maior tick desta página.
+        let mut lk = Vec::with_capacity(16 + rec.winner_memory_id.len());
+        lk.extend_from_slice(b"sys/restick_last/");
+        lk.extend_from_slice(rec.winner_memory_id.as_bytes());
+        self.storage.put(&lk, &rec.tick.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Topo da cadeia de resolução de uma memória (`None` = DB pré-1.7.1 ou
+    /// memória sem resolução); o feed usa para popular `latest_tick`.
+    pub fn resolution_latest_tick(
+        &mut self,
+        memory_id: &str,
+    ) -> Result<Option<u64>, SgdbError> {
+        let mut k = Vec::with_capacity(16 + memory_id.len());
+        k.extend_from_slice(b"sys/restick_last/");
+        k.extend_from_slice(memory_id.as_bytes());
+        match self.storage.get(&k)? {
+            Some(b) if b.len() == 8 => Ok(Some(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Maior tick já indexado (`None` = DB anterior à 1.7.1, sem índice).
+    pub fn resolution_head_tick(&mut self) -> Result<Option<u64>, SgdbError> {
+        match self.storage.get(RESTICK_HEAD_KEY)? {
+            Some(b) if b.len() == 8 => Ok(Some(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Página de resoluções com `tick > since`, em ordem de tick, com a
+    /// storage key que cada record resolve. Devolve `(itens, linhas_varridas)`
+    /// — o contador é o que `Metrics.feed_scanned` publica.
+    ///
+    /// Custo: O(buckets entre `since` e `head` + itens da página), nunca
+    /// O(total de resoluções). Sem `sys/restick_head` (DB antigo), varre o
+    /// prefixo legado UMA vez — migração, não caminho normal.
+    pub fn resolution_records_since(
+        &mut self,
+        since: u64,
+        max: usize,
+    ) -> Result<(Vec<(ResolutionRecord, String)>, usize), SgdbError> {
+        if max == 0 || since == u64::MAX {
+            return Ok((Vec::new(), 0));
+        }
+        let Some(head) = self.resolution_head_tick()? else {
+            return self.resolution_records_legacy(since, max);
+        };
+        if since >= head {
+            return Ok((Vec::new(), 0));
+        }
+        let mut out: Vec<(ResolutionRecord, String)> = Vec::new();
+        let mut scanned = 0usize;
+        let first = since.saturating_add(1) >> RESTICK_BUCKET_SHIFT;
+        let last = head >> RESTICK_BUCKET_SHIFT;
+        for bucket in first..=last {
+            if out.len() >= max {
+                break;
+            }
+            let prefix = format!("{RESTICK_PREFIX_STR}{bucket:016x}/");
+            for (_, v) in self.storage.scan_prefix(prefix.as_bytes())? {
+                scanned += 1;
+                if let Some((rec, sk)) = decode_restick_entry(&v) {
+                    if rec.tick > since {
+                        out.push((rec, sk));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|a| a.0.tick);
+        out.truncate(max);
+        Ok((out, scanned))
+    }
+
+    fn resolution_records_legacy(
+        &mut self,
+        since: u64,
+        max: usize,
+    ) -> Result<(Vec<(ResolutionRecord, String)>, usize), SgdbError> {
+        let rows = self.storage.scan_prefix(b"sys/resolution/")?;
+        let mut scanned = rows.len();
+        let mut recs: Vec<ResolutionRecord> = Vec::new();
+        for (_, v) in rows {
+            if let Ok(r) = ResolutionRecord::decode(&v) {
+                if r.tick > since {
+                    recs.push(r);
+                }
+            }
+        }
+        recs.sort_by_key(|r| r.tick);
+        recs.truncate(max);
+        // Um scan de metas, só para os mids da PÁGINA (migração, custo único
+        // na primeira sync após o upgrade).
+        let want: BTreeSet<String> = recs.iter().map(|r| r.winner_memory_id.clone()).collect();
+        let metas = self.storage.scan_prefix(b"sys/meta/")?;
+        scanned += metas.len();
+        let mut keys: BTreeMap<String, String> = BTreeMap::new();
+        for (mk, bytes) in metas {
+            if let Ok(m) = MemoryMeta::decode(&bytes) {
+                if want.contains(&m.memory_id) {
+                    keys.insert(m.memory_id, String::from_utf8_lossy(&mk[9..]).into_owned());
+                }
+            }
+        }
+        Ok((
+            recs.into_iter()
+                .map(|r| {
+                    let sk = keys.get(&r.winner_memory_id).cloned().unwrap_or_default();
+                    (r, sk)
+                })
+                .collect(),
+            scanned,
+        ))
     }
 
     // ── L6 relations (v0.8, roadmap Phase 12) ─────────────────────────────

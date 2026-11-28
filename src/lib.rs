@@ -105,6 +105,7 @@ pub mod crdt;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod lifecycle;
 
+mod counter;
 mod engine;
 mod fingerprint;
 mod math;
