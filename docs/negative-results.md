@@ -5,6 +5,24 @@ negative result is an asset: it stops the next agent from re-deriving it, and
 it is the main reason to trust the positive numbers. Each entry names the
 artifact that reproduces it.
 
+## ANN + re-ranking para recall@10 (AUD-W3-02, v1.7.2) — NAO ADOTADO
+
+- **Benchmark:** `examples/bench_ann_rerank.rs` (fixture do aceite: 10k × 256,
+  LCG, 50 queries, k=10, verdade por cosseno exato).
+- **Result:** alvo `recall@10 >= 0,80` NAO atingido. `recall_oversampled` satura
+  em **40%** (ov=32/64/128: 40% a 2,1/4,7/9,9 ms por query). O MESMO pool montado
+  a mao (`top_k_f32` ∪ `top_k_f32_minus_mean` + rescore FP32) chega a **100%**
+  com 2,5x do ADC-lite 1x (599 µs). RaBitQ + rerank: **0%** (ordenando
+  ascendente, 15-56% — o estimador esta ANTI-correlacionado). IVF-Flat: 88%/100%
+  com nprobe=4/8, mas ~1,42 s/query (retreina k-means por query).
+- **Decision:** nada ligado por default; `AnnMode::RaBitQ` e
+  `tests/ann_quality.rs` nao foram criados (nao ha modo a pinar sem um caminho
+  que atinja o alvo). Tabela completa em `BENCHMARKS.md` §AUD-W3-02.
+- **Lesson:** o gargalo e' o **pool de candidatos**, nao a quantizacao nem o
+  rerank (mesma conclusao do v1.4.4). Investigacao aberta: por que o pool do
+  `recall_impl` satura em 40% quando o pool equivalente montado por fora chega a
+  100%.
+
 ## IDX2 como default do fast-mount (P5, v1.7.0) — NAO FLIPADO
 
 - **Benchmark:** `examples/bench_hotpaths.rs` (`open`/rebuild em `FileStorage`)

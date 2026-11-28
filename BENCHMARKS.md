@@ -451,6 +451,55 @@ natural a remoção, ou a reimplementação com a rotação — mas só com dema
 medida, como a casa faz.
 
 
+## AUD-W3-02 (1.7.2) — recall@10 com re-ranking em 10k × 256
+
+`cargo run --release --example bench_ann_rerank` — a fixture que a auditoria
+pediu (10k × 256, LCG determinístico, 20 clusters de 500, 50 queries, k=10,
+ground truth por cosseno FP32 exato), três caminhos medidos no MESMO corpus.
+Objetivo declarado: `recall@10 ≥ 0,80` com latência ≤ 3× o ADC-lite.
+
+| caminho | recall@10 | µs/query | vs ADC-lite ov=1 |
+|---|---|---|---|
+| ADC-lite dual (pool à mão) ov=1 | 6% | 239 | 1,0× |
+| ADC-lite dual (pool à mão) ov=4 | 27% | 198 | 0,8× |
+| ADC-lite dual (pool à mão) ov=16 | 71% | 288 | 1,2× |
+| ADC-lite dual (pool à mão) ov=64 | **100%** | 599 | 2,5× |
+| ADC-lite dual (pool à mão) ov=200 | 100% | 1543 | 6,5× |
+| `recall_oversampled` ov=1 | 6% | 272 | 1,1× |
+| `recall_oversampled` ov=16 | 34% | 1204 | 5,0× |
+| `recall_oversampled` ov=32 | 40% | 2143 | 9,0× |
+| `recall_oversampled` ov=64 | 40% | 4697 | 19,7× |
+| `recall_oversampled` ov=128 | 40% | 9921 | 41,6× |
+| IVF-Flat (`recall_ann_ivf`) nprobe=4 | 88% | 1 426 000 | ~5 980× |
+| IVF-Flat nprobe=8 | 100% | 1 430 000 | ~6 000× |
+| RaBitQ + rerank FP32 (k_rr=200) | 0% | 3 990 | 16,7× |
+| RaBitQ + rerank ASCENDENTE (k_rr=200) | 56% | — | — |
+
+Três leituras:
+
+1. **O `rerank` não é o gargalo — o pool é.** Com o MESMO rerank FP32, a
+   diferença entre 27% e 100% é só o tamanho do pool de candidatos. É a mesma
+   conclusão do v1.4.4 (`recall@5 pós-RaBitQ`), agora em 10k × 256 e em
+   `recall@10`.
+2. **RaBitQ continua fora, e pior: está anti-correlacionado.** Ordenado pelo
+   estimador (DESC, o ranking pretendido) o recall@10 é **0%** em todos os
+   `k_rr`; ordenado ASCENDENTE sobe para 15%/56%. Sem a rotação aleatória do
+   paper (Householder por era, não implementada), o snap `±1/√d` não preserva
+   direção — o negativo pinado em `src/rabitq.rs` é este, e o
+   `set_proj_correction` não muda nada.
+3. **O IVF-Flat acerta o recall a um custo absurdo**: `recall_ann_ivf` coleta os
+   vetores do storage e RETREINA o k-means por query (1,4 s/query em 10k docs).
+   `nprobe=4` já entrega 88%, mas o custo é ~5 000× o ADC-lite — não é um
+   caminho utilizável até o índice IVF ser persistido (não é escopo do W3-02).
+
+**Veredito: alvo NÃO atingido no core.** `recall_oversampled` satura em **40%**
+mesmo com 128× de orçamento (mais candidatos não melhoram nada e o custo cresce
+linear), enquanto o pool equivalente montado à mão — `top_k_f32` ∪
+`top_k_f32_minus_mean`, rescore FP32 — chega a 100% com 2,5× de custo. A
+diferença fica registrada como **investigação aberta** (pool do `recall_impl`
+vs rescorar o pool montado por fora); nenhum default foi mudado e nenhum modo
+`AnnMode::RaBitQ` foi ligado.
+
 ## LongMemEval-S — benchmark público (release 1.5.7)
 
 Primeiro número de retrieval do nsgdb comparável a outro projeto: 500 perguntas

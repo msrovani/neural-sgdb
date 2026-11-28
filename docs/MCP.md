@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.7.1)
+## Contrato atual (v1.7.2)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.7.1` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.7.2` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,7 +53,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.7.1`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.7.2`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -134,7 +134,7 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 |-------|-----|
 | `scopes_to_probe` | Scopes a recallar no início (inclui `unseen` do default) |
 | `steps` | Ritual gather → act |
-| `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` |
+| `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` (imposto no storage: `<db>.lock` via LockFileEx/flock — `src/storage.rs`, `SgdbError::AlreadyLocked`) |
 | `telepathy_when` | Quando usar `p2p` (DBs/nós distintos) |
 | `embedder_host` | Caminho semântico fora do core (ADR-0008) |
 
@@ -313,7 +313,7 @@ Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 | Backend | Persistência | Durabilidade | Recuperação | Notas |
 |---------|--------------|--------------|-------------|-------|
 | `InMemory` | Nenhuma | VOLATILE | N/A | Testes/prototipagem. Dados perdidos ao encerrar processo. |
-| `FileStorage` | Arquivo append-log (`.db`) | FLUSHED por padrão; `sync_durable()`/`compact()` com fsync | CRC recovery: record inválido no meio é PULADO (varredura byte a byte) e a leitura continua; só a cauda sem record válido é truncada; last-wins por chave, skip tombstones. `metrics.skipped_bytes`/`recovered_after_gap` contam o que foi pulado. Rebuild de índices derivado no `open()`. | Compaction atômica e durável: `sync_all` no tmp antes do rename + fsync do diretório no Unix (Windows: só o tmp, limite do std). Lazy handle após writes; tmp órfão é removido no `open()`. Append que falha faz rollback do comprimento (sem lixo parcial). |
+| `FileStorage` | Arquivo append-log (`.db`) | FLUSHED por padrão; `sync_durable()`/`compact()` com fsync | CRC recovery (`FileStorage::open` em `src/storage.rs`): record inválido no meio é PULADO (varredura byte a byte) e a leitura continua; só a cauda sem record válido é truncada; last-wins por chave, skip tombstones. `metrics.skipped_bytes`/`recovered_after_gap` contam o que foi pulado. Rebuild de índices derivado no `open()`. | Compaction atômica e durável (`FileStorage::compact`): `sync_all` no tmp antes do rename + fsync do diretório no Unix (Windows: só o tmp, limite do std). Lazy handle após writes; tmp órfão é removido no `open()`. Append que falha faz rollback do comprimento (sem lixo parcial). |
 | `TickvFile` | Volume TKLV/TKCK byte-exact | FLUSHED por padrão; `sync_durable()` faz `sync_all` (power loss) | Fast-mount via TKCK quando válido; fallback para `scan_volume`. Append primeiro, invalidação in-place do record antigo depois (append que falha preserva o valor anterior). | OS-readable, checkpoint como último registro; `compact()` reescreve live set + TKCK (v1.6.2). |
 
 **Semântica de retenção:** `set_state`/`supersede`/`forget` são lógicas (side-tables). `delete` é físico (tombstone + limpeza de índices/side-tables). `expire_old` invalida por janela temporal. Decay marca estado `Decayed` abaixo do limiar (recall `active-only` ignora; histórico via `recall_historical`).

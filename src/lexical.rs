@@ -33,6 +33,25 @@ pub fn tokenize_for_rerank(text: &str) -> Vec<String> {
     tokenize(text)
 }
 
+/// AUD-W3-01: parametros do Okapi BM25. `k1` controla a saturacao do TF (quanto
+/// a repeticao do termo ainda ajuda) e `b` a forca da penalidade de comprimento
+/// (`b=0` ignora o tamanho do doc, `b=1` normaliza por completo). 1.2/0.75 sao
+/// os defaults classicos e o piso usado pela literatura.
+pub const BM25_K1: f32 = 1.2;
+/// AUD-W3-01: ver [`BM25_K1`].
+pub const BM25_B: f32 = 0.75;
+
+/// AUD-W3-01: IDF do BM25 no formato do Lucene — `ln(1 + (N - df + 0.5)/(df +
+/// 0.5))`. A variante classica `ln((N - df + 0.5)/(df + 0.5))` fica NEGATIVA
+/// quando o termo aparece em mais da metade dos docs; o `1 +` mantem o peso
+/// positivo e ainda leva a ~0 quando `df == N` (termo sem poder discriminante,
+/// `ln(1 + 0.5/(N+0.5))`). Termo em TODOS os docs continua casando (`matched_
+/// terms` e' contrato do `Hit`), so pesa ~nada.
+#[inline]
+pub fn bm25_idf(n_docs: f32, df: f32) -> f32 {
+    ln_f32(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+}
+
 /// Índice invertido: termo → (storage_key → freq), mais comprimentos.
 #[derive(Default)]
 pub struct LexicalIndex {
@@ -43,6 +62,10 @@ pub struct LexicalIndex {
     /// Nao entra no fingerprint: e' derivavel das postings.
     terms_of: BTreeMap<String, Vec<String>>,
     n_docs: u32,
+    /// AUD-W3-01: soma dos `doc_len` (comprimento medio do corpus, `avgdl`).
+    /// Derivavel de `doc_len`, mas recomputar a cada query seria O(docs) por
+    /// busca; mantido no add/remove e reconstruido no restore do snapshot.
+    total_len: u64,
 }
 
 impl LexicalIndex {
@@ -62,6 +85,7 @@ impl LexicalIndex {
             return;
         }
         self.n_docs = self.n_docs.saturating_add(1);
+        self.total_len = self.total_len.saturating_add(toks.len() as u64);
         self.doc_len.insert(String::from(key), toks.len() as u32);
         let mut tf: BTreeMap<String, u32> = BTreeMap::new();
         for t in &toks {
@@ -82,6 +106,7 @@ impl LexicalIndex {
         };
         // recontagem simples: subtrai o doc removido (n_docs >= 1 garantido)
         self.n_docs = self.n_docs.saturating_sub(1);
+        self.total_len = self.total_len.saturating_sub(n as u64);
         match self.terms_of.remove(key) {
             // caminho normal (add/rebuild): so os termos DESTE doc
             Some(terms) => {
@@ -169,7 +194,10 @@ impl LexicalIndex {
 
     /// Restaura UMA entrada de doc_len do snapshot.
     pub(crate) fn restore_doc_len(&mut self, doc: String, len: u32) {
-        self.doc_len.insert(doc, len);
+        if let Some(old) = self.doc_len.insert(doc, len) {
+            self.total_len = self.total_len.saturating_sub(old as u64);
+        }
+        self.total_len = self.total_len.saturating_add(len as u64);
     }
 
     /// Restaura o n_docs do snapshot (contrato do idf do BM25).
@@ -177,39 +205,75 @@ impl LexicalIndex {
         self.n_docs = n;
     }
 
-    /// BM25-ish: log-tf × idf, soma por termo da query. Retorna (key, score,
-    /// termos da query que casaram) desc (determinístico por key no empate).
-    /// Os termos casados são o grounding do hit (v1.1.6) — o consumidor vê o
-    /// "porquê" do casamento sem re-tokenizar.
-    #[inline]
-    pub fn search(&self, query: &str, k: usize) -> Vec<(String, f32, Vec<String>)> {
-        let toks = tokenize(query);
-        // dedup + cap (DoS bound 10): query gigante (1MiB tokenizada ~100k termos) sem cap aloca O(N)
+    /// Termos unicos da query, deduplicados e capados (DoS bound 1024: uma
+    /// query de 1 MiB tokenizada alocaria O(tokens) sem cap).
+    fn query_terms(query: &str) -> BTreeMap<String, ()> {
         let mut uniq: BTreeMap<String, ()> = BTreeMap::new();
-        for t in toks {
+        for t in tokenize(query) {
             if uniq.len() >= 1024 {
                 break;
             }
             uniq.insert(t, ());
         }
+        uniq
+    }
+
+    /// AUD-W3-01: acumula o score Okapi BM25 de cada doc para os termos da
+    /// query. Uma implementacao so — `search` e `search_fast` eram duas copias
+    /// do mesmo laco (e a regra duplicada diverge; licao v1.1.25/26).
+    ///
+    /// `score = sum_t idf(t) · tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))`
+    ///
+    /// `with_terms` coleta tambem os termos que casaram (grounding do `Hit`).
+    fn accumulate(
+        &self,
+        query: &str,
+        with_terms: bool,
+    ) -> (BTreeMap<String, f32>, BTreeMap<String, Vec<String>>) {
+        let uniq = Self::query_terms(query);
         let mut scores: BTreeMap<String, f32> = BTreeMap::new();
         let mut matched: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let n = self.n_docs.max(1) as f32;
+        // avgdl: comprimento medio do corpus. Corpus vazio/1 doc cai em 1.0
+        // (sem avgdl o denominador viraria 0 e o score, NaN).
+        let avgdl = if self.n_docs == 0 || self.total_len == 0 {
+            1.0
+        } else {
+            self.total_len as f32 / self.n_docs as f32
+        };
         for t in uniq.keys() {
             let Some(plist) = self.postings.get(t) else {
                 continue;
             };
-            let df = plist.len() as f32;
-            let idf = ln_f32((n + 1.0) / (df + 1.0)) + 1.0;
+            let idf = bm25_idf(n, plist.len() as f32);
             for (key, f) in plist {
-                let tf = 1.0 + ln_f32(*f as f32);
-                *scores.entry(key.clone()).or_insert(0.0) += tf * idf;
-                matched.entry(key.clone()).or_default().push(t.clone());
+                let tf = *f as f32;
+                let dl = *self.doc_len.get(key).unwrap_or(&1) as f32;
+                let norm = 1.0 - BM25_B + BM25_B * (dl / avgdl);
+                let s = idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm);
+                *scores.entry(key.clone()).or_insert(0.0) += s;
+                if with_terms {
+                    matched.entry(key.clone()).or_default().push(t.clone());
+                }
             }
         }
+        (scores, matched)
+    }
+
+    /// BM25: score por termo da query, saturado no TF e normalizado pelo
+    /// comprimento do doc (AUD-W3-01). Retorna (key, score, termos da query
+    /// que casaram) desc (deterministico por key no empate).
+    /// Os termos casados sao o grounding do hit (v1.1.6) — o consumidor ve o
+    /// "porque" do casamento sem re-tokenizar.
+    #[inline]
+    pub fn search(&self, query: &str, k: usize) -> Vec<(String, f32, Vec<String>)> {
+        let (scores, mut matched) = self.accumulate(query, true);
         let mut out: Vec<(String, f32, Vec<String>)> = scores
             .into_iter()
-            .map(|(k, s)| (k.clone(), s, matched.remove(&k).unwrap_or_default()))
+            .map(|(key, s)| {
+                let terms = matched.remove(&key).unwrap_or_default();
+                (key, s, terms)
+            })
             .collect();
         out.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -221,30 +285,10 @@ impl LexicalIndex {
     }
 
     /// Fast path sem `matched_terms` — para rerank interno e oversample onde o
-    /// grounding não é necessário. Evita alloc de `Vec<String>` por hit (MG2).
+    /// grounding nao e necessario. Evita alloc de `Vec<String>` por hit (MG2).
     #[inline]
     pub fn search_fast(&self, query: &str, k: usize) -> Vec<(String, f32)> {
-        let toks = tokenize(query);
-        let mut uniq: BTreeMap<String, ()> = BTreeMap::new();
-        for t in toks {
-            if uniq.len() >= 1024 {
-                break;
-            }
-            uniq.insert(t, ());
-        }
-        let mut scores: BTreeMap<String, f32> = BTreeMap::new();
-        let n = self.n_docs.max(1) as f32;
-        for t in uniq.keys() {
-            let Some(plist) = self.postings.get(t) else {
-                continue;
-            };
-            let df = plist.len() as f32;
-            let idf = ln_f32((n + 1.0) / (df + 1.0)) + 1.0;
-            for (key, f) in plist {
-                let tf = 1.0 + ln_f32(*f as f32);
-                *scores.entry(key.clone()).or_insert(0.0) += tf * idf;
-            }
-        }
+        let (scores, _) = self.accumulate(query, false);
         let mut out: Vec<(String, f32)> = scores.into_iter().collect();
         out.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -280,15 +324,125 @@ mod tests {
             vec!["md/L2/c", "md/L2/a"],
             "ranking BM25 mudou — a precisao do polyfill mudou: {got:?}"
         );
-        // c vence a: mais termos raros + repeticao (TF) — e `ln_f32` entra
-        // tanto no IDF quanto no TF, entao a ordem E os scores pinam o polyfill.
-        let want = [5.614_191_f32, 4.560_493_5_f32];
+        // c vence a: mais termos raros + repeticao (TF saturado) — e `ln_f32`
+        // entra tanto no IDF quanto na normalizacao de comprimento, entao a
+        // ordem E os scores pinam o polyfill.
+        //
+        // AUD-W3-01: os valores foram ATUALIZADOS de proposito (o score virou
+        // Okapi BM25 com k1/b/avgdl; antes era log-tf x idf sem saturacao nem
+        // penalidade de comprimento, 5.614191/4.5604935). A ORDEM nao mudou —
+        // este teste continua sendo o guard da precisao do `ln_f32`.
+        let want = [2.250_216_7_f32, 1.989_030_8_f32];
         for ((_, score, _), w) in got.iter().zip(want.iter()) {
             let rel = ((score - w) / w).abs();
             assert!(rel < 1e-6, "score BM25 mudou: got={score} want={w}");
         }
         // b e d nao casam termo nenhum: BM25 exige match, nao cortesia.
         assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    /// AUD-W3-01: o mesmo termo em doc curto e em doc longo NAO empata — `b`
+    /// normaliza pelo comprimento e o doc curto vence. Mutacao: fixar `b=0`
+    /// (constante) faz este teste falhar (as duas pontuacoes igualam).
+    #[test]
+    fn bm25_penalizes_long_documents() {
+        use alloc::vec;
+        let mut idx = LexicalIndex::new();
+        idx.add("md/L2/short", "alpha beta gamma delta epsilon");
+        // 1.000 tokens, mesmo termo uma vez, o resto preenchimento.
+        let mut long = String::from("alpha");
+        for i in 0..999 {
+            long.push(' ');
+            long.push_str(if i % 2 == 0 { "filler" } else { "noise" });
+        }
+        idx.add("md/L2/long", &long);
+        for i in 0..8 {
+            idx.add(&alloc::format!("md/L2/bg{i}"), "unrelated other text here");
+        }
+        let got = idx.search("alpha", 2);
+        assert_eq!(
+            got.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["md/L2/short", "md/L2/long"],
+            "BM25 tem de penalizar o doc longo: {got:?}"
+        );
+        let (s_short, s_long) = (got[0].1, got[1].1);
+        assert!(
+            s_short > s_long * 1.5,
+            "penalidade fraca: short={s_short} long={s_long}"
+        );
+    }
+
+    /// AUD-W3-01: termo presente em TODOS os docs carrega (quase) nenhuma
+    /// informacao — o IDF de Lucene tende a 0 conforme `df -> N`. O nome do
+    /// teste do plano diz "zero"; a formula `ln(1 + .5/(N+.5))` nunca e'
+    /// exatamente 0, entao o assert e' o limite medido, nao uma ficcao.
+    #[test]
+    fn bm25_idf_zero_for_term_in_every_doc() {
+        let common = bm25_idf(2000.0, 2000.0);
+        let rare = bm25_idf(2000.0, 1.0);
+        assert!(common < 1e-3, "idf de termo universal devia tender a 0: {common}");
+        assert!(rare > 5.0, "idf de termo raro devia ser alto: {rare}");
+        assert!(rare / common > 1000.0, "razao raro/comum: {rare}/{common}");
+        // E no indice: um termo em todos os docs casa (matched_terms e' do
+        // contrato) mas nao decide o ranking.
+        use alloc::vec;
+        let mut idx = LexicalIndex::new();
+        idx.add("md/L2/a", "common alpha");
+        idx.add("md/L2/b", "common beta");
+        let got = idx.search("common", 2);
+        assert_eq!(got.len(), 2, "termo universal ainda casa: {got:?}");
+        let want = vec!["md/L2/a", "md/L2/b"];
+        assert_eq!(
+            got.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>(),
+            want,
+            "peso ~0 => desempate por key: {got:?}"
+        );
+    }
+
+    /// AUD-W3-01: `search` e `search_fast` compartilham o MESMO acumulador —
+    /// os scores tem de ser identicos (o fast path so omite `matched_terms`).
+    /// Mutacao: mudar um dos dois call-sites (ex. remover a normalizacao de
+    /// comprimento de um deles) quebra esta paridade.
+    #[test]
+    fn search_and_search_fast_share_the_scorer() {
+        use alloc::vec;
+        let mut idx = LexicalIndex::new();
+        idx.add("md/L2/a", "rust memory database agent recall");
+        idx.add("md/L2/b", "python web framework routing");
+        idx.add("md/L2/c", "rust agent memory recall recall");
+        idx.add("md/L2/d", "unrelated filler text here");
+        let slow = idx.search("rust memory recall", 4);
+        let fast = idx.search_fast("rust memory recall", 4);
+        assert_eq!(slow.len(), fast.len(), "{slow:?} vs {fast:?}");
+        for (a, b) in slow.iter().zip(fast.iter()) {
+            assert_eq!(a.0, b.0, "ordem divergiu: {slow:?} vs {fast:?}");
+            assert_eq!(a.1, b.1, "score divergiu em {}: {} vs {}", a.0, a.1, b.1);
+        }
+        let _ = vec![0u8];
+    }
+
+    /// AUD-W3-01: `avgdl`/`total_len` sobrevivem ao update (overwrite) e ao
+    /// remove — sem isso a normalizacao de comprimento envelhece e o ranking
+    /// deriva conforme a sessao escreve.
+    #[test]
+    fn avgdl_tracks_overwrite_and_remove() {
+        let mut idx = LexicalIndex::new();
+        idx.add("md/L2/a", "alpha beta gamma");
+        idx.add("md/L2/b", "delta");
+        // overwrite do a: 3 -> 1 token
+        idx.add("md/L2/a", "alpha");
+        idx.remove("md/L2/b");
+        let mut fresh = LexicalIndex::new();
+        fresh.add("md/L2/a", "alpha");
+        let got = idx.search("alpha", 1);
+        let want = fresh.search("alpha", 1);
+        assert_eq!(got.len(), 1);
+        assert!(
+            (got[0].1 - want[0].1).abs() < 1e-6,
+            "estado derivado envelheceu: {} vs {}",
+            got[0].1,
+            want[0].1
+        );
     }
 
     /// v1.7.0 (P3): o reverso doc->termos nao pode mudar o estado observavel.

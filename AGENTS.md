@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.0 (agentic MCP contract 1.7.0):** Vocabulário ÚNICO
+**Shipped crate is 1.7.2 (agentic MCP contract 1.7.2):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **499 / 515 / 416** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **505 / 521 / 422** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,42 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Release 1.7.2 — Onda 3 da auditoria: BM25 real, auditoria ancorada, ANN recusado (2026-11-28)
+
+Onda 3 de `docs/AUDIT-1.7.1.md` (W3-01…W3-07), sem bump de formato de wire.
+Contrato MCP **1.7.2** (superfície visível: `curate op=audit_verify` ganhou
+`expected_head` e devolve dois campos). Matriz: lib **505**, p2p **521**, no_std
+**422**, multi_agent **21**, hot test **236/0**.
+
+- **W3-01 — lexical virou Okapi BM25** (`src/lexical.rs`): `k1=1.2`, `b=0.75`,
+  IDF Lucene `ln(1+(N−df+0.5)/(df+0.5))`, `avgdl` incremental; `search` e
+  `search_fast` delegam ao MESMO `accumulate` (a regra duplicada divergia). É a
+  única mudança de RANKING da linha 1.7 e está no CHANGELOG: todo termo casado
+  pontua (sem stopwords) e doc longo perde prioridade. Golden de ranking
+  atualizado de propósito; Block-Max WAND não entrou.
+- **W3-02 — ANN com re-ranking: NEGADO com medição.** `examples/bench_ann_rerank.rs`
+  (10k×256, 50 queries, k=10): `recall_oversampled` satura em **40%** mesmo com
+  128× de orçamento, enquanto o mesmo pool montado à mão chega a 100% com 2,5× do
+  ADC-lite; RaBitQ+rerank 0% (estimador anti-correlacionado); IVF-Flat acerta a
+  1,4 s/query. O gargalo é o POOL, não o rerank — nada ligado por default.
+- **W3-03 — auditoria: verificação fechada, HMAC deferido.** `tail_truncated`/
+  `anchor_ok`, `sys/audit/head` (seq+hash do último elo, 16 B LE) gravado em todo
+  append, `audit_verify_anchored`; `tests/audit_chain.rs` 3/3 no release gate.
+  HMAC/chave do host e algoritmo por chain ficam para 1.8 (contrato novo).
+- **W3-05 — crash harness permanente**: `tests/fault_injection.rs` (`CrashStorage`
+  + 6 testes) no `release-gate.sh`.
+- **W3-06/W3-07 — prosa e dívida menor**: `open_with_snapshot` diz o que viaja
+  (o BQ **viaja**), `docs/MCP.md`/README apontam `FileStorage::open|compact` e o
+  lock `<db>.lock`; `collect_clock_range` único; `bq_live` deixa de ser
+  lido-e-descartado (mount valida e cai no rebuild); mojibake de
+  `mcp_server.rs`/`mcp_client.rs` corrigido.
+- **W3-04 — negado**: Miri/ASan/fuzz/coverage sem toolchain no host; step de CI
+  não executado é gate falso (v1.4.5). `cargo fmt --check` segue fora do gate
+  (árvore precisa de um commit isolado de `fmt`).
+- **Lição nova**: fixture de hot test com palavra do corpus não é "query vazia" —
+  `consulta-que-nao-existe-xyz-123` casava o `nao` de um doc semeado e só passava
+  por acidente de ordem. Fixture de vazio tem de usar token inexistente.
 
 ## Release 1.5.6 — o que o uso real apontou (2026-11-10)
 

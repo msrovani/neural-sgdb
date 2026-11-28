@@ -1410,14 +1410,12 @@ fn create_resolution_record_if_concurrent(
                 self.corpus_sums = rec;
             }
         }
-        // BQ: geometria sem bitvecs — os vetores efetivos viriam dos docs, e
-        // lê-los seria o rebuild. O fast-mount V1 monta o BQ VAZIO com a
-        // largura de era correta: o recall semântico devolve pool vazio até o
-        // primeiro reinforce/recompaction, MAS o fp validado abaixo garante
-        // que o bitvec-morto é detectado. VER ADR-0009: "wrong invalidation →
-        // silent recall bugs até o fallback ser provado" — por isso o caminho
-        // do `open` SÓ usa fast-mount quando o caller pedir explicitamente;
-        // o default segue full rebuild (política honesta antes de rápida).
+        // BQ: o snapshot CARREGA os bitvecs (`bq_entries` = pares storage_key +
+        // words), então o pool semântico responde COMPLETO no mount, sem ler
+        // documento nenhum. A geometria (words_per_vec) vem do header; a
+        // contagem viva é conferida logo abaixo (ADR-0009 §3, v1.2.0(d): o
+        // "mount V1 com BQ vazio" é histórico). O que ainda exige rebuild é a
+        // soma f64 do corpus — recomputada acima, porque não é associativa.
         self.bq.words_per_vec = snap.bq_words_per_vec as usize;
         // Bitvecs: pares (sk, words) do snapshot → BQ com ids NOVOS. O fp
         // resolve id→sk, então a pareamento preserva o fingerprint — e o
@@ -1427,7 +1425,22 @@ fn create_resolution_record_if_concurrent(
             self.bq.insert(id, words.clone());
             self.id_to_sk.entry(id).or_insert_with(|| sk.clone());
         }
-        let _ = snap.bq_live;
+        // AUD-W3-07: `bq_live` era lido e DESCARTADO. Agora e' checagem de
+        // consistencia: o snapshot diz quantos vetores vivos (id -> storage
+        // key) o BQ tinha; todo entry remontado vira vivo, entao a contagem
+        // tem de bater. Diferenca = snapshot mentiroso/truncado -> rebuild
+        // (o fp nao pega: ele conta vivos, nao entries).
+        if snap.bq_live != self.bq_live_count() as u64 {
+            self.art.clear();
+            self.bq.clear();
+            self.entity_index.clear();
+            self.id_to_sk.clear();
+            self.sk_ids.clear();
+            self.indexed_dims.clear();
+            self.corpus_sums.clear();
+            self.lexical = LexicalIndex::new();
+            return Ok(None);
+        }
         // Lexical: postings/doc_len/n_docs vem do snapshot — o fp cobre o
         // lexical (ADR-0011), então sem isto o mount nunca validaria.
         for (term, docs) in &snap.lexical_postings {
@@ -1940,9 +1953,15 @@ fn create_resolution_record_if_concurrent(
     /// seu clock `(node, last_seen)` e recebe só as memórias escritas
     /// DEPOIS. Varre as entradas do `clock_index` para o nó (bounded pelo
     /// contador do nó, não pelo corpus todo).
-    /// AUD-W2-01: página do feed — para em `max`, mas nunca no MEIO de um
-    /// tick (o cursor é o tick; cortar o grupo perderia keys para sempre).
-    pub fn changes_since_clock_limited(
+    ///
+    /// AUD-W3-07: implementação ÚNICA de `changes_since_clock_limited` e
+    /// `keys_since_clock` (eram dois laços copiados sobre o mesmo range, com a
+    /// regra "nunca cortar no meio de um tick" só em um deles).
+    ///
+    /// Página do feed: para em `max`, mas nunca no MEIO de um tick (o cursor é
+    /// o tick; cortar o grupo perderia keys para sempre). `max == usize::MAX`
+    /// devolve o range inteiro.
+    pub(crate) fn collect_clock_range(
         &self,
         node: u8,
         since: u64,
@@ -1974,20 +1993,20 @@ fn create_resolution_record_if_concurrent(
         out
     }
 
+    pub fn changes_since_clock_limited(
+        &self,
+        node: u8,
+        since: u64,
+        max: usize,
+    ) -> Vec<(u64, String)> {
+        self.collect_clock_range(node, since, max)
+    }
+
     pub fn keys_since_clock(&self, node: u8, since: u64) -> Vec<String> {
-        if since == u64::MAX {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for ((n, _c), keys) in self
-            .clock_index
-            .range((node, since.saturating_add(1))..=(node, u64::MAX))
-        {
-            if *n == node {
-                out.extend(keys.iter().cloned());
-            }
-        }
-        out
+        self.collect_clock_range(node, since, usize::MAX)
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect()
     }
 
     /// Acesso cru a uma side-table (escape hatch para metadados de
@@ -2875,6 +2894,91 @@ pub fn remember_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD-W3-07: `changes_since_clock_limited` e `keys_since_clock` sao a
+    /// MESMA varredura do `clock_index` — a versao de keys e o range inteiro
+    /// sem o `max`, e a pagina nunca corta um tick no meio. Mutacao: mudar um
+    /// dos dois caminhos (ex. `keys_since_clock` voltar a varrer sem o range
+    /// limite) quebra a paridade.
+    #[test]
+    fn clock_range_shared_matches_both_paths() {
+        let mut e = AiosDatabaseEngine::new(1, Box::new(crate::storage::InMemory::new()));
+        for i in 0..4u8 {
+            let key = alloc::format!("md/L3/clockshared/{i:03}");
+            let mut doc = MemoryDoc::new(MemoryLayer::L3EpisodicLong, &key, alloc::vec![i]);
+            doc.clock.tick(1);
+            e.put(doc).unwrap();
+        }
+        let full = e.collect_clock_range(1, 0, usize::MAX);
+        assert_eq!(full.len(), 4, "uma entrada por write local: {full:?}");
+        let keys: alloc::vec::Vec<String> = full.iter().map(|(_, k)| k.clone()).collect();
+        assert_eq!(e.keys_since_clock(1, 0), keys, "keys == range inteiro");
+        // `since` corta: cada write tickou um contador distinto.
+        let after_first = e.keys_since_clock(1, full[0].0);
+        assert_eq!(after_first.len(), 3, "{after_first:?}");
+        // Pagina de 1: para no tick, nunca no meio dele. Como cada tick tem
+        // uma key so, a pagina e' exatamente 1 — e o cursor (o tick devolvido)
+        // e' o indice da proxima chamada.
+        let page = e.changes_since_clock_limited(1, 0, 1);
+        assert_eq!(page.len(), 1, "{page:?}");
+        assert_eq!(page[0].0, full[0].0);
+        let rest = e.changes_since_clock_limited(1, page[0].0, usize::MAX);
+        assert_eq!(rest.len(), 3, "{rest:?}");
+        // max = 0 e since = u64::MAX: nada (sem overflow de `since + 1`).
+        assert!(e.changes_since_clock_limited(1, 0, 0).is_empty());
+        assert!(e.keys_since_clock(1, u64::MAX).is_empty());
+    }
+
+    /// AUD-W3-07: `bq_live` no snapshot deixou de ser lido-e-descartado; um
+    /// snapshot que MENTE a contagem de vetores vivos cai no rebuild (o fp
+    /// sozinho nao pega: ele conta vivos, nao entries).
+    #[test]
+    fn mount_rejects_lying_bq_live() {
+        use crate::idx_snapshot::{idx2_join, idx2_part_key, idx2_split, Idx2Header, IndexSnapshot};
+        let mut e = AiosDatabaseEngine::new(1, Box::new(crate::storage::InMemory::new()));
+        let key = "md/L4/live/001";
+        let v = [1.0f32, 0.0, 0.0, 0.0];
+        let mut payload = alloc::vec::Vec::new();
+        for f in v {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, key, payload);
+        // So embedding DECLARADO (bitvec) entra no BQ (S1) — sem bitvec o
+        // doc e' texto e o snapshot nao tem vetor vivo nenhum.
+        doc.bitvec = Some(crate::bq::quantize_f32(&v));
+        doc.clock.tick(1);
+        e.put(doc).unwrap();
+        e.persist_index_snapshot(10).unwrap();
+
+        // Le o blob IDX2 (header + chunks), junta e decodifica o snapshot.
+        let skey = AiosDatabaseEngine::IDX_SNAPSHOT_KEY;
+        let header_raw = e.storage.get(skey.as_bytes()).unwrap().expect("snapshot");
+        let header = Idx2Header::decode(&header_raw).expect("header IDX2");
+        let mut parts: alloc::vec::Vec<Option<alloc::vec::Vec<u8>>> =
+            alloc::vec::Vec::with_capacity(header.n_parts as usize);
+        for i in 0..header.n_parts as usize {
+            parts.push(e.storage.get(idx2_part_key(i).as_bytes()).unwrap());
+        }
+        let blob = idx2_join(&header, &parts).unwrap();
+        let mut snap = IndexSnapshot::decode(&blob).unwrap();
+        assert_eq!(snap.bq_live, 1, "um vetor vivo no BQ");
+        // Snapshot HONESTO monta.
+        assert_eq!(e.try_mount_index_snapshot().unwrap(), Some(1));
+
+        // Reescreve o snapshot com a contagem MENTINDO por um.
+        snap.bq_live += 1;
+        let forged = snap.encode();
+        let (h2, p2) = idx2_split(&forged, header.written_at, header.chunk_len as usize);
+        e.storage.put(skey.as_bytes(), &h2.encode()).unwrap();
+        for (i, part) in p2.iter().enumerate() {
+            e.storage.put(idx2_part_key(i).as_bytes(), part).unwrap();
+        }
+        assert_eq!(
+            e.try_mount_index_snapshot().unwrap(),
+            None,
+            "bq_live inconsistente tem de cair no rebuild"
+        );
+    }
 
     fn meta_with_parents(prefix: &str, n: usize) -> MemoryMeta {
         MemoryMeta {

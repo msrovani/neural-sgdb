@@ -809,7 +809,21 @@ pub struct AuditReport {
     pub digest_matches_last: bool,
     /// Último seq do ledger (`None` = vazio).
     pub last_seq: Option<u64>,
+    /// AUD-W3-03: a marca `sys/audit/head` aponta para um elo que NÃO está no
+    /// ledger — sinal de TRUNCAMENTO de cauda (alguém apagou elos do fim).
+    /// Requer que os elos tenham sido escritos por esta versão (a marca nasce
+    /// com o elo); chain legada sem marca → `false` (não observável).
+    pub tail_truncated: bool,
+    /// AUD-W3-03: âncora externa publicada pelo host. `None` = nenhuma
+    /// fornecida; `Some(false)` = o head atual difere da âncora (reescrita
+    /// completa da chain, que a marca interna não detecta).
+    pub anchor_ok: Option<bool>,
 }
+
+/// AUD-W3-03: marca de cauda da audit chain (`seq` + hash do último elo,
+/// 16 bytes LE). Vive FORA do range `sys/audit/<seq:016x>`, então o scan dos
+/// elos não a confunde com um elo.
+const AUDIT_HEAD_KEY: &str = "sys/audit/head";
 
 /// Problema de integridade encontrado por [`Sgdb::validate`] (P2-3).
 /// Agregado: um erro não impede os demais checks — `validate()` retorna
@@ -3155,13 +3169,18 @@ impl Sgdb {
     /// fingerprint interno e cai para o full rebuild em qualquer inconsistência
     /// (storage = fonte da verdade, ADR-0009 §1).
     ///
-    /// **Semântica honesta do V1** (documentada no `try_mount_index_snapshot`):
-    /// o snapshot não carrega bitvecs (ler os docs para eles é o rebuild),
-    /// então o pool semântico (BQ) fica VAZIO até o próximo `rebuild_indices`
-    /// ou reinforce — lexical/entities/scan funcionam completos. O host que
-    /// usa esta API deve rodar `rebuild_indices()` quando precisar do pool
-    /// semântico (ou aguardar o V2, que pareia key→bitvec lendo só os docs
-    /// L4/L5 com bitvec). O default `open()` NÃO muda comportamento.
+    /// **O que viaja no snapshot** (`Engine::try_mount_index_snapshot` é a
+    /// implementação; ADR-0009 §3): keys do ART, entidades, era, counts,
+    /// postings lexicais, doc-lens, `clock_index` E os bitvecs do BQ — o pool
+    /// semântico responde completo no mount, sem ler os docs. O que NÃO
+    /// viaja: as somas f64 do corpus (recomputadas do storage, porque adição
+    /// de f64 não é associativa), ids (contador de processo) e órfãos do BQ.
+    /// Qualquer divergência (`bq_live`, fingerprint, decode) cai no rebuild.
+    ///
+    /// O host que quer o caminho completo só por opt-in continua com `open()`
+    /// (rebuild integral); esta API é para abrir RÁPIDO um DB já montado. O
+    /// custo residual medido de ainda recomputar `corpus_sums` a partir do
+    /// storage está em `BENCHMARKS.md`.
     ///
     /// Métricas: `open_rebuild_ms_last` mede o MOUNT (o custo que o host vê);
     /// `index_rebuilds` NÃO incrementa (não houve rebuild).
@@ -4422,7 +4441,7 @@ impl Sgdb {
             digest,
             snapshot,
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4461,7 +4480,7 @@ impl Sgdb {
                 },
             ]),
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4503,7 +4522,7 @@ impl Sgdb {
                 },
             ]),
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4560,6 +4579,26 @@ impl Sgdb {
     /// escrita (ou rollback) após o último checkpoint — estado legítimo, mas
     /// o consumidor sabe que o snapshot está defasado.
     pub fn audit_verify(&mut self) -> Result<AuditReport, SgdbError> {
+        self.audit_verify_anchored(None)
+    }
+
+    /// AUD-W3-03: `audit_verify` com ÂNCORA EXTERNA. `expected_head` = hash do
+    /// último elo que o host publicou fora do DB (log, release notes, ticket).
+    /// Sem âncora, uma reescrita COMPLETA da chain (recalculada com o mesmo
+    /// algoritmo) é indistinguível de uma chain legítima — a marca interna
+    /// `sys/audit/head` anda junto com a reescrita. Com ela, o host detecta.
+    ///
+    /// Detecções (todas no `AuditReport`):
+    /// - elo quebrado/trocado (`chain_intact`);
+    /// - TRUNCAMENTO de cauda (`tail_truncated`, marca interna);
+    /// - head divergente da âncora (`anchor_ok`).
+    ///
+    /// Honesto (ADR-0006): isto é tamper-EVIDENCE, não autenticidade. Sem
+    /// chave, quem reescreve a chain E a âncora publicada não é detectado.
+    pub fn audit_verify_anchored(
+        &mut self,
+        expected_head: Option<u64>,
+    ) -> Result<AuditReport, SgdbError> {
         let rows = self.engine.scan_prefix_storage(b"sys/audit/")?;
         let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
         for (k, b) in rows {
@@ -4594,12 +4633,56 @@ impl Sgdb {
             Some(d) => d == current,
             None => false,
         };
+        // AUD-W3-03: marca de cauda + âncora. A marca é gravada junto de cada
+        // elo (`write_audit_elo`); se ela aponta para um seq que não existe no
+        // ledger, elos do FIM foram apagados.
+        let head = match self.engine.storage_get(AUDIT_HEAD_KEY.as_bytes())? {
+            Some(b) if b.len() == 16 => {
+                let mut seq_b = [0u8; 8];
+                let mut h_b = [0u8; 8];
+                seq_b.copy_from_slice(&b[0..8]);
+                h_b.copy_from_slice(&b[8..16]);
+                Some((u64::from_le_bytes(seq_b), u64::from_le_bytes(h_b)))
+            }
+            _ => None,
+        };
+        let max_seq = entries.last().map(|(s, _)| *s);
+        let tail_truncated = match (head, max_seq) {
+            (Some((hs, _)), Some(ms)) => hs > ms,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let anchor_ok = expected_head.map(|want| match (head, max_seq) {
+            (Some((_, hh)), _) => hh == want,
+            (None, Some(ms)) => entries
+                .iter()
+                .find(|(s, _)| *s == ms)
+                .map(|(_, b)| crate::audit::audit_hash(b) == want)
+                .unwrap_or(false),
+            (None, None) => false,
+        });
         Ok(AuditReport {
             entries: entries.len(),
             chain_intact,
             digest_matches_last,
-            last_seq: entries.last().map(|(s, _)| *s),
+            last_seq: max_seq,
+            tail_truncated,
+            anchor_ok,
         })
+    }
+
+    /// AUD-W3-03: grava um elo da chain + a marca `sys/audit/head`. A marca é
+    /// o que torna o TRUNCAMENTO DE CAUDA observável (sem ela, apagar o último
+    /// elo é invisível: a chain restante continua encadeando).
+    fn write_audit_elo(&mut self, e: &crate::audit::AuditEntry) -> Result<(), SgdbError> {
+        let bytes = e.encode();
+        self.engine
+            .storage_put(&crate::audit::audit_key(e.seq), &bytes)?;
+        let mut head = alloc::vec::Vec::with_capacity(16);
+        head.extend_from_slice(&e.seq.to_le_bytes());
+        head.extend_from_slice(&crate::audit::audit_hash(&bytes).to_le_bytes());
+        self.engine.storage_put(AUDIT_HEAD_KEY.as_bytes(), &head)?;
+        Ok(())
     }
 
     /// Rollback COGNITIVO (v1.1.10 item 5, MemTxn-style): restaura as
@@ -4665,8 +4748,7 @@ impl Sgdb {
             digest,
             snapshot: Vec::new(),
         };
-        self.engine
-            .storage_put(&crate::audit::audit_key(marker.seq), &marker.encode())?;
+        self.write_audit_elo(&marker)?;
         Ok(restored)
     }
 
@@ -12801,8 +12883,8 @@ mod tests {
     /// O ciclo completo: persist snapshot → open_with_snapshot monta SEM
     /// rebuild (`index_rebuilds == 0`) e o fingerprint do mount é IDÊNTICO ao
     /// da sessão que gravou (invariante que o snapshot tem de preservar).
-    /// Nota honesta V1: o BQ não carrega bitvecs — o pool semântico fica
-    /// vazio (assertion explícita abaixo).
+    /// O BQ CARREGA os bitvecs no snapshot (`bq_entries`) — as assertions
+    /// abaixo provam o pool semântico completo no mount, sem rebuild.
     #[cfg(feature = "file-storage")]
     #[test]
     fn idx1_fast_mount_rebuilds_fingerprint_and_falls_back() {

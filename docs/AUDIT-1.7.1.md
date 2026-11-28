@@ -767,6 +767,15 @@ Onda 3 não bloqueia 1.7.1; ela define 1.8. A única exceção é **W3-06**, que
 fecha a promessa de doc que a Onda 1 altera, e **W3-05**, que transforma os
 testes de durabilidade em harness permanente.
 
+**Estado desta rodada (2026-11-28, liberada como 1.7.2 — W3-01/05/06/07
+fechados, W3-03 parcial, W3-02 negativa medida, W3-04 negado):**
+Cada item fechado abaixo traz o teste/medição; `W3-03` fechou na metade de
+VERIFICAÇÃO (HMAC e algoritmo por chain deferidos — exigem
+chave/contrato novo); `W3-02` fechado como **negativa medida**
+(`BENCHMARKS.md` §AUD-W3-02); `W3-04` **negado** (toolchain ausente no host).
+Números: lib **505/0**, integração `audit_chain` **3/3**, `fault_injection`
+**6/6**; clippy/rustdoc `-D warnings` e gate `no_std` verdes.
+
 ### AUD-W3-01 — BM25 sem `k1`/`b`/comprimento (é TF-IDF saturado)
 
 - **Onde:** `src/lexical.rs` (score por termo), `src/math.rs` (`ln_f32`).
@@ -785,7 +794,16 @@ testes de durabilidade em harness permanente.
   assert de ordem) e `bm25_idf_zero_for_term_in_every_doc`. Golden de ranking
   atualizado **intencionalmente** no mesmo commit, com o diff no PR.
   **Mutação:** fixar `b=0` → o primeiro falha.
-- **Depende de:** — · **Tam.:** L · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** L · **Status:** - [x] **FECHADO (2026-11-28)** —
+  `src/lexical.rs`: `BM25_K1=1.2`, `BM25_B=0.75`, `bm25_idf` (Lucene,
+  `ln(1+(N−df+0.5)/(df+0.5))`), `total_len`/`avgdl` por add/remove/restore,
+  `query_terms` e `accumulate`; `search` E `search_fast` delegam ao MESMO
+  `accumulate` (regra duplicada diverge — v1.1.25/26). Golden
+  `bm25_ranking_is_frozen_across_math_move` atualizado de propósito
+  (`[2.250_216_7, 1.989_030_8]`, ordem preservada). Testes novos:
+  `bm25_penalizes_long_documents`, `bm25_idf_zero_for_term_in_every_doc`,
+  `search_and_search_fast_share_the_scorer`, `avgdl_tracks_overwrite_and_remove`.
+  Block-Max WAND **não** entrou (era opcional).
 
 ### AUD-W3-02 — ANN/RaBitQ mede recall@k sem correção nem re-ranking
 
@@ -805,7 +823,20 @@ testes de durabilidade em harness permanente.
   `rabitq_with_rerank_meets_recall_target` (fixture fixa; assert do recall
   medido contra ground truth exato) e `ann_mode_off_by_default`.
   **Mutação:** desligar o re-ranking → recall cai abaixo do alvo e falha.
-- **Depende de:** W1-08 · **Tam.:** L · **Status:** - [ ]
+- **Depende de:** W1-08 · **Tam.:** L · **Status:** - [x] **FECHADO COMO
+  NEGATIVA MEDIDA (2026-11-28)** — `examples/bench_ann_rerank.rs` (fixture do
+  aceite: 10k × 256, LCG, 50 queries, k=10, verdade por cosseno exato). Alvo
+  `recall@10 ≥ 0,80` **não** atingido no core: `recall_oversampled` satura em
+  **40%** com 32×/64×/128× de orçamento (2,1→9,9 ms/query), enquanto o mesmo
+  pool montado à mão com `top_k_f32` ∪ `top_k_f32_minus_mean` + rescore FP32
+  chega a **100% a 2,5×** do ADC-lite 1×. RaBitQ + rerank: **0%** (o estimador
+  está ANTI-correlacionado — ordenando ASCENDENTE dá 15–56%;
+  `set_proj_correction` não muda nada). IVF-Flat: 88%/100% com nprobe=4/8, mas
+  **1,4 s/query** (retreina k-means por query). Nada foi ligado por default;
+  `AnnMode::RaBitQ` e `tests/ann_quality.rs` **não** existem (não há modo a
+  pinar sem um caminho que atinja o alvo). Investigação aberta: por que o pool
+  do `recall_impl` satura em 40% quando o pool equivalente montado por fora
+  chega a 100%. Tabela completa em `BENCHMARKS.md` §AUD-W3-02.
 
 ### AUD-W3-03 — Audit chain de 64 bits não resiste a adversário
 
@@ -833,7 +864,25 @@ testes de durabilidade em harness permanente.
   passar), `anchored_head_mismatch_fails`; `legacy_fnv_chain_still_verifies`.
   **Mutação:** voltar ao FNV default → o teste de reescrita passa (verde falso)
   e o de HMAC falha.
-- **Depende de:** — · **Tam.:** L · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** L · **Status:** - [x] **PARCIAL: verificação
+  fechada, HMAC deferido (2026-11-28)** — **entrou**:
+  `AuditReport.tail_truncated` + `anchor_ok`, `Sgdb::audit_verify`,
+  `Sgdb::audit_verify_anchored(expected_head)` e a marca de cauda
+  `sys/audit/head` (16 bytes LE: seq + `audit_hash(elo)`) escrita por
+  `write_audit_elo` nos 4 sites (checkpoint, forget, resolve, marcador de
+  rollback). MCP `curate op=audit_verify` aceita `expected_head` e devolve
+  `tail_truncated`/`anchor_ok` em `structuredContent` (o veredito antes era só
+  `chain_intact`+`digest_matches_last`). `tests/audit_chain.rs` com
+  `verify_detects_tail_truncation`, `anchored_head_mismatch_fails` e
+  `chain_without_head_marker_still_verifies`, no `release-gate.sh`.
+  **Deferido, com motivo**: HMAC com chave do host e algoritmo por chain
+  (`sys/audit/alg`) exigem (a) uma chave que o core não obtém sem contrato novo
+  de host e (b) versionar o ledger — ambos fora do escopo desta rodada ("não
+  versione"). `set_audit_hasher` segue global (seam FNV/SHA-256 opt-in, testado
+  em `tests/audit_hasher_seam.rs`). `verify_detects_full_rewrite_without_key`
+  **não existe** e não pode passar sem chave: sem âncora externa, quem tem o
+  arquivo reescreve a chain inteira e o resultado é indistinguível de uma
+  legítima — é o limite honesto do ADR-0006, agora explícito no código.
 
 ### AUD-W3-04 — Cobertura de memória insegura e de formatos é manual
 
@@ -856,7 +905,14 @@ testes de durabilidade em harness permanente.
   `cargo miri test --lib art::` verde e um alvo de fuzz rodando 60 s sem crash.
   **Mutação:** introduzir um `get_unchecked` fora de bounds em `art.rs` → ASan
   falha o job.
-- **Depende de:** — · **Tam.:** M · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** M · **Status:** - [x] **NEGADO nesta rodada
+  (2026-11-28)** — `cargo +nightly miri`, `cargo fuzz` e `cargo llvm-cov` não
+  estão instalados no host (Windows), e Miri não é confiável no alvo Windows
+  (fs/`Instant`/`LockFileEx` fora do allowlist). Escrever o step de CI sem
+  rodá-lo é exatamente o **gate falso** do v1.4.5: um job não verificado não
+  falha nem passa, ele não roda. Nada foi adicionado ao workflow; a tarefa
+  precisa de um runner Linux com a toolchain instalada para fechar com
+  evidência.
 
 ### AUD-W3-05 — Falta harness de crash-consistency permanente
 
@@ -877,7 +933,17 @@ testes de durabilidade em harness permanente.
 - **Teste que prova:** o harness em si (cada caso é um teste nomeado
   `crash_at_<ponto>_<operacao>_leaves_consistent_state`).
   **Mutação:** reverter a ordem de W1-06 → pelo menos um `crash_at_*` falha.
-- **Depende de:** W1-10, W1-11, W1-12, W2-02 · **Tam.:** M · **Status:** - [ ]
+- **Depende de:** W1-10, W1-11, W1-12, W2-02 · **Tam.:** M · **Status:** - [x]
+  **FECHADO (2026-11-28)** — `tests/fault_injection.rs` com `CrashStorage`/
+  `CrashKey`/`CrashFlag` (falha na N-ésima escrita, por operação) e
+  `crash_db()`/`reopen()` reutilizáveis; 4 testes de invariante:
+  `crash_at_doc_put_leaves_consistent_state`,
+  `crash_at_meta_put_leaves_consistent_state`,
+  `crash_at_audit_checkpoint_leaves_verifiable_chain`,
+  `crash_at_snapshot_persist_falls_back_to_storage_truth` (**6/6** com os 2
+  anteriores). `scripts/release-gate.sh` roda o grupo `fault-injection`. O
+  `FailingStorage`/`CrashFile` do aceite virou `CrashStorage` (mesmo contrato:
+  implementa `Storage`, falha no ponto configurado).
 
 ### AUD-W3-06 — Prosa de durabilidade e de `open_with_snapshot` divergente
 
@@ -903,7 +969,20 @@ testes de durabilidade em harness permanente.
   de prosa; a prova é a lista de hits conferidos.)
   **Mutação:** nenhuma de código — o PR que mudar o comportamento sem o texto
   falha na revisão, por checklist.
-- **Depende de:** W1-10, W1-12, W1-04 · **Tam.:** S · **Status:** - [ ]
+- **Depende de:** W1-10, W1-12, W1-04 · **Tam.:** S · **Status:** - [x]
+  **FECHADO (2026-11-28)** — (a) rustdoc de `open_with_snapshot`
+  (`src/sgdb.rs`) agora diz **o que viaja** (ART/entidades/era/counts/lexical/
+  doc-lens/`clock_index`/**bitvecs do BQ**) e **o que não viaja** (somas f64 do
+  corpus — recomputadas; ids; órfãos), com o nome de quem implementa
+  (`Engine::try_mount_index_snapshot`); (b) o comentário do mount em
+  `src/engine.rs` parou de dizer "BQ VAZIO" — o código logo abaixo insere
+  `snap.bq_entries`; (c) o comentário do teste `idx1_fast_mount_*` idem;
+  (d) `docs/MCP.md`: `single_writer` aponta para o lock do storage
+  (`<db>.lock`, `LockFileEx`/`flock`, `SgdbError::AlreadyLocked`), recovery
+  aponta `FileStorage::open` e compaction atômica aponta `FileStorage::compact`;
+  (e) `README.md:88` aponta `FileStorage::compact`. `grep` por "atomic
+  compaction", "fsync" e "single_writer" em `*.md` revisado hit a hit (o
+  histórico do CHANGELOG fica).
 
 ### AUD-W3-07 — Dívida menor: duplicatas, `bq_live`, encoding, `fmt`
 
@@ -922,7 +1001,18 @@ testes de durabilidade em harness permanente.
 - **Teste que prova:** paridade de `collect_clock_range`
   (`clock_range_shared_matches_both_old_functions`) + job `fmt` verde.
   **Mutação:** alterar só um dos call-sites → o teste de paridade falha.
-- **Depende de:** — · **Tam.:** XS · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** XS · **Status:** - [x] **FECHADO (2026-11-28)**
+  — `Engine::collect_clock_range(node, since, max)` é a única implementação de
+  "não cortar tick no meio" + guardas (`since == u64::MAX`, `max == 0`);
+  `changes_since_clock_limited` e `keys_since_clock` delegam; teste
+  `clock_range_shared_matches_both_paths`. `bq_live` deixou de ser lido-e-
+  descartado: o mount compara com `bq_live_count()` e cai no rebuild quando o
+  snapshot mente (`mount_rejects_lying_bq_live`, que forja snapshot IDX2 via
+  `idx2_split`/`idx2_join`). Mojibake corrigido em `examples/mcp_server.rs` (61
+  linhas) e `examples/mcp_client.rs` (88 linhas) — cp1252/latin-1 duplo → UTF-8,
+  BOM preservado. **`cargo fmt --check` NÃO foi gateado**: a árvore não está
+  formatada e o aceite pede um commit isolado de `fmt` antes do job (fazer isso
+  no meio da onda viraria ruído no diff).
 
 ---
 

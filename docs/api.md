@@ -1,11 +1,37 @@
 # neural-sgdb — API Contract
 
 > Contract document for the extraction of the SGDB core from neural-os-core.
-> Status: **current public contract (crate v1.7.0)** —
+> Status: **current public contract (crate v1.7.2)** —
 > this document is the current public contract; roadmap items are explicitly
 > marked as such. The internal API lives in `crates/k_ai/src/sgdb/` of the
 > parent OS; this doc defines the public surface the community crate exposes
 > (and already ships).
+
+## v1.7.2 — BM25 real, auditoria ancorada e ANN recusado (Onda 3, aditivo com uma mudança de ranking)
+
+Três mudanças de superfície, todas de `docs/AUDIT-1.7.1.md` (W3-01/02/03):
+
+- **Lexical = Okapi BM25 de verdade** (`src/lexical.rs`): `score = IDF·tf·(k1+1) /
+  (tf + k1·(1 − b + b·dl/avgdl))`, `k1=1.2`, `b=0.75`, IDF no formato do Lucene
+  (`ln(1 + (N−df+0.5)/(df+0.5))`) e `avgdl` mantido incrementalmente. `search` e
+  `search_fast` compartilham UM scorer. **Única mudança de ranking da linha 1.7**:
+  docs longos perdem prioridade e qualquer termo casado pontua (não há stopword
+  list). `Hit.matched_terms` e a forma de `Hit` não mudaram.
+- **Auditoria ancorada** (`Sgdb::audit_verify_anchored(expected_head)`): `AuditReport`
+  ganhou `tail_truncated` e `anchor_ok`; a marca `sys/audit/head` (seq + hash do
+  último elo, 16 B LE) é gravada por todo append da chain. Sem âncora **externa**
+  (o head publicado pelo host), uma reescrita COMPLETA da chain continua
+  indistinguível de uma legítima — limite honesto do ADR-0006; HMAC e algoritmo
+  por chain ficam para 1.8.
+- **MCP (contrato 1.7.2, sem tool/alias novo)**: `curate op=audit_verify` aceita
+  `expected_head` e devolve `tail_truncated`/`anchor_ok` em `structuredContent`.
+  `contract.json`, `serverInfo.version`, `docs/MCP.md` e o conector Python no
+  mesmo commit.
+
+**Negado com medição (W3-02)**: o modo ANN com re-ranking não atinge `recall@10 ≥
+0,80` no core (o pool de candidatos satura em 40%; o rerank não é o gargalo).
+Nada foi ligado por default e `AnnMode` não existe. Ver
+`docs/negative-results.md`.
 
 ## v1.5.0 — ativação por contexto + trajetória (aditivo)
 

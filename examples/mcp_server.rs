@@ -1,4 +1,4 @@
-﻿//! MCP server (roadmap item 5) â€” exposes neural-sgdb to AI agents
+﻿//! MCP server (roadmap item 5) — exposes neural-sgdb to AI agents
 //! (Claude Code, Cursor, OpenCode) via the Model Context Protocol over stdio.
 //!
 //! Run with: `cargo run --release --example mcp_server` and point the MCP
@@ -9,8 +9,8 @@
 //! `NEURAL_SGDB_EMBEDDER=demo`. Pass `embedding=` for cosine / L4.
 //!
 //! Protocolo: JSON-RPC 2.0 sobre stdio, uma mensagem por linha (`\n`), stdout
-//! SÃ“ com mensagens MCP (logs â†’ stderr). Handshake legado `2025-11-25`
-//! (initialize â†’ initialized â†’ tools/list â†’ tools/call), ver spec em
+//! SÓ com mensagens MCP (logs → stderr). Handshake legado `2025-11-25`
+//! (initialize → initialized → tools/list → tools/call), ver spec em
 //! https://modelcontextprotocol.io/specification/2025-11-25/
 
 #![recursion_limit = "256"]
@@ -31,11 +31,11 @@ use neural_sgdb::FileStorage;
 use neural_sgdb::InMemory;
 use serde_json::{json, Value};
 
-/// Contador monotÃ´nico para chaves de `remember` (fix #10: mesma chave ms
-/// colide â€” ms*1000 + seq garante unicidade no mesmo milissegundo).
+/// Contador monotônico para chaves de `remember` (fix #10: mesma chave ms
+/// colide — ms*1000 + seq garante unicidade no mesmo milissegundo).
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `NEURAL_SGDB_EMBEDDER=demo` â†’ trigram explÃ­cito (ADR-0008). Unset = nenhum
+/// `NEURAL_SGDB_EMBEDDER=demo` → trigram explícito (ADR-0008). Unset = nenhum
 /// embedder de host: remember sem `embedding=` vai para L3 lexical.
 fn load_embedder() -> Option<Box<dyn Embedder>> {
     match std::env::var("NEURAL_SGDB_EMBEDDER") {
@@ -45,7 +45,7 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
         }
         Ok(other) if !other.is_empty() => {
             eprintln!(
-                "[neural-sgdb] embedder '{other}' ainda nao plugado â€” sem host embedder \
+                "[neural-sgdb] embedder '{other}' ainda nao plugado — sem host embedder \
                  (passe embedding= ou NEURAL_SGDB_EMBEDDER=demo)"
             );
             None
@@ -113,8 +113,8 @@ const VECTOR_ROUTES: &str = "passe `embedding` no payload, ou configure um host 
      NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), examples/embedder_http, ou \
      crates/nsgdb-embed (modelo local, ADR-0008). Sem vetor o default e lexical (mesmas palavras).";
 
-/// ADR-0008: sem `mode` e sem `embedding=` â†’ lexical. semantic/hybrid exigem
-/// vetor do caller ou host embedder explÃ­cito.
+/// ADR-0008: sem `mode` e sem `embedding=` → lexical. semantic/hybrid exigem
+/// vetor do caller ou host embedder explícito.
 fn resolve_retrieval_mode(args: &Value, embedder_label: &str) -> Result<String, String> {
     let caller = has_caller_embedding(args);
     // `demo` conta como fonte de vetor para `mode` explicito (mesmo fraco);
@@ -141,7 +141,7 @@ fn resolve_retrieval_mode(args: &Value, embedder_label: &str) -> Result<String, 
 }
 
 /// Embedding para um texto: usa o fornecido pelo agente (payload) se
-/// presente/validÃ¡vel, senÃ£o o embedder ativo do server.
+/// presente/validável, senão o embedder ativo do server.
 /// Vetor do PROPRIO chamador (payload `embedding`): unico aceito na escrita
 /// operacional (a camada e declarada, entao o vetor tambem e). Parse unico —
 /// `embed_for` usa o mesmo, para o contrato de erro nao divergir entre "vetor
@@ -173,7 +173,7 @@ fn embed_for(host: Option<&dyn Embedder>, text: &str, payload: &Value) -> Result
     match host {
         Some(e) => e.embed(text).map_err(|e| format!("embedding falhou: {e}")),
         None => Err(
-            "ADR-0008: sem `embedding` e sem NEURAL_SGDB_EMBEDDER=demo â€” use mode=lexical \
+            "ADR-0008: sem `embedding` e sem NEURAL_SGDB_EMBEDDER=demo — use mode=lexical \
              ou passe o vetor."
                 .into(),
         ),
@@ -385,7 +385,7 @@ fn remember_one(
     Ok(RememberOneResult::Written { out: Box::new(out), semantic })
 }
 
-/// #8 â€” parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
+/// #8 — parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
 fn parse_resource_uri(uri: &str) -> Option<(neural_sgdb::MemoryLayer, String)> {
     let rest = uri.strip_prefix("memory://")?;
     let (layer, key) = rest.split_once('/')?;
@@ -403,9 +403,9 @@ fn parse_resource_uri(uri: &str) -> Option<(neural_sgdb::MemoryLayer, String)> {
     Some((layer, String::from(key)))
 }
 
-/// #8 â€” paginaÃ§Ã£o com cursor opaco (offset). Retorna (pÃ¡gina, nextCursor).
+/// #8 — paginação com cursor opaco (offset). Retorna (página, nextCursor).
 /// `size` vem do JSON-RPC (entrada externa hostil): clampar impede DoS por
-/// alocaÃ§Ã£o gigante; `saturating_add` impede overflow de `off + size`.
+/// alocação gigante; `saturating_add` impede overflow de `off + size`.
 fn paginate<T: Clone>(items: &[T], cursor: Option<&str>, size: usize) -> (Vec<T>, Option<String>) {
     const MAX_PAGE_SIZE: usize = 1000;
     let size = size.min(MAX_PAGE_SIZE);
@@ -488,15 +488,15 @@ fn send(msg: &Value) {
     let _ = out.flush();
 }
 
-/// ProjeÃ§Ã£o PROSA de um hit (v1.1.6) â€” o consumidor Ã© outra inteligÃªncia
-/// (mÃ¡quina), entÃ£o o sufixo Ã© parseÃ¡vel e TIPADO, nÃ£o sÃ³ prosa, no formato
+/// Projeção PROSA de um hit (v1.1.6) — o consumidor é outra inteligência
+/// (máquina), então o sufixo é parseável e TIPADO, não só prosa, no formato
 /// `- {key} | {text} (d=..) [state=.. imp=.. conf=.. src=.. path=.. type=..
 /// terms=.. rel=.. valid=..]`.
 /// Invariantes preservadas do formato anterior (hot test): prefixo `- {key} | `
-/// (a paginaÃ§Ã£o fatia `split(" | ").next()`) e sufixo que abre em ` [state=`
+/// (a paginação fatia `split(" | ").next()`) e sufixo que abre em ` [state=`
 /// (assert `txt.contains("[state=")`).
-/// Datum nÃ£o-prosa (Embedding/Binary): `text` vazio no core â€” o consumidor
-/// vÃª `type=Embedding(256)` e sabe que o datum Ã© o payload binÃ¡rio do doc,
+/// Datum não-prosa (Embedding/Binary): `text` vazio no core — o consumidor
+/// vê `type=Embedding(256)` e sabe que o datum é o payload binário do doc,
 /// nunca prosa lossy.
 fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     let mut tags = Vec::new();
@@ -542,8 +542,8 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     format!("- {} | {} (d={:.3}) [{}]", h.key, h.text, h.dist, tags.join(" "))
 }
 
-/// Strings ESTÃVEIS (machine-parseable) para o `format=json` â€” o consumidor
-/// casa por valor, nÃ£o por `Debug` (que pode mudar entre versÃµes).
+/// Strings ESTÁVEIS (machine-parseable) para o `format=json` — o consumidor
+/// casa por valor, não por `Debug` (que pode mudar entre versões).
 fn content_type_json(ct: ContentType) -> Value {
     match ct {
         ContentType::Text => json!({"type": "text"}),
@@ -554,10 +554,10 @@ fn content_type_json(ct: ContentType) -> Value {
     }
 }
 
-/// Hit estruturado (v1.1.6+) â€” o retorno primÃ¡rio para consumo mÃ¡quinaâ†’
-/// mÃ¡quina: o consumidor parseia JSON e vÃª o datum (`type`), o caminho
-/// (`path`), o grounding (`matched_terms`) e a proveniÃªncia, sem depender
-/// da projeÃ§Ã£o prosa.
+/// Hit estruturado (v1.1.6+) — o retorno primário para consumo máquina→
+/// máquina: o consumidor parseia JSON e vê o datum (`type`), o caminho
+/// (`path`), o grounding (`matched_terms`) e a proveniência, sem depender
+/// da projeção prosa.
 /// v1.4.4 (Lote D): projecao CAUSAL de um page de hits - `path=causal` +
 /// `ancestry` (a linha de versao que produziu o hit, via `Sgdb::lineage`).
 ///
@@ -640,7 +640,7 @@ fn hit_json(h: &neural_sgdb::Hit) -> Value {
     let ct = content_type_json(h.content_type);
     obj["type"] = ct["type"].clone();
     obj["dim"] = ct.get("dim").cloned().unwrap_or(Value::Null);
-    // item 3 â€” datum real do primÃ¡rio (Embedding(dim)) vs projeÃ§Ã£o (type)
+    // item 3 — datum real do primário (Embedding(dim)) vs projeção (type)
     let pct = content_type_json(h.payload_type);
     obj["payload_type"] = pct["type"].clone();
     obj["payload_dim"] = pct.get("dim").cloned().unwrap_or(Value::Null);
@@ -778,9 +778,9 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
     }
 }
 
-/// NÃºmero de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
+/// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.7.1";
+const MCP_CONTRACT_VERSION: &str = "1.7.2";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -797,7 +797,7 @@ const MCP_MAX_LINE: usize = 8 * 1024 * 1024;
 const MCP_MAX_K: usize = 1_000;
 const BUILD_GIT: &str = env!("NEURAL_SGDB_BUILD_GIT");
 
-/// Lista pÃºblica: 5 tools. Os 40 nomes antigos continuam vÃ¡lidos em `tools/call`.
+/// Lista pública: 5 tools. Os 40 nomes antigos continuam válidos em `tools/call`.
 /// As 5 tools LISTADAS no contrato `tools/list` (v1.4.5).
 const LISTED_TOOLS: &[&str] = &["remember", "recall", "health", "curate", "decide"];
 
@@ -1361,7 +1361,7 @@ fn zero_hit_scope_hint(db: &mut neural_sgdb::Sgdb) -> Option<String> {
     ))
 }
 
-/// Erros acionÃ¡veis para o agente (S1/era guard, contrato de embedding).
+/// Erros acionáveis para o agente (S1/era guard, contrato de embedding).
 fn mcp_actionable_error(e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -1609,7 +1609,7 @@ fn health_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "binary_path": binary_path,
         "binary_mtime_unix": binary_mtime,
         "contract": "ADR-0008: default recall is lexical WITHOUT a vector; semantic if you pass embedding=; hybrid if a REAL host embedder (not demo) is set. demo trigram is NOT semantic.",
-        "http_embedder": "cargo run --release --example embedder_http â€” see docs/MCP.md",
+        "http_embedder": "cargo run --release --example embedder_http — see docs/MCP.md",
         "doctrine_scope": neural_sgdb::DOCTRINE_SCOPE,
         "doctrine_key": format!("md/L4/{}", neural_sgdb::DOCTRINE_KEY),
         "doctrine_entities": neural_sgdb::DOCTRINE_ENTITIES,
@@ -2128,7 +2128,7 @@ fn main() {
     } else {
         "none".to_string()
     };
-    // Doutrina: seed L4 com DemoEmbedder interno (texto canÃ´nico, nÃ£o o default do produto).
+    // Doutrina: seed L4 com DemoEmbedder interno (texto canônico, não o default do produto).
     match DemoEmbedder.embed(DOCTRINE) {
         Ok(emb) => match db.ensure_doctrine(&emb) {
             Ok(true) => eprintln!("[neural-sgdb] doctrine seeded (scope={DOCTRINE_SCOPE})"),
@@ -2216,7 +2216,7 @@ fn main() {
 
         match method {
             "initialize" => {
-                // Version negotiation: respondemos o legado estÃ¡vel 2025-11-25
+                // Version negotiation: respondemos o legado estável 2025-11-25
                 // (clients 2026 modernos fazem fallback ao ver -32601 em
                 // server/discover antes do initialize).
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -2233,7 +2233,7 @@ fn main() {
                 }}));
             }
             "notifications/initialized" | "notifications/cancelled" | "notifications/progress" => {
-                // fire-and-forget â€” sem resposta
+                // fire-and-forget — sem resposta
             }
             "ping" => {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
@@ -2242,8 +2242,8 @@ fn main() {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{"tools": mcp_listed_tools()}}));
             }
             "resources/list" => {
-                // #8: expÃµe as memÃ³rias como resources `memory://{layer}/{key}`
-                // com paginaÃ§Ã£o por cursor opaco (offset).
+                // #8: expõe as memórias como resources `memory://{layer}/{key}`
+                // com paginação por cursor opaco (offset).
                 let cursor = msg["params"]["cursor"].as_str();
                 let size = msg["params"]["pageSize"].as_u64().unwrap_or(20).max(1) as usize;
                 let mut all: Vec<Value> = Vec::new();
@@ -2825,22 +2825,22 @@ fn main() {
                                 }
                             }
                         };
-                        // v1.1.3 S5 â€” paginaÃ§Ã£o LAZY: computa sÃ³ o que a pÃ¡gina
+                        // v1.1.3 S5 — paginação LAZY: computa só o que a página
                         // pede. Antes buscava top-100 fixo e paginava sobre ele
-                        // (custo fixo + teto artificial de 100 hits). Top-k Ã©
-                        // determinÃ­stico (score, key) â€” top-(off+size) da busca
-                        // completa = os mesmos itens de top-100, entÃ£o a pÃ¡gina
+                        // (custo fixo + teto artificial de 100 hits). Top-k é
+                        // determinístico (score, key) — top-(off+size) da busca
+                        // completa = os mesmos itens de top-100, então a página
                         // fatia o prefixo correto sem custo extra.
                         let size = args["pageSize"].as_u64().unwrap_or(k as u64).max(1) as usize;
                         let off = args["cursor"]
                             .as_str()
                             .and_then(|c| c.parse::<usize>().ok())
                             .unwrap_or(0);
-                        // +1 = hit "sentinela" alÃ©m da pÃ¡gina: sem ele, uma
-                        // pÃ¡gina exatamente preenchida pareceria a Ãºltima
+                        // +1 = hit "sentinela" além da página: sem ele, uma
+                        // página exatamente preenchida pareceria a última
                         // (paginate usa items.len() como "conjunto inteiro").
                         let need = off.saturating_add(size).saturating_add(1);
-                        // v1.1.4 item 7 â€” scope: explÃ­cito ou default (env/core).
+                        // v1.1.4 item 7 — scope: explícito ou default (env/core).
                         let scope = db.resolve_scope_param(args["scope"].as_str());
                         // v1.1.26: as dims anunciadas no schema chegam aqui
                         // (o no-op silencioso era o bug).
@@ -4212,24 +4212,34 @@ fn main() {
                         }
                     }
                     "audit_verify" => {
-                        match db.audit_verify() {
+                        // AUD-W3-03: `expected_head` (opcional) = hash do ultimo
+                        // elo publicado pelo HOST fora do DB. Sem ele, uma
+                        // reescrita COMPLETA da chain e' indistinguivel de uma
+                        // chain legitima; com ele, a divergencia e' reportada.
+                        let expected_head = args["expected_head"].as_u64();
+                        match db.audit_verify_anchored(expected_head) {
                             Ok(r) => {
                                 let verdict = if !r.chain_intact {
                                     "CHAIN QUEBRADA (tamper ou corrupcao de elo)"
+                                } else if r.tail_truncated {
+                                    "chain TRUNCADA (elo do fim apagado: a marca de cauda aponta para um seq ausente)"
+                                } else if r.anchor_ok == Some(false) {
+                                    "chain encadeia, mas o HEAD diverge da ancora publicada (reescrita completa)"
                                 } else if !r.digest_matches_last {
                                     "chain intacta; estado diverge do ultimo checkpoint (escritas pos-checkpoint)"
                                 } else {
                                     "chain intacta; estado == ultimo checkpoint"
                                 };
                                 let text = format!(
-                                    "auditoria: {} elo(s), last_seq={:?} â€” {verdict}",
+                                    "auditoria: {} elo(s), last_seq={:?} — {verdict}",
                                     r.entries, r.last_seq
                                 );
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":text}],"isError":false,
                                     "structuredContent": json!({
                                         "entries": r.entries, "chain_intact": r.chain_intact,
-                                        "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq
+                                        "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq,
+                                        "tail_truncated": r.tail_truncated, "anchor_ok": r.anchor_ok
                                     })}}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -4972,17 +4982,17 @@ fn main() {
                 }
             }
             "" => {
-                // notificaÃ§Ã£o sem method vÃ¡lido / malformada
+                // notificação sem method válido / malformada
                 send(&error_response(&id, -32600, "Invalid request"));
             }
             _ => {
-                // -32601 em server/discover â†’ client moderno faz fallback p/ initialize
+                // -32601 em server/discover → client moderno faz fallback p/ initialize
                 send(&error_response(&id, -32601, "Method not found"));
             }
         }
     }
     // EOF no stdin = shutdown
-    eprintln!("[neural-sgdb] stdin fechado â€” encerrando");
+    eprintln!("[neural-sgdb] stdin fechado — encerrando");
 }
 
 #[cfg(test)]
@@ -5010,8 +5020,8 @@ mod tests {
         assert_eq!(c2.as_deref(), Some("8"));
         let (p3, c3) = paginate(&items, c2.as_deref(), 4);
         assert_eq!(p3, vec![8, 9]);
-        assert_eq!(c3, None, "Ãºltima pÃ¡gina nÃ£o tem nextCursor");
-        // cursor invÃ¡lido â†’ volta ao inÃ­cio
+        assert_eq!(c3, None, "última página não tem nextCursor");
+        // cursor inválido → volta ao início
         let (p, _) = paginate(&items, Some("xyz"), 2);
         assert_eq!(p, vec![0, 1]);
     }
@@ -5019,16 +5029,16 @@ mod tests {
     #[test]
     fn paginate_hostile_size_does_not_panic() {
         let items: Vec<u32> = (0..10).collect();
-        // pageSize hostil (u64::MAX â†’ usize::MAX) com cursor â‰¥ 1 nÃ£o pode
-        // estourar `off + size` nem alocar alÃ©m dos itens (regressÃ£o P0-8).
+        // pageSize hostil (u64::MAX → usize::MAX) com cursor ≥ 1 não pode
+        // estourar `off + size` nem alocar além dos itens (regressão P0-8).
         let (p, next) = paginate(&items, Some("1"), usize::MAX);
-        assert_eq!(p.len(), items.len() - 1, "clamp: pÃ¡gina limitada aos itens");
-        assert_eq!(next, None, "cursor 1 + tudo â†’ nÃ£o hÃ¡ next");
+        assert_eq!(p.len(), items.len() - 1, "clamp: página limitada aos itens");
+        assert_eq!(next, None, "cursor 1 + tudo → não há next");
         // cursor no fim + size hostil
         let (p, next) = paginate(&items, Some("9"), usize::MAX);
         assert_eq!(p, vec![9]);
         assert_eq!(next, None);
-        // tamanho acima do clamp nÃ£o muda semÃ¢ntica legÃ­tima (page 0)
+        // tamanho acima do clamp não muda semântica legítima (page 0)
         let (p, next) = paginate(&items, None, 2000);
         assert_eq!(p, items);
         assert_eq!(next, None);
@@ -5036,10 +5046,10 @@ mod tests {
 
     #[test]
     fn lazy_recall_pages_match_full_topk() {
-        // v1.1.3 S5: a paginaÃ§Ã£o lazy busca `off+size` hits em vez de top-100
-        // fixo. O contrato Ã© que a pÃ¡gina do prefixo lazy == a pÃ¡gina do
-        // top-k completo (recall Ã© determinÃ­stico por (score, key) â€” top-(n+1)
-        // Ã© um prefixo de top-N). Pina o invariante contra regressÃ£o futura.
+        // v1.1.3 S5: a paginação lazy busca `off+size` hits em vez de top-100
+        // fixo. O contrato é que a página do prefixo lazy == a página do
+        // top-k completo (recall é determinístico por (score, key) — top-(n+1)
+        // é um prefixo de top-N). Pina o invariante contra regressão futura.
         let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
         let mut texts = Vec::new();
         for i in 0..12 {
@@ -5048,8 +5058,8 @@ mod tests {
             db.remember_semantic(&format!("k{:02}", i), &t, &[1.0, -1.0, 1.0, -1.0]).unwrap();
         }
         let q = [1.0, -1.0, 1.0, -1.0];
-        // "top-k completo" = o teto antigo (100); lazy = off+size+1 por pÃ¡gina
-        // (a sentinela +1 sÃ³ sonda a prÃ³xima pÃ¡gina â€” nÃ£o muda o conteÃºdo).
+        // "top-k completo" = o teto antigo (100); lazy = off+size+1 por página
+        // (a sentinela +1 só sonda a próxima página — não muda o conteúdo).
         let full = db.recall(&q, 100).unwrap();
         assert_eq!(full.len(), 12);
         let mut cursor: Option<String> = None;
@@ -5060,10 +5070,10 @@ mod tests {
             let need = off.saturating_add(size).saturating_add(1);
             let all = db.recall(&q, need).unwrap();
             let (page, next) = paginate(&all, cursor.as_deref(), size);
-            assert!(!page.is_empty(), "pÃ¡gina vazia antes do fim do conjunto");
-            // cada pÃ¡gina lazy == fatia do top-k completo (determinismo)
+            assert!(!page.is_empty(), "página vazia antes do fim do conjunto");
+            // cada página lazy == fatia do top-k completo (determinismo)
             for (i, h) in page.iter().enumerate() {
-                assert_eq!(h.key, full[off + i].key, "pÃ¡gina lazy divergiu do top-k");
+                assert_eq!(h.key, full[off + i].key, "página lazy divergiu do top-k");
             }
             collected.extend(page.into_iter().map(|h| h.key));
             cursor = next;
@@ -5073,9 +5083,9 @@ mod tests {
         }
         assert_eq!(cursor, None, "deve ter iterado o conjunto inteiro");
         assert_eq!(collected.len(), 12);
-        // sem duplicatas entre pÃ¡ginas
+        // sem duplicatas entre páginas
         let uniq: std::collections::HashSet<_> = collected.iter().collect();
-        assert_eq!(uniq.len(), 12, "paginaÃ§Ã£o repetiu hits");
+        assert_eq!(uniq.len(), 12, "paginação repetiu hits");
     }
 
     #[test]

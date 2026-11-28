@@ -6,8 +6,67 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
-Arvore 1.7.1 (Onda 2 de `docs/AUDIT-1.7.1.md`) — o que entrou, com o que foi
-medido e o que foi negado de proposito (ver o tracker e `BENCHMARKS.md`).
+Nada em arvore.
+
+## [1.7.2] — 2026-11-28 (Onda 3: BM25 real, auditoria ancorada, ANN medido e recusado)
+
+Onda 3 de `docs/AUDIT-1.7.1.md` (W3-01…W3-07) — o que entrou, com o que foi
+medido e o que foi negado de proposito. **Contrato MCP 1.7.2**: `curate
+op=audit_verify` ganhou `expected_head` e devolve `tail_truncated`/`anchor_ok`
+(pins no mesmo commit: `contract.json`, `serverInfo.version`, `docs/MCP.md`,
+`connectors/mcp_client/client.py`).
+
+### Added
+
+- **AUD-W3-01 — BM25 de verdade no lexical.** `score = IDF·tf·(k1+1) /
+  (tf + k1·(1 − b + b·dl/avgdl))` com `k1=1.2`, `b=0.75` e IDF Lucene
+  (`ln(1+(N−df+0.5)/(df+0.5))`); `dl`/`avgdl` mantidos incrementalmente por
+  add/remove/overwrite. `search` e `search_fast` delegam ao MESMO scorer
+  (regra duplicada diverge). **Mudanca de comportamento**: o golden de ranking
+  foi atualizado de proposito (`[2.250_216_7, 1.989_030_8]`, mesma ordem) e o
+  fixture "recall vazio" do hot test perdeu o token `nao` — palavra real do
+  corpus semeado, que o BM25 pontua como casamento legitimo (sem stopwords).
+- **AUD-W3-03 — audit chain detecta truncamento de cauda e reescrita
+  ancorada.** `AuditReport` ganhou `tail_truncated` e `anchor_ok`;
+  `Sgdb::audit_verify_anchored(expected_head)` compara o head publicado pelo
+  host; a marca `sys/audit/head` (seq + hash do ultimo elo) e escrita por
+  `write_audit_elo` nos 4 caminhos de escrita da chain. MCP
+  `curate op=audit_verify` aceita `expected_head` e devolve os dois campos.
+  Sem ancora externa, uma reescrita COMPLETA da chain segue indistinguivel de
+  uma legitima (limite do ADR-0006); HMAC e algoritmo por chain ficam para a
+  proxima (precisam de chave/contrato).
+- **AUD-W3-05 — harness de crash-consistency permanente.**
+  `tests/fault_injection.rs` (`CrashStorage`/`CrashKey`/`CrashFlag`) e roda no
+  `scripts/release-gate.sh`; 6 testes, incluindo queda no put do doc, no put
+  de meta, no checkpoint de auditoria e no persist do snapshot (fallback para o
+  storage).
+- **AUD-W3-06 — prosa alinhada ao codigo.** `open_with_snapshot` documenta o
+  que o snapshot restaura e o que nao restaura (o BQ **viaja**: `bq_entries`);
+  `docs/MCP.md`/`README.md` apontam para `FileStorage::open`,
+  `FileStorage::compact` e para o lock `<db>.lock` que impoe `single_writer`.
+- **AUD-W3-07 — divida menor.** `collect_clock_range` unico para
+  `changes_since`/`keys_since`; `bq_live` deixa de ser lido-e-descartado (o
+  mount compara com a contagem viva e cai no rebuild se o snapshot mente);
+  mojibake de `examples/mcp_server.rs`/`mcp_client.rs` corrigido.
+
+### Denied / deferred (Onda 3, com medicao)
+
+- **AUD-W3-02 (ANN com re-ranking)**: medido em 10k × 256 (`bench_ann_rerank`),
+  alvo `recall@10 >= 0,80` NAO atingido no core. `recall_oversampled` satura em
+  40% com 32x-128x de orcamento, enquanto o mesmo pool montado a mao chega a
+  100% a 2,5x do ADC-lite 1x — o rerank nao e o gargalo, o pool e (mesma
+  conclusao do v1.4.4). RaBitQ+rerank fica em 0% (estimador anti-correlacionado)
+  e o IVF-Flat acerta o recall a 1,4 s/query (retreina k-means por query).
+  Nada ligado por default; numeros em `BENCHMARKS.md`.
+- **AUD-W3-04 (Miri/ASan/fuzz/coverage)**: negado — toolchain ausente no host e
+  step de CI nao verificado e gate falso (licao do v1.4.5).
+- **`cargo fmt --check` no CI**: nao gateado; a arvore precisa de um commit
+  isolado de `fmt` antes do job.
+
+## [1.7.1] — 2026-11-27 (durabilidade, limites do MCP, performance medida)
+
+Ondas 1 e 2 de `docs/AUDIT-1.7.1.md` — o que entrou, com o que foi medido e
+o que foi negado de proposito (ver o tracker e `BENCHMARKS.md`).
 
 ### Added
 

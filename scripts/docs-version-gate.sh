@@ -31,10 +31,17 @@ live=(
 )
 # Escapa o ponto do semver para regex.
 pat="${prev//./\\.}"
+# Exceção NOMEADA: o plano da auditoria carrega a versao no FILENAME
+# (`docs/AUDIT-1.7.1.md`) e citar o arquivo e' historia, nao drift (mesma regra
+# do CHANGELOG/ADR). O caminho e' removido antes de casar; uma mencao solta a
+# 1.7.1 na MESMA linha continua falhando.
 hits=""
 for f in "${live[@]}"; do
   [ -f "$f" ] || continue
-  m=$(grep -nE "\b${pat}\b" "$f" || true)
+  m=$(grep -nE "\b${pat}\b" "$f" | while IFS= read -r line; do
+    rest=${line//AUDIT-$prev.md/}
+    if printf '%s' "$rest" | grep -qE "\b${pat}\b"; then printf '%s\n' "$line"; fi
+  done)
   if [ -n "$m" ]; then
     hits="${hits}${f}:\n${m}\n"
   fi

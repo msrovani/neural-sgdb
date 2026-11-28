@@ -36,12 +36,22 @@ filesystem, no external runtime.
 
 ## Status
 
-**v1.7.0** — **resolucao real + foco/atencao (EXPERIMENTAL) + performance medida**: a cadeia de resolucao deixou de ser decorativa (layout `sys/resolution/<id>/<tick>`, produtor no `put_inner` para L4/L5, `changes_since(include_resolution=true)` no mesmo stream por tick) e o **foco/atencao** entra marcado como **EXPERIMENTAL** — `curate op=set_attention|ack_attention|attention`, `health(view=attention)`, `remember.attention*`, side-table `ATN1`, estado derivado, e **recall intocado** (foco != relevancia; rubrica e criterio de remocao em `docs/attention-experimental.md`). Performance **medida** (`examples/bench_hotpaths.rs`): varredura de docs no rebuild 7-13x mais rapida (`scan_prefix_visit`), indice lexical com reverso `doc->termos`, BQ dual numa passada; numeros reais (inclusive o resultado modesto) em `docs/BENCHMARKS.md`. O `recall` adaptativo tambem passa a ser exposto por flag (`adaptive=true`, default off). A linha 1.6 trouxe o **`compact` honesto de ponta a ponta**: o `TickvFile` agora compacta pelo trait (`live set` + TKCK + rename atômico, o volume TKLV encolhe de verdade) e `curate op=compact` devolve `structuredContent {compacted, supported, backend}` — backend sem compactação responde `supported:false` em vez de fingir. A release anterior trouxe o **`curate op=compact` de verdade** (o forward atravessa o `Box<dyn Storage>`) + **fricções do uso real fechadas**: o probe de `if_exists` decide no
+**v1.7.2** — **BM25 real + auditoria ancorada + ANN medido e recusado** (Onda 3 de
+`docs/AUDIT-1.7.1.md`): o lexical passou a ser **Okapi BM25** de verdade
+(`k1=1.2`, `b=0.75`, IDF no formato do Lucene, penalidade de comprimento) com
+`search`/`search_fast` no MESMO scorer; a audit chain ganhou marca de cauda
+(`sys/audit/head`) e verificação ANCORADA (`audit_verify_anchored`,
+`tail_truncated`/`anchor_ok` no MCP); o passo ANN+re-ranking foi **medido** em
+10k×256 e **recusado** (o pool satura em 40% — números e veredito em
+`BENCHMARKS.md`); o harness de crash-consistency virou permanente
+(`tests/fault_injection.rs`). **v1.7.1** fechou os limites de entrada/saída do
+MCP (linha de 8 MiB, clamp de `k`, paginação), o glob de trigger em DP e o lock
+do DB pelo SO. A linha 1.7.0 trouxe **resolucao real + foco/atencao (EXPERIMENTAL) + performance medida**: a cadeia de resolucao deixou de ser decorativa (layout `sys/resolution/<id>/<tick>`, produtor no `put_inner` para L4/L5, `changes_since(include_resolution=true)` no mesmo stream por tick) e o **foco/atencao** entra marcado como **EXPERIMENTAL** — `curate op=set_attention|ack_attention|attention`, `health(view=attention)`, `remember.attention*`, side-table `ATN1`, estado derivado, e **recall intocado** (foco != relevancia; rubrica e criterio de remocao em `docs/attention-experimental.md`). Performance **medida** (`examples/bench_hotpaths.rs`): varredura de docs no rebuild 7-13x mais rapida (`scan_prefix_visit`), indice lexical com reverso `doc->termos`, BQ dual numa passada; numeros reais (inclusive o resultado modesto) em `docs/BENCHMARKS.md`. O `recall` adaptativo tambem passa a ser exposto por flag (`adaptive=true`, default off). A linha 1.6 trouxe o **`compact` honesto de ponta a ponta**: o `TickvFile` agora compacta pelo trait (`live set` + TKCK + rename atômico, o volume TKLV encolhe de verdade) e `curate op=compact` devolve `structuredContent {compacted, supported, backend}` — backend sem compactação responde `supported:false` em vez de fingir. A release anterior trouxe o **`curate op=compact` de verdade** (o forward atravessa o `Box<dyn Storage>`) + **fricções do uso real fechadas**: o probe de `if_exists` decide no
 **escopo do write** (não no pool global), o **CAS cobre `author=system`** (o parse
 subiu para antes do early-return), `remember_episodic` devolve
 `structuredContent {user_key, asst_key}` e 0 hits filtrados vêm com `hint` do
 escopo aplicado. Mais **`curate op=compact`** (o `gc` remove docs; só `compact`
-encolhe o `.db`) e `gc` de volta a **`stable`**. Substrate **agêntico** (MCP 5 tools contract **1.7.0**, doutrina,
+encolhe o `.db`) e `gc` de volta a **`stable`**. Substrate **agêntico** (MCP 5 tools contract **1.7.2**, doutrina,
 hits tipados, TTL/GC, timeline, ANN) + **ativação por contexto** (**trigger
 rules por caminho de arquivo** — `curate op=set_trigger` + `recall(path=)`,
 ADR-0020) + **aprendizado por trajetória** (`remember_episodic` + `feedback`
@@ -55,9 +65,9 @@ derivado** (`index_fingerprint`, ADR-0011) + **recall adaptativo** (ADR-0012) +
 **`ScopeDims` autoritativo** (ADR-0013), **ledger de negativos** (ADR-0014),
 **batch write + dedup guard** (`memories[]`, `if_exists`) e **write path
 agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
-`Cargo.toml`: **1.7.0**.
+`Cargo.toml`: **1.7.2**.
 
-- `cargo test --lib` on host: **478** (p2p **494**, no_std **406**; `multi_agent` **21**)
+- `cargo test --lib` on host: **505** (p2p **521**, no_std **422**; `multi_agent` **21**)
 - hot test MCP: **230/0**; `agent_protocol`: **25/0**
 - `cargo check --no-default-features --target x86_64-unknown-none`: **clean**
 - **Concorrência** (`bench_concurrent`, Gap 0 do seekdb): mediana sub-ms em
@@ -86,7 +96,7 @@ agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
   `anchors=N`)
 - **Storage**: `Storage` trait + `InMemory` + `FileStorage` (CRC32 append-log,
   persistent lazy handle ~38x, durability levels, durable atomic compaction —
-  fsync do tmp + diretório no Unix) +
+  `FileStorage::compact`: fsync do tmp + diretório no Unix) +
   `TickvFile` (byte-exact TKLV **with TKCK checkpoint fast-mount + GC/compact**
   + in-place `TKL\0` invalidation)
 - **Memory semantics**: 8 layers L0–L7, `MemoryState` lifecycle (incl.
@@ -226,7 +236,7 @@ pelos namespaces delas (`curate op=set_trigger`; ADR-0020).
 
 Host adapters for claw-like apps (Hermes provider, OpenClaw skeleton, shared
 MCP client) live in [`connectors/`](connectors/README.md) — **outside** crate
-SemVer; `crates/nsgdb-embed` (LocalEmbedder 384-dim, `cargo run --manifest-path crates/nsgdb-embed/Cargo.toml --example demo`) and `crates/nsgdb-wasm` (`Storage` stub) are host crates — Core SemVer = `Cargo.toml` (**1.7.0**).
+SemVer; `crates/nsgdb-embed` (LocalEmbedder 384-dim, `cargo run --manifest-path crates/nsgdb-embed/Cargo.toml --example demo`) and `crates/nsgdb-wasm` (`Storage` stub) are host crates — Core SemVer = `Cargo.toml` (**1.7.2**).
 Protocolo do agente: `examples/agent_protocol.rs` (25 checks), `two_ai_protocol.rs` (16), `memory_arena_eval.rs`, `trajectory_learning.rs` (aprendizado pelo desfecho, ADR-0019). Ativação por arquivo em foco: `curate(op=set_trigger)` + `recall(path=…)` (ADR-0020). Fim de tarefa: `curate(op=commit_run)` (ADR-0010).
 
 ### Cursor (Windows)

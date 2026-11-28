@@ -76,6 +76,10 @@ run "lib-serial"    cargo test --lib -- --test-threads=1
 run "p2p"           cargo test --features p2p
 run "no-std-tests"  cargo test --no-default-features
 run "integration"   cargo test --test multi_agent
+# AUD-W3-05: consistencia apos QUEDA (nao so' Err) — validate pos-reboot.
+run "fault-injection" cargo test --test fault_injection
+# AUD-W3-03: truncamento de cauda/ancora da audit chain.
+run "audit-chain"   cargo test --test audit_chain
 run "goldens"       cargo test --lib golden
 run "wire-fuzz"     cargo test --release --lib wire_fuzz -- --nocapture
 run "rustdoc"       env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps

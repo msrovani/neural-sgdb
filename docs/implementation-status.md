@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-11-28, v1.7.1 em arvore — Onda 2 de `docs/AUDIT-1.7.1.md`).** Capability matrix vs the shipped
+> **Current snapshot (2026-11-28, v1.7.2 — Onda 3 de `docs/AUDIT-1.7.1.md`).** Capability matrix vs the shipped
 > codebase. For the public contract see [`docs/api.md`](api.md); for architecture
 > narrative see [`docs/architecture/README.md`](architecture/README.md).
 > v1.4.3 = DX release (P0.1 semantic-on with a real embedder; P0.3 structured
@@ -188,7 +188,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.7.1**.
+MCP contract corrente = **1.7.2**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -200,6 +200,14 @@ MCP contract corrente = **1.7.1**.
 > portatil para alvos 32-bit e storage que nao relê payloads no `open`.
 > Negados com medicao: ART recursiva (stack) e split de `sgdb.rs` (refactor sem
 > ganho) — ver o tracker.
+> v1.7.2 (Onda 3) = lexical em **Okapi BM25** (k1=1.2, b=0.75, IDF Lucene,
+> avgdl incremental; `search`/`search_fast` num scorer so), audit chain com
+> **marca de cauda** + verificacao ancorada (`tail_truncated`/`anchor_ok`,
+> `audit_verify_anchored`, MCP `expected_head`), harness de crash-consistency
+> permanente (`tests/fault_injection.rs`, 6 testes) e prospa alinhada ao storage
+> (snapshot/BQ, `FileStorage::compact`, lock `<db>.lock`). **Negados com medicao**:
+> ANN+rerank (recall@10 satura em 40%, ver `docs/negative-results.md`) e
+> Miri/ASan/fuzz (toolchain ausente no host — step nao verificado seria gate falso).
 
 ### Host connectors
 `connectors/` is host-side (not crate SemVer). Hermes `MemoryProvider` is
@@ -233,8 +241,8 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.7.1) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
-| `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **406+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.7.2) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |
 | Cadeia de resolucao | `sys/resolution/<id>/<tick>`, `changes_since(include_resolution)` | `ResolutionRecord`, `resolution_chain`, produtor no `put_inner` | `v170_resolution_chain_appends_per_version`, `v170_changes_since_with_resolution_is_opt_in_and_shares_cursor` | `MIGRATIONS.md`, `docs/BENCHMARKS.md` | IMPLEMENTED (L4/L5; L0-L3 fora por medição) |
