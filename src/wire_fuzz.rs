@@ -12,8 +12,8 @@
 //! - **magic/versão corrompidos**: mutação do magic/version → `Err`, nunca
 //!   panic.
 //!
-//! Wire types cobertos (**10** — a contagem é pinada pelo que os testes
-//! efetivamente chamam; a lista já esteve em 9 depois do `AUD1` e em 8 antes):
+//! Wire types cobertos (**11** — a contagem é pinada pelo que os testes
+//! efetivamente chamam; a lista já esteve em 10 depois do `IDX1` e em 8 antes):
 //! 1. NMD1 — `MemoryDoc` (doc)
 //! 2. MDR1 — `MemoryRecord` (doc + estado + validade + meta)
 //! 3. MDM1 — `MemoryMeta`
@@ -24,6 +24,8 @@
 //! 8. MSNP — `MemorySnapshot` (p2p)
 //! 9. `SignedEnvelope` (p2p)
 //! 10. `CrdtState` (p2p)
+//! 11. TMB2 — `ResolutionRecord` (v1.7.0; entrou no fuzz com o fix do bounds
+//!     em 8..11 bytes — AUD-W1-01)
 //!
 //! no_std-safe: só `alloc`. p2p-gated apenas nos wire types p2p.
 
@@ -37,7 +39,9 @@ use alloc::vec::Vec;
 use crate::audit::{AuditEntry, AuditSnapshotItem, AUDIT_OP_CHECKPOINT, AUDIT_OP_ROLLBACK};
 use crate::conflict::{ConflictRecord, ConflictStatus};
 use crate::idx_snapshot::IndexSnapshot;
-use crate::memory_doc::{MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState};
+use crate::memory_doc::{
+    MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState, ResolutionRecord,
+};
 
 #[cfg(feature = "p2p")]
 use crate::crdt::{CrdtState, MemoryDelta, MemorySnapshot, MemoryVersion, SignedEnvelope};
@@ -63,6 +67,7 @@ fn all_wire_decoders_never_panic_on_lcg_bytes() {
             let _ = MemoryDoc::decode(&b);
             let _ = MemoryRecord::decode(&b);
             let _ = MemoryMeta::decode(&b);
+            let _ = ResolutionRecord::decode(&b);
             let _ = ConflictRecord::decode(&b);
             let _ = AuditEntry::decode(&b);
             let _ = IndexSnapshot::decode(&b);
@@ -135,6 +140,16 @@ fn sample_meta(state: &mut u64) -> MemoryMeta {
         model_id: String::new(),
         authority: 0,
     }
+}
+
+fn sample_resolution(state: &mut u64) -> ResolutionRecord {
+    ResolutionRecord::new(
+        lcg(state),
+        &lcg_str(state, 16),
+        &lcg_str(state, 16),
+        lcg(state) % 8,
+        &lcg_str(state, 24),
+    )
 }
 
 fn sample_audit(state: &mut u64) -> AuditEntry {
@@ -226,6 +241,16 @@ fn sample_idx(state: &mut u64) -> IndexSnapshot {
         }
         bq_entries.push((lcg_str(state, 12), words));
     }
+    let nc = (lcg(state) % 3) as usize;
+    let mut clock_index = Vec::with_capacity(nc);
+    for _ in 0..nc {
+        let nsk = (lcg(state) % 3) as usize;
+        let mut sks = Vec::with_capacity(nsk);
+        for _ in 0..nsk {
+            sks.push(lcg_str(state, 12));
+        }
+        clock_index.push(((lcg(state) % 8) as u8, lcg(state) % 1000, sks));
+    }
     IndexSnapshot {
         art_keys,
         entity_index,
@@ -239,6 +264,8 @@ fn sample_idx(state: &mut u64) -> IndexSnapshot {
         lexical_doc_len,
         lexical_n_docs: (lcg(state) % 10) as u32,
         bq_entries,
+        own_clock_watermark: lcg(state) % 1000,
+        clock_index,
     }
 }
 
@@ -344,6 +371,8 @@ fn all_wire_types_roundtrip_lcg() {
         assert_eq!(MemoryRecord::decode(&r.encode()).unwrap(), r);
         let m = sample_meta(&mut s);
         assert_eq!(MemoryMeta::decode(&m.encode()).unwrap(), m);
+        let rr = sample_resolution(&mut s);
+        assert_eq!(ResolutionRecord::decode(&rr.encode()).unwrap(), rr);
         let c = sample_conflict(&mut s);
         assert_eq!(ConflictRecord::decode(&c.encode()).unwrap(), c);
         let a = sample_audit(&mut s);
@@ -379,6 +408,7 @@ fn all_wire_decoders_safe_on_truncated_prefixes() {
         sample_doc(&mut s).encode(),
         sample_record(&mut s).encode(),
         sample_meta(&mut s).encode(),
+        sample_resolution(&mut s).encode(),
         sample_conflict(&mut s).encode(),
         sample_audit(&mut s).encode(),
         sample_idx(&mut s).encode(),
@@ -396,6 +426,7 @@ fn all_wire_decoders_safe_on_truncated_prefixes() {
             let _ = MemoryDoc::decode(&enc[..cut]);
             let _ = MemoryRecord::decode(&enc[..cut]);
             let _ = MemoryMeta::decode(&enc[..cut]);
+            let _ = ResolutionRecord::decode(&enc[..cut]);
             let _ = ConflictRecord::decode(&enc[..cut]);
             let _ = AuditEntry::decode(&enc[..cut]);
             let _ = IndexSnapshot::decode(&enc[..cut]);
@@ -425,6 +456,7 @@ fn all_wire_decoders_reject_corrupt_magic_and_version() {
     let cfl = sample_conflict(&mut s).encode();
     let aud = sample_audit(&mut s).encode();
     let idx = sample_idx(&mut s).encode();
+    let res = sample_resolution(&mut s).encode();
 
     // primeiro byte corrompido
     let mut bad = enc.clone();
@@ -442,6 +474,9 @@ fn all_wire_decoders_reject_corrupt_magic_and_version() {
     let mut bad = aud.clone();
     bad[0] ^= 0xFF;
     assert!(AuditEntry::decode(&bad).is_err());
+    let mut bad = res.clone();
+    bad[0] ^= 0xFF;
+    assert!(ResolutionRecord::decode(&bad).is_err());
     let mut bad = idx.clone();
     bad[0] ^= 0xFF;
     assert!(IndexSnapshot::decode(&bad).is_err());
