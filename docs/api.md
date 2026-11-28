@@ -1,13 +1,13 @@
 # neural-sgdb — API Contract
 
 > Contract document for the extraction of the SGDB core from neural-os-core.
-> Status: **current public contract (crate v1.7.2)** —
+> Status: **current public contract (crate v1.7.4)** —
 > this document is the current public contract; roadmap items are explicitly
 > marked as such. The internal API lives in `crates/k_ai/src/sgdb/` of the
 > parent OS; this doc defines the public surface the community crate exposes
 > (and already ships).
 
-## v1.7.2 — BM25 real, auditoria ancorada e ANN recusado (Onda 3, aditivo com uma mudança de ranking)
+## Onda 3 — BM25 real, auditoria ancorada e ANN recusado (aditivo com uma mudança de ranking)
 
 Três mudanças de superfície, todas de `docs/AUDIT-1.7.1.md` (W3-01/02/03):
 
@@ -23,7 +23,7 @@ Três mudanças de superfície, todas de `docs/AUDIT-1.7.1.md` (W3-01/02/03):
   (o head publicado pelo host), uma reescrita COMPLETA da chain continua
   indistinguível de uma legítima — limite honesto do ADR-0006; HMAC e algoritmo
   por chain ficam para 1.8.
-- **MCP (contrato 1.7.2, sem tool/alias novo)**: `curate op=audit_verify` aceita
+- **MCP (sem tool/alias novo naquela release)**: `curate op=audit_verify` aceita
   `expected_head` e devolve `tail_truncated`/`anchor_ok` em `structuredContent`.
   `contract.json`, `serverInfo.version`, `docs/MCP.md` e o conector Python no
   mesmo commit.

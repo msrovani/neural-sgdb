@@ -4,26 +4,39 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
-## [1.6.1] — 2026-11-28 (auditoria tríade técnica: corretude de ranking, resiliência e performance — 3 ondas, cada fix com prova de mutação)
+## [1.7.4] — 2026-11-28 (auditoria tríade portada + fim do "embedding fantasma")
 
-### Fixed (auditoria tríade técnica, 2026-11-28 — 3 ondas, cada fix com prova de mutação)
+Porta do merge com a auditoria full-repo independente (4 commits, cada fix com
+prova de mutação). Itens que a linha 1.7.x JÁ tinha resolvido
+independentemente ficam nas seções [1.6.1]/[1.6.2]/[1.7.x] abaixo (Box
+forwarding, `supports_compact`, `saturating_add` do clock, pin do
+`normalize_query`, actions por SHA, reverso do lexical). O que o merge
+PORTOU de novo:
 
-- **`impl Storage for Box<dyn Storage>` não encaminhava `compact` nem
-  `put_many`**: `Sgdb::compact()` (e o `curate op=compact` da 1.6.0) era
-  NO-OP silencioso respondendo `compacted: true` — o override real do
-  FileStorage ficava inalcançável pelo Box. E o batch MG4 do
-  `checkpoint_l0l1`/`put_many_raw` virava loop de `put`. Testes: espião de
-  despacho + prova física de arquivo encolhendo.
-- **MCP `INDEX_SNAPSHOT=auto|always` truncava db `.tk` para ZERO no boot**: o
-  ramo abria um SEGUNDO backend (`FileStorage`) no mesmo caminho e o recovery
-  do append-log lia o header `TKLV` como klen absurdo → truncate. Agora usa o
-  backend já aberto por extensão; smoke ganhou fase write→restart→read-back.
-- **`normalize_query`**: pino de `negative.rs` atualizado ao tokenizer com
-  stop-words (e4e097f mudou só `lexical.rs`; a suíte ficou vermelha 464/1 no
-  HEAD e a matriz de gate comitada estava stale).
+### Fixed
+
+- **"Embedding fantasma" eliminado (Opção A — decisão de contrato)**: um
+  L4/L5 **sem bitvec** é "semanticização pendente" (o lifecycle L3→L4 cria o
+  doc com o TEXTO do fato e `bitvec=None`) e **NÃO entra mais no pool
+  vetorial**. Antes o `index_doc` reinterpretava os bytes do texto como f32
+  (`payload_floats_truncated`): lixo determinístico no pool do BQ, média
+  ADC-lite enviesada (`note_vec`) e `payload_type=Embedding(len/4)` que não
+  existia (25% dos textos casavam a aritmética). `recompute_corpus_sums`,
+  `validate` (§BQ count e §5) e `era_report` (docs_per_dim →
+  `docs_to_reembed`) seguem a MESMA regra (só bitvec declarado é vetor);
+  `embedding_dim_of` sem bitvec → `None`. O texto pendente volta ao pool
+  pelo `backfill_helper` (re-embed → put com bitvec); o core nunca gera
+  representação semântica (doutrina intacta). `payload_floats_truncated`
+  removida (sem call-sites).
 - **`CandidateSignals.sim_vec` era `dot/(nq*nd)` sem `sqrt`**: servia
   `cos/(‖q‖·‖d‖)` (16–36x menor para embeddings reais) com contrato "cosseno
   0..1" — limiares do consumidor nunca disparavam. Agora cosseno de verdade.
+- **MCP `INDEX_SNAPSHOT=auto|always` truncava db `.tk` para ZERO no boot**: o
+  ramo abria `FileStorage::open` direto no caminho (o lock do 1.7.1 evita o
+  double-handle, NÃO a abertura com formato errado) — o recovery do append-log
+  lia o header `TKLV` como klen absurdo → truncate. Agora usa o backend já
+  aberto por extensão (`open_storage`); smoke mantém fase
+  write→restart→read-back.
 - **NaN/Inf em embedding declarado (bitvec) rejeitado no choke `put_inner`**:
   `put`/`put_operational`/`import_record`/`merge_remote` desviavam do
   `check_embedding`; record replicado com payload NaN virava score 0 (cast
@@ -35,36 +48,38 @@ All notable changes to this project. Format based on
 - **Delete do primário L4/L5 cascata para o companion `/L2/`** (mesmo datum):
   o TEXTO de memória "purgada" sobrevivia por recall lexical / `text_of` /
   resources / changes_since, contradizendo o contrato do `forget_purge`.
+  Corpo extraído para `purge_slot` (regra única).
 - **Marcador de rollback vai no TIP do ledger** (`last+1`), não em `seq+1`:
   rollback para checkpoint antigo sobrescrevia elos posteriores (destruindo
   evidência de forget e quebrando a chain). Ledger é append-only.
-- **`since + 1` → `saturating_add(1)`** em `changes_since_clock`/
-  `keys_since_clock`: `since = u64::MAX` panicava em debug e wrapava para
-  varredura total em release.
 - **crdt**: teto `MAX_CONFLICTS` (4096) + `conflicts_saturated`; cap
   `MAX_DRAIN_PER_SYNC` (1024) no `recv_crdt` — flood UDP não autenticado
   crescia `conflicts` sem limite.
+- **Hot test (consolidate)**: "resposta variavel 0/1/2" colapsava para o MESMO
+  texto normalizado (tokenizer derruba 1-char) e formava um segundo grupo com
+  `min_repeats` → a asserção "1 episodios" falhava SEMPRE com este código — o
+  236/0 anunciado na 1.7.2 era fantasma na fase (mesma classe do 229/0
+  fantasma). Marcador >= 2 chars: respostas distintas não consolidam juntas.
 
 ### Changed
 
 - **`reindex_entities` remove SÓ as entidades da meta antiga** (reverso,
   O(entidades do doc)) em vez de varrer o `entity_index` INTEIRO por
-  put/`write_meta` (O(E)) — o mesmo padrão que a v1.2.1 trouxe para o delete.
-  Assinatura interna ganhou `old_entities` (engine é módulo privado — sem
-  quebra de API).
-- **`LexicalIndex` ganhou reverso doc→termos**: o `remove` do overwrite
-  quente (`remember_exchange` → `md/L2/last_asst` a cada turno) varria TODAS
-  as postings; agora custa O(termos do doc). Restore do fast-mount mantém o
-  reverso.
-- **Recall semântico lê a meta UMA vez por candidato** (ela já vem anexada
-  pelo `attach_meta_checked`); o filtro de scope não re-lê mais o storage
-  duas vezes por candidato.
+  put/`write_meta` (O(E)) — o mesmo padrão que a v1.2.1 trouxe para o delete e
+  que a 1.7.0 (P3) trouxe para o lexical. Assinatura interna ganhou
+  `old_entities` (engine é módulo privado — sem quebra de API); a meta antiga
+  é capturada ANTES do put da nova (depois dele a lista de entidades a remover
+  sumia do disco — pegue pela suíte).
+- **Recall semântico lê a meta UMA vez por candidato** (`scope_view_of_meta`
+  sobre a meta já anexada pelo `attach_meta_checked`); o filtro de scope não
+  re-lê mais o storage duas vezes por candidato.
 - **`[profile.release]`**: `lto = "thin"`, `codegen-units = 1`,
   `overflow-checks = true` (aritmética fora de contrato vira panic
   diagnosticável, não wrap silencioso).
-- **CI**: actions pinadas por SHA completo (supply-chain; tags são mutáveis).
 
-Nada em arvore.
+Matriz nesta árvore: lib **515**/0, p2p **531**/0, no_std **431**/0,
+multi_agent **21**/0, hot test **236/0**; bare-metal, clippy `-D warnings`,
+`gen-mcp-surface` (byte-exato) e `docs-version-gate` limpos.
 
 ## [1.7.2] — 2026-11-28 (Onda 3: BM25 real, auditoria ancorada, ANN medido e recusado)
 

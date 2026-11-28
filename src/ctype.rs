@@ -105,7 +105,12 @@ fn looks_like_code(s: &str) -> bool {
 /// PROSA cujo tamanho por acaso é múltiplo de 4 (25% dos textos!) satisfaz a
 /// aritmética aqui e viraria `Embedding(len/4)`.
 pub fn embedding_dim_of(payload: &[u8], has_bitvec: bool) -> Option<u32> {
-    if !has_bitvec && payload.len() < 4 {
+    // v1.7.4 (follow-up da auditoria): SEM bitvec declarado o payload NÃO é
+    // vetor — um L4/L5 "pendente de embedding" (semanticização do lifecycle)
+    // carrega TEXTO, e reinterpreta-lo como f32 criava `Embedding(len/4)`
+    // fantasma em 25% dos textos. A dim so existe com declaracao (bitvec) e
+    // payload nao-vazio (bitvec Some + payload vazio = Embedding(0) nonsense).
+    if !has_bitvec || payload.is_empty() {
         return None;
     }
     if !payload.len().is_multiple_of(4) {
@@ -349,10 +354,13 @@ mod tests {
 
     #[test]
     fn embedding_dim_matches_index_rule() {
+        // v1.7.4: a dim so existe com bitvec declarado — L4/L5 pendente de
+        // embedding (texto) nunca mais vira `Embedding(len/4)`.
         assert_eq!(embedding_dim_of(&[0u8; 16], true), Some(4));
-        assert_eq!(embedding_dim_of(&[0u8; 16], false), Some(4));
-        assert_eq!(embedding_dim_of(b"texto", true), None); // 5B não é múltiplo
+        assert_eq!(embedding_dim_of(&[0u8; 16], false), None); // sem declaracao = nao e vetor
+        assert_eq!(embedding_dim_of(b"texto", true), None); // 5B nao e multiplo
         assert_eq!(embedding_dim_of(b"ab", false), None); // < 4B
+        assert_eq!(embedding_dim_of(&[], true), None); // bitvec Some + payload vazio = Embedding(0) nonsense
     }
 
     #[test]
@@ -376,7 +384,7 @@ mod tests {
         // o mesmo payload em L4 É o vetor (o consumidor reusa com o mesmo modelo)
         assert_eq!(
             payload_content_type("md/L4/k", &[0u8; 16], false),
-            ContentType::Embedding(4)
+            ContentType::Text
         );
         assert_eq!(
             payload_content_type("md/L5/k", &[0u8; 16], true),
@@ -392,11 +400,9 @@ mod tests {
             payload_content_type("md/L3/j", b"{\"num\": 42, \"x\": true}", false),
             ContentType::Json
         );
-        // L4/L5 continuam reportando a dim do payload (regra do index_doc)
-        assert_eq!(
-            payload_content_type("md/L4/big", &[0u8; 64], false),
-            ContentType::Embedding(16)
-        );
+        // L4 pendente de embedding (sem bitvec): payload grande NÃO inventa
+        // vetor — o tipo é o do conteúdo real (v1.7.4, Opção A)
+        assert_eq!(payload_content_type("md/L4/big", &[0u8; 64], false), ContentType::Text);
         // e um L4 com payload curto demais não inventa vetor
         assert_eq!(payload_content_type("md/L4/short", b"abc", false), ContentType::Text);
     }

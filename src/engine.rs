@@ -1162,10 +1162,16 @@ fn create_resolution_record_if_concurrent(
                             self.note_vec(&v);
                         }
                     }
-                } else if let Some(f) = Self::payload_floats_truncated(&doc.payload) {
-                    self.bq.insert_f32(id, &f);
-                    self.note_vec(&f);
                 }
+                // v1.7.4 (Opção A, follow-up da auditoria): L4/L5 SEM bitvec =
+                // "semanticização pendente" (o lifecycle L3→L4 cria o doc com
+                // o TEXTO do fato e bitvec=None) — NÃO entra no BQ, NÃO polui
+                // o corpus_sums. O ramo anterior reinterpretava os bytes do
+                // texto como f32 ("embedding fantasma": lixo no pool vetorial
+                // + média ADC-lite enviesada + `payload_type=Embedding` que
+                // não existe). O texto pendente volta ao pool pelo
+                // `backfill_helper` (re-embed → put com bitvec). O core nunca
+                // gera representação semântica.
                 self.art.insert(sk, id);
             }
             MemoryLayer::L6Reserved | MemoryLayer::L7Identity => {
@@ -1679,14 +1685,12 @@ fn create_resolution_record_if_concurrent(
             if !doc.layer.carries_embedding() {
                 continue;
             }
-            if doc.bitvec.is_some() {
-                if doc.payload.len() >= 4 {
-                    if let Some(v) = Self::payload_floats(&doc.payload) {
-                        corpus_add(&mut acc, &v);
-                    }
+            if doc.bitvec.is_some() && doc.payload.len() >= 4 {
+                if let Some(v) = Self::payload_floats(&doc.payload) {
+                    corpus_add(&mut acc, &v);
                 }
-            } else if let Some(f) = Self::payload_floats_truncated(&doc.payload) {
-                corpus_add(&mut acc, &f);
+                // v1.7.4: sem bitvec não alimenta mais o corpus (paridade com
+                // `index_doc` — o pendente de embedding não é vetor).
             }
         }
         Ok(acc)
@@ -1751,28 +1755,10 @@ fn create_resolution_record_if_concurrent(
         }
     }
 
-    /// Payload reinterpretado como f32 com **truncamento** em múltiplo de 4
-    /// (`len / 4` floats). Distinto de `payload_floats`, que exige
-    /// `len % 4 == 0`. Compartilhado por `index_doc` (insert no BQ) e por
-    /// `recompute_corpus_sums` — a mesma leitura, senão a comparação do
-    /// `validate` divergiria por construção.
-    fn payload_floats_truncated(payload: &[u8]) -> Option<Vec<f32>> {
-        let n = payload.len() / 4;
-        if n == 0 {
-            return None;
-        }
-        let mut f = Vec::with_capacity(n);
-        for i in 0..n {
-            let o = i * 4;
-            f.push(f32::from_le_bytes([
-                payload[o],
-                payload[o + 1],
-                payload[o + 2],
-                payload[o + 3],
-            ]));
-        }
-        Some(f)
-    }
+    // v1.7.4: `payload_floats_truncated` REMOVIDA — reinterpretação de bytes
+    // crus como f32 era a fonte do "embedding fantasma" (texto do lifecycle
+    // L3→L4 entrando no BQ como lixo). A leitura de embedding agora é só do
+    // payload declarado (bitvec), via `payload_floats`.
 
     /// Decodifica o payload como vetor f32 (`None` se não for embedding:
     /// vazio, `len % 4 != 0`). Mesma leitura do rescore FP32 — sem alloc
@@ -3107,32 +3093,5 @@ mod tests {
     #[test]
     fn tolerance_rejects_length_mismatch() {
         assert!(!sums_within_tolerance(&[1.0, 2.0], &[1.0]));
-    }
-
-    /// `payload_floats_truncated` é a leitura do ramo "sem bitvec" do
-    /// `index_doc`: trunca em múltiplo de 4 (ao contrário de `payload_floats`,
-    /// que exige `len % 4 == 0`).
-    #[test]
-    fn payload_floats_truncated_matches_index_doc_semantics() {
-        assert!(AiosDatabaseEngine::payload_floats_truncated(&[]).is_none());
-        assert!(
-            AiosDatabaseEngine::payload_floats_truncated(&[1, 2, 3]).is_none(),
-            "n = 0"
-        );
-        // 10 bytes: 2 floats + cauda de 2 → o truncamento ignora a cauda.
-        let mut ten = Vec::new();
-        ten.extend_from_slice(&1.0f32.to_le_bytes());
-        ten.extend_from_slice(&2.0f32.to_le_bytes());
-        ten.extend_from_slice(&[9, 9]);
-        let v = AiosDatabaseEngine::payload_floats_truncated(&ten).unwrap();
-        assert_eq!(
-            v,
-            alloc::vec![1.0f32, 2.0],
-            "10 bytes → 2 floats, cauda ignorada"
-        );
-        assert!(
-            AiosDatabaseEngine::payload_floats(&ten).is_none(),
-            "payload_floats exige múltiplo de 4 — as duas leituras diferem"
-        );
     }
 }

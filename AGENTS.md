@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.2 (agentic MCP contract 1.7.2):** Vocabulário ÚNICO
+**Shipped crate is 1.7.4 (agentic MCP contract 1.7.4):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **505 / 521 / 422** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **515 / 531 / 431** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1693,6 +1693,14 @@ independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
   que a 1.2.1 trouxe para o delete (reverso + remoção exata) fechou os dois.
   Detalhe que a suíte pegou: a meta ANTIGA tem de ser lida ANTES do put da
   nova (depois dele a lista de entidades a remover sumiu do disco).
+- **L4/L5 sem bitvec = "semanticização pendente", nunca vetor (v1.7.4).** O
+  `index_doc` reinterpretava os bytes do payload como f32 quando não havia
+  bitvec — e o lifecycle L3→L4 cria o L4 com o TEXTO do fato: "embedding
+  fantasma" (lixo no pool do BQ, média ADC-lite enviesada,
+  `payload_type=Embedding(len/4)` que não existia). REGRA: só o bitvec
+  DECLARADO é vetor (`index_doc`, `recompute_corpus_sums`, `validate`,
+  `era_report`, `embedding_dim_of` — os CINCO mudam JUNTOS, senão o `validate`
+  diverge por construção); o pendente volta ao pool pelo `backfill_helper`.
 - **Windows/PowerShell na auditoria:** `>` de stdout converte para UTF-16
   (use `cmd /c` para capturar bytes crus); `Get-Content`/console CP1252
   mascaram UTF-8 e quebram âncoras de comparação byte a byte (compare via

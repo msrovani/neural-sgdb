@@ -3678,7 +3678,9 @@ impl Sgdb {
                 let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
                     continue;
                 };
-                if doc.bitvec.is_some() || doc.payload.len() >= 4 {
+                // v1.7.4: só bitvec declarado é embedding (o pendente de
+                // embedding carrega TEXTO — ver `index_doc`).
+                if doc.bitvec.is_some() {
                     let dim = doc.payload.len() / 4;
                     *docs_per_dim.entry(dim).or_insert(0) += 1;
                     total_embed += 1;
@@ -7354,7 +7356,7 @@ impl Sgdb {
                 return false;
             }
             match MemoryDoc::decode(bytes) {
-                Ok(d) => d.bitvec.is_some() || d.payload.len() >= 4,
+                Ok(d) => d.bitvec.is_some(),
                 Err(_) => false, // já flaggado em 1 — não conta
             }
         }).count();
@@ -9720,14 +9722,19 @@ mod tests {
     /// `validate` acusa drift).
     #[test]
     fn validate_is_clean_after_overwrites() {
+        // AUD-W1-08: um doc vivo = UM id no BQ (o overwrite com bitvec
+        // declarado remove o id antigo). v1.7.4: o doc precisa de bitvec para
+        // entrar no pool — sem ele é "pendente de embedding" e fica de fora.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..5u8 {
-            db.put(MemoryDoc::new(
+            let emb = [1.0f32, -1.0, 1.0, f32::from(i).copysign(1.0)];
+            let mut doc = MemoryDoc::new(
                 MemoryLayer::L4Semantic,
                 "bq/ow/1",
-                vec![i, 1, 2, 3],
-            ))
-            .unwrap();
+                emb.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            );
+            doc.bitvec = Some(crate::bq::quantize_f32(&emb));
+            db.put(doc).unwrap();
         }
         let issues = db.validate();
         assert!(issues.is_empty(), "{issues:?}");
@@ -10831,8 +10838,10 @@ mod tests {
     #[test]
     fn forget_archives_but_keeps_history() {
         let mut db = Sgdb::open_with_node_id(1, InMemory::new()).unwrap();
-        let doc = MemoryDoc::new(MemoryLayer::L4Semantic, "t", b"texto".to_vec());
-        db.put(doc).unwrap();
+        // v1.7.4: L4 no pool vetorial exige embedding declarado
+        // (remember_semantic: L4 + companion L2) — o put cru sem bitvec é
+        // "pendente de embedding" e não entra no BQ.
+        db.remember_semantic("t", "texto", &[1.0, -1.0, 1.0, -1.0]).unwrap();
         db.set_importance("md/L4/t", 0.7).unwrap();
         db.forget("md/L4/t").unwrap();
         assert_eq!(db.get_state("md/L4/t").unwrap(), MemoryState::Archived);
@@ -11639,8 +11648,14 @@ mod tests {
     #[test]
     fn validate_accepts_l5_procedural_embedding() {
         // AUDIT (battery 3, 3.5): o BQ indexa L4 E L5 — um doc L5 legítimo
-        // com embedding (bitvec ou payload f32) fazia o validate reportar
-        // "BQ index count != L4 doc count" (falso positivo: contava só L4).
+        // com embedding fazia o validate reportar "BQ index count != L4 doc
+        // count" (falso positivo: contava só L4).
+        //
+        // v1.7.4 (Opção A, follow-up da auditoria): só o bitvec DECLARADO
+        // alimenta o BQ — um L5 com payload f32 cru e sem bitvec é "pendente
+        // de embedding" (mesma regra do L4-semanticizado do lifecycle) e não
+        // entra mais no pool. Antes ele era reinterpretação de bytes (o mesmo
+        // embedding-fantasma do texto).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         // L5 com bitvec explícito + payload f32 consistente (procedural
         // embedding: bitvec DERIVADO do payload — mesma dim 4, senão o
@@ -11655,7 +11670,7 @@ mod tests {
         );
         l5.bitvec = Some(crate::bq::quantize_f32(&[1.0, -1.0, 1.0, -1.0]));
         db.put(l5).unwrap();
-        // L5 com payload f32 cru (sem bitvec) — mesma regra do put_inner
+        // L5 com payload f32 cru (sem bitvec) = PENDENTE — fora do BQ agora
         let l5b = MemoryDoc::new(
             MemoryLayer::L5Procedural,
             "proc/2",
@@ -11664,8 +11679,48 @@ mod tests {
         db.put(l5b).unwrap();
         // L4 com embedding (padrão)
         db.remember_semantic("sem/1", "conceito", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        assert_eq!(db.bq_len(), 3, "L4 + 2×L5 indexados");
+        assert_eq!(db.bq_len(), 2, "só os bitvec-declarados indexam (L5 pendente fica de fora)");
         assert!(db.validate().is_empty(), "L5 com embedding NÃO é falso positivo");
+    }
+
+    #[test]
+    fn l4_pending_embedding_never_enters_the_vector_pool() {
+        // v1.7.4 (Opção A, follow-up da auditoria): o lifecycle L3→L4 cria o
+        // doc com o TEXTO do fato e bitvec=None ("semanticização pendente").
+        // Antes o `index_doc` reinterpretava os bytes do texto como f32
+        // ("embedding fantasma"): lixo no pool vetorial + média ADC-lite
+        // enviesada + `payload_type=Embedding(len/4)` que não existe. Agora:
+        // fora do pool, sem drift no `validate`, tipo real no hit.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_fact("deploy na terca", 100).unwrap();
+        let mut lifecycle = crate::lifecycle::MemoryLifecycle::new(
+            crate::lifecycle::LifecycleConfig {
+                l3_to_l4_importance: 0.0,  // força a promoção
+                l3_to_l4_min_age_ticks: 0,
+                ..crate::lifecycle::LifecycleConfig::default()
+            },
+        );
+        let report = lifecycle.tick(&mut db, 200).unwrap();
+        assert_eq!(report.semanticized.len(), 1, "L3→L4 semanticizou");
+        let l4 = "md/L4/deploy na terca";
+        // 1) fora do pool vetorial
+        assert_eq!(db.bq_len(), 0, "L4 pendente não alimenta o BQ");
+        // 2) sem dim-fantasma na era
+        assert!(db.indexed_embedding_dims().is_empty());
+        // 3) validate sem drift (BQ vazio == 0 docs com bitvec)
+        assert!(db.validate().is_empty());
+        // 4) o tipo do datum é o REAL (texto pendente, não Embedding fantasma)
+        let emb = [1.0, -1.0, 1.0, -1.0];
+        db.remember_semantic("outro", "fato com vetor", &emb).unwrap();
+        let hits = db.recall(&emb, 5).unwrap();
+        let pend = hits.iter().find(|h| h.key == l4);
+        if let Some(h) = pend {
+            assert!(
+                !matches!(h.payload_type, crate::ctype::ContentType::Embedding(_)),
+                "payload_type fantasma para doc pendente: {:?}",
+                h.payload_type
+            );
+        }
     }
 
     #[test]

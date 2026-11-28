@@ -36,7 +36,21 @@ filesystem, no external runtime.
 
 ## Status
 
-**v1.7.2** — **BM25 real + auditoria ancorada + ANN medido e recusado** (Onda 3 de
+**v1.7.4** — **fim do "embedding fantasma" + auditoria tríade portada**: um L4/L5
+**sem bitvec** agora é "semanticização pendente" e **não entra mais no pool
+vetorial** (antes os bytes do texto eram reinterpretados como f32 — lixo no BQ,
+média ADC-lite enviesada e `payload_type=Embedding` que não existia); `sim_vec`
+é **cosseno de verdade** (faltava o `sqrt` — servia `cos/(‖q‖·‖d‖)`, 16–36x menor
+para embeddings não unitários), NaN/Inf em embedding declarado é **rejeitado no
+choque único de escrita** (`put_inner` — `put`/`merge_remote`/`import_record`
+desviavam do `check_embedding`), decode MDM1 **saneia**
+`confidence`/`importance` (NaN não se perpetua via `reinforce`/`feedback`),
+**delete do primário L4/L5 cascata para o companion `/L2/`** (o texto de memória
+purgada não sobrevive mais em nenhuma rota), marcador de rollback vai no **tip
+do ledger** (append-only — rollback antigo sobrescrevia elos posteriores), teto
+em `crdt::conflicts` + cap no drain UDP, **`INDEX_SNAPSHOT=auto` não destrói
+mais db `.tk`** (backend aberto uma vez por extensão), `[profile.release]` com
+LTO + `overflow-checks`. **A release de Onda 3** — **BM25 real + auditoria ancorada + ANN medido e recusado** (Onda 3 de
 `docs/AUDIT-1.7.1.md`): o lexical passou a ser **Okapi BM25** de verdade
 (`k1=1.2`, `b=0.75`, IDF no formato do Lucene, penalidade de comprimento) com
 `search`/`search_fast` no MESMO scorer; a audit chain ganhou marca de cauda
@@ -51,7 +65,7 @@ do DB pelo SO. A linha 1.7.0 trouxe **resolucao real + foco/atencao (EXPERIMENTA
 subiu para antes do early-return), `remember_episodic` devolve
 `structuredContent {user_key, asst_key}` e 0 hits filtrados vêm com `hint` do
 escopo aplicado. Mais **`curate op=compact`** (o `gc` remove docs; só `compact`
-encolhe o `.db`) e `gc` de volta a **`stable`**. Substrate **agêntico** (MCP 5 tools contract **1.7.2**, doutrina,
+encolhe o `.db`) e `gc` de volta a **`stable`**. Substrate **agêntico** (MCP 5 tools contract **1.7.4**, doutrina,
 hits tipados, TTL/GC, timeline, ANN) + **ativação por contexto** (**trigger
 rules por caminho de arquivo** — `curate op=set_trigger` + `recall(path=)`,
 ADR-0020) + **aprendizado por trajetória** (`remember_episodic` + `feedback`
@@ -65,10 +79,10 @@ derivado** (`index_fingerprint`, ADR-0011) + **recall adaptativo** (ADR-0012) +
 **`ScopeDims` autoritativo** (ADR-0013), **ledger de negativos** (ADR-0014),
 **batch write + dedup guard** (`memories[]`, `if_exists`) e **write path
 agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
-`Cargo.toml`: **1.7.2**.
+`Cargo.toml`: **1.7.4**.
 
-- `cargo test --lib` on host: **505** (p2p **521**, no_std **422**; `multi_agent` **21**)
-- hot test MCP: **230/0**; `agent_protocol`: **25/0**
+- `cargo test --lib` on host: **515** (p2p **531**, no_std **431**; `multi_agent` **21**)
+- hot test MCP: **236/0**; `agent_protocol`: **25/0**
 - `cargo check --no-default-features --target x86_64-unknown-none`: **clean**
 - **Concorrência** (`bench_concurrent`, Gap 0 do seekdb): mediana sub-ms em
   write E recall (write→search imediato confirmado), P50 write ~0.5 ms /
@@ -236,7 +250,7 @@ pelos namespaces delas (`curate op=set_trigger`; ADR-0020).
 
 Host adapters for claw-like apps (Hermes provider, OpenClaw skeleton, shared
 MCP client) live in [`connectors/`](connectors/README.md) — **outside** crate
-SemVer; `crates/nsgdb-embed` (LocalEmbedder 384-dim, `cargo run --manifest-path crates/nsgdb-embed/Cargo.toml --example demo`) and `crates/nsgdb-wasm` (`Storage` stub) are host crates — Core SemVer = `Cargo.toml` (**1.7.2**).
+SemVer; `crates/nsgdb-embed` (LocalEmbedder 384-dim, `cargo run --manifest-path crates/nsgdb-embed/Cargo.toml --example demo`) and `crates/nsgdb-wasm` (`Storage` stub) are host crates - Core SemVer = `Cargo.toml` (**1.7.4**).
 Protocolo do agente: `examples/agent_protocol.rs` (25 checks), `two_ai_protocol.rs` (16), `memory_arena_eval.rs`, `trajectory_learning.rs` (aprendizado pelo desfecho, ADR-0019). Ativação por arquivo em foco: `curate(op=set_trigger)` + `recall(path=…)` (ADR-0020). Fim de tarefa: `curate(op=commit_run)` (ADR-0010).
 
 ### Cursor (Windows)
