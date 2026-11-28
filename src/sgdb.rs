@@ -798,6 +798,32 @@ pub(crate) fn companion_key(sk: &str) -> String {
     alloc::format!("md/L2/{}", &sk["md/L4/".len()..])
 }
 
+/// Par (escopo legado, dims efetivas) derivado de uma meta JÁ EM MÃO —
+/// réplica exata do primeiro ramo de `Engine::effective_scope_checked` +
+/// `effective_scope_dims_checked` (dims não-globais vencem; legado `scope`
+/// promove a `user`). v1.6.0-fix (auditoria, S3): o loop de candidatos do
+/// recall usa isto em vez de re-ler a meta do storage DUAS vezes por
+/// candidato. Para candidatos de BQ (primários L4/L5) não existe o fallback
+/// de companion, então a réplica do 1º ramo é suficiente.
+fn scope_view_of_meta(m: Option<&MemoryMeta>) -> (String, crate::memory_doc::ScopeDims) {
+    match m {
+        None => (String::new(), crate::memory_doc::ScopeDims::new()),
+        Some(m) => {
+            let dims = if !m.scope_dims.is_global() {
+                m.scope_dims.clone()
+            } else if !m.scope.is_empty() {
+                crate::memory_doc::ScopeDims {
+                    user: m.scope.clone(),
+                    ..crate::memory_doc::ScopeDims::new()
+                }
+            } else {
+                crate::memory_doc::ScopeDims::new()
+            };
+            (m.scope.clone(), dims)
+        }
+    }
+}
+
 /// Hit de retrieval causal (v1.4.4, Lote D) — ver [`Sgdb::recall_causal`].
 #[derive(Clone, Debug)]
 pub struct CausalHit {
@@ -3889,7 +3915,22 @@ impl Sgdb {
                     // compete por vagas do top-k do scope corrente). None =
                     // GLOBAL (filtro implícito mem0: busca sem scope não
                     // vaza de scopes escopados). v1.1.20: também ScopeDims.
-                    if !self.allows_scope_filter_checked(&sk, scope)? {
+                    // v1.6.0-fix (auditoria, S3): a meta JÁ VEIO anexada ao doc
+                    // (`attach_meta_checked`) — derivar o escopo dela custa
+                    // zero leituras; o caminho antigo re-lia a meta DUAS vezes
+                    // do storage por candidato (`effective_scope_checked` +
+                    // `effective_scope_dims_checked`). Candidatos de BQ são
+                    // primários (L4/L5), então o fallback de companion do
+                    // `resolve_scope_meta_checked` nunca se aplica — réplica
+                    // exata do primeiro ramo.
+                    let scope_ok = {
+                        let (doc_scope, doc_dims) = scope_view_of_meta(doc.meta.as_ref());
+                        match scope {
+                            Some(s) => doc_scope == s || doc_dims.user == s,
+                            None => doc_scope.is_empty() && doc_dims.is_global(),
+                        }
+                    };
+                    if !scope_ok {
                         continue;
                     }
                     // v0.6 — provenance exposta (Phase 9 parcial): quem/quando/

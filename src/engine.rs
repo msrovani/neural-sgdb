@@ -469,6 +469,13 @@ impl AiosDatabaseEngine {
             Ok(Some(b)) => MemoryMeta::decode(&b).ok(),
             _ => None,
         };
+        // v1.6.0-fix (auditoria, S1): entidades da meta ANTIGA capturadas
+        // antes do match mover `existing` — é a lista exata a remover do
+        // entity_index no fim (sem varredura O(E), sem get extra).
+        let old_entities: Vec<String> = existing
+            .as_ref()
+            .map(|e| e.entities.clone())
+            .unwrap_or_default();
         let tick = doc.clock.counter_of(self.node_id);
         let mut m = match (existing, doc.meta.clone()) {
             (Some(e), d) if bump_version => {
@@ -549,18 +556,23 @@ impl AiosDatabaseEngine {
         self.storage
             .put(&version_key(&vid), &encode_version_entry(sk, &m))?;
         self.storage.put(&meta_key(sk), &m.encode())?;
-        self.reindex_entities(sk, &m);
+        // v1.6.0-fix (auditoria, S1): persist_meta JÁ TEM a meta antiga em
+        // mãos (`old_entities`, capturado antes do match) — zero gets extras;
+        // remove só as entidades dela em vez de varrer o índice inteiro.
+        self.reindex_entities(sk, &old_entities, &m);
         Ok(())
     }
 
     /// Re-indexa as entidades de `sk` no `entity_index` (derivado da meta —
-    /// storage `sys/meta/` é a fonte da verdade). Remoção idempotente das
-    /// entradas antigas antes de re-adicionar as atuais.
-    pub fn reindex_entities(&mut self, sk: &str, m: &MemoryMeta) {
-        for keys in self.entity_index.values_mut() {
-            keys.retain(|k| k != sk);
-        }
-        self.entity_index.retain(|_, keys| !keys.is_empty());
+    /// storage `sys/meta/` é a fonte da verdade). Remove SÓ as entidades da
+    /// meta ANTIGA (`old_entities`) e adiciona as da nova — v1.6.0-fix
+    /// (auditoria, S1): o caminho antigo varria TODAS as entradas do índice
+    /// por put/write_meta (O(E)); a v1.2.1 já tinha matado o mesmo O(N) no
+    /// DELETE (`remove_entities_exact`) e a regra única agora chegou ao write
+    /// path. Entradas órfãs de migração (fora da meta antiga) são cobertas
+    /// pelo rebuild (índice derivado).
+    pub fn reindex_entities(&mut self, sk: &str, old_entities: &[String], m: &MemoryMeta) {
+        self.remove_entities_exact(sk, old_entities);
         for e in &m.entities {
             if e.is_empty() {
                 continue;
@@ -606,8 +618,14 @@ impl AiosDatabaseEngine {
 
     pub fn write_meta(&mut self, sk: &str, m: &MemoryMeta) -> Result<(), SgdbError> {
         self.materialize_ram_doc(sk)?;
+        // v1.6.0-fix (auditoria, S1): a meta ANTIGA é lida ANTES do put —
+        // depois dele o disco já tem a meta nova e a lista de entidades a
+        // remover sumia (pegue pela suíte: `set_entities` deixava órfã no
+        // índice). O get barato substitui a varredura O(E) do caminho antigo.
+        let old = self.read_meta_checked(sk)?;
         self.storage.put(&meta_key(sk), &m.encode())?;
-        self.reindex_entities(sk, m);
+        let old_entities: Vec<String> = old.map(|e| e.entities).unwrap_or_default();
+        self.reindex_entities(sk, &old_entities, m);
         Ok(())
     }
 
@@ -1039,8 +1057,9 @@ fn create_resolution_record_if_concurrent(
                 let sk = String::from_utf8_lossy(&mk[9..]).into_owned(); // strip sys/meta/
                 self.storage
                     .put(&version_key(&m.version_id), &encode_version_entry(&sk, &m))?;
-                // índice de entidades (derivado, reconstruível)
-                self.reindex_entities(&sk, &m);
+                // índice de entidades (derivado, reconstruível; índice
+                // recém-limpo → nada a remover, old = [])
+                self.reindex_entities(&sk, &[], &m);
             }
         }
         // relações L6 (v0.8): side-table → índice ART forward+reverse

@@ -51,6 +51,12 @@ pub fn tokenize_for_rerank(text: &str) -> Vec<String> {
 #[derive(Default)]
 pub struct LexicalIndex {
     postings: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Reverso doc → termos indexados (v1.6.0-fix, auditoria S2): o `remove`
+    /// do caminho antigo varria TODAS as postings a cada overwrite de L2/L3 —
+    /// e `remember_exchange` sobrescreve `md/L2/last_asst` A CADA TURNO do
+    /// agente. Com o reverso, remover custa O(termos do doc) (o mesmo padrão
+    /// reverso que a v1.2.1 trouxe para o delete do engine).
+    doc_terms: BTreeMap<String, Vec<String>>,
     doc_len: BTreeMap<String, u32>,
     n_docs: u32,
 }
@@ -77,9 +83,13 @@ impl LexicalIndex {
         for t in &toks {
             *tf.entry(t.clone()).or_insert(0) += 1;
         }
+        // v1.6.0-fix (S2): registra os termos DO doc — é a lista que o
+        // `remove` vai percorrer (reverso, O(termos do doc)).
+        let terms: Vec<String> = tf.keys().cloned().collect();
         for (t, f) in tf {
             self.postings.entry(t).or_default().insert(String::from(key), f);
         }
+        self.doc_terms.insert(String::from(key), terms);
     }
 
     /// Remove um doc (delete/rebuild). Decrementa n_docs; postings esvaziadas
@@ -90,18 +100,19 @@ impl LexicalIndex {
         };
         // recontagem simples: subtrai o doc removido (n_docs >= 1 garantido)
         self.n_docs = self.n_docs.saturating_sub(1);
-        // remove o key de todos os postings (varredura — rebuild é o comum)
-        let mut empty = Vec::new();
-        for (term, plist) in self.postings.iter_mut() {
-            plist.remove(key);
-            if plist.is_empty() {
-                empty.push(term.clone());
+        let _ = n;
+        // v1.6.0-fix (S2): percorre SÓ os termos do próprio doc (reverso) —
+        // o sweep de TODAS as postings era O(V) por overwrite do doc.
+        if let Some(terms) = self.doc_terms.remove(key) {
+            for t in terms {
+                if let Some(plist) = self.postings.get_mut(&t) {
+                    plist.remove(key);
+                    if plist.is_empty() {
+                        self.postings.remove(&t);
+                    }
+                }
             }
         }
-        for t in empty {
-            self.postings.remove(&t);
-        }
-        let _ = n;
     }
 
     pub fn len(&self) -> usize {
@@ -154,6 +165,11 @@ impl LexicalIndex {
     /// em ordem canônica; caller deve usar somente no mount pré-rebuild.
     pub(crate) fn restore_postings(&mut self, term: String, docs: BTreeMap<String, u32>) {
         if !docs.is_empty() {
+            // v1.6.0-fix (S2): o reverso doc→termos é reconstruído junto —
+            // sem isto o `remove` pós-mount não achava os termos do doc.
+            for doc in docs.keys() {
+                self.doc_terms.entry(doc.clone()).or_default().push(term.clone());
+            }
             self.postings.insert(term, docs);
         }
     }
@@ -250,6 +266,35 @@ impl LexicalIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format; // no_std test build: `format!` não está no prelude
+
+    #[test]
+    fn overwrite_keeps_index_consistent_via_reverse_index() {
+        // v1.6.0-fix (S2): paridade do reverso doc→termos — overwrite quente
+        // (o turno do agente) não infla n_docs nem deixa posting órfã.
+        let mut idx = LexicalIndex::new();
+        for i in 0..50 {
+            idx.add(&format!("md/L2/d{i:02}"), &format!("texto original {i}"));
+        }
+        // mesmo doc reescrito 30x (o caminho quente `last_asst`)
+        for j in 0..30 {
+            idx.add("md/L2/d00", &format!("texto reescrito versao {j}"));
+        }
+        assert_eq!(idx.len(), 50, "overwrite não pode inflar n_docs");
+        let hits = idx.search("reescrito", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "md/L2/d00");
+        // a versão antiga não sobrevive em nenhuma posting
+        let old_hits = idx.search("original", 50);
+        assert!(
+            old_hits.iter().all(|(k, _, _)| k != "md/L2/d00"),
+            "texto antigo sobreviveu no índice"
+        );
+        // remove limpa TUDO do doc (reverso consistente)
+        idx.remove("md/L2/d00");
+        assert!(idx.search("reescrito", 10).is_empty());
+        assert_eq!(idx.len(), 49);
+    }
 
     /// Guard de REGRESSÃO da consolidação de math (v1.1.22): o `ln_f32` foi
     /// MOVIDO para `crate::math` sem tocar no algoritmo — e `ln_f32` alimenta o

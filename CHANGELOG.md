@@ -6,6 +6,64 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+### Fixed (auditoria tríade técnica, 2026-11-28 — 3 ondas, cada fix com prova de mutação)
+
+- **`impl Storage for Box<dyn Storage>` não encaminhava `compact` nem
+  `put_many`**: `Sgdb::compact()` (e o `curate op=compact` da 1.6.0) era
+  NO-OP silencioso respondendo `compacted: true` — o override real do
+  FileStorage ficava inalcançável pelo Box. E o batch MG4 do
+  `checkpoint_l0l1`/`put_many_raw` virava loop de `put`. Testes: espião de
+  despacho + prova física de arquivo encolhendo.
+- **MCP `INDEX_SNAPSHOT=auto|always` truncava db `.tk` para ZERO no boot**: o
+  ramo abria um SEGUNDO backend (`FileStorage`) no mesmo caminho e o recovery
+  do append-log lia o header `TKLV` como klen absurdo → truncate. Agora usa o
+  backend já aberto por extensão; smoke ganhou fase write→restart→read-back.
+- **`normalize_query`**: pino de `negative.rs` atualizado ao tokenizer com
+  stop-words (e4e097f mudou só `lexical.rs`; a suíte ficou vermelha 464/1 no
+  HEAD e a matriz de gate comitada estava stale).
+- **`CandidateSignals.sim_vec` era `dot/(nq*nd)` sem `sqrt`**: servia
+  `cos/(‖q‖·‖d‖)` (16–36x menor para embeddings reais) com contrato "cosseno
+  0..1" — limiares do consumidor nunca disparavam. Agora cosseno de verdade.
+- **NaN/Inf em embedding declarado (bitvec) rejeitado no choke `put_inner`**:
+  `put`/`put_operational`/`import_record`/`merge_remote` desviavam do
+  `check_embedding`; record replicado com payload NaN virava score 0 (cast
+  `as u32` saturante) e liderava TODO recall. Largura de bitvec de propósito
+  NÃO é guardada aqui (put cru + rebuild = migração de era, ADR-0007).
+- **MDM1 decode saneia `confidence`/`importance`** (não-finito → 0.5; clamp
+  [0,1]): `reinforce`/`feedback` preservavam NaN de bytes hostis e o
+  gravavam de volta.
+- **Delete do primário L4/L5 cascata para o companion `/L2/`** (mesmo datum):
+  o TEXTO de memória "purgada" sobrevivia por recall lexical / `text_of` /
+  resources / changes_since, contradizendo o contrato do `forget_purge`.
+- **Marcador de rollback vai no TIP do ledger** (`last+1`), não em `seq+1`:
+  rollback para checkpoint antigo sobrescrevia elos posteriores (destruindo
+  evidência de forget e quebrando a chain). Ledger é append-only.
+- **`since + 1` → `saturating_add(1)`** em `changes_since_clock`/
+  `keys_since_clock`: `since = u64::MAX` panicava em debug e wrapava para
+  varredura total em release.
+- **crdt**: teto `MAX_CONFLICTS` (4096) + `conflicts_saturated`; cap
+  `MAX_DRAIN_PER_SYNC` (1024) no `recv_crdt` — flood UDP não autenticado
+  crescia `conflicts` sem limite.
+
+### Changed
+
+- **`reindex_entities` remove SÓ as entidades da meta antiga** (reverso,
+  O(entidades do doc)) em vez de varrer o `entity_index` INTEIRO por
+  put/`write_meta` (O(E)) — o mesmo padrão que a v1.2.1 trouxe para o delete.
+  Assinatura interna ganhou `old_entities` (engine é módulo privado — sem
+  quebra de API).
+- **`LexicalIndex` ganhou reverso doc→termos**: o `remove` do overwrite
+  quente (`remember_exchange` → `md/L2/last_asst` a cada turno) varria TODAS
+  as postings; agora custa O(termos do doc). Restore do fast-mount mantém o
+  reverso.
+- **Recall semântico lê a meta UMA vez por candidato** (ela já vem anexada
+  pelo `attach_meta_checked`); o filtro de scope não re-lê mais o storage
+  duas vezes por candidato.
+- **`[profile.release]`**: `lto = "thin"`, `codegen-units = 1`,
+  `overflow-checks = true` (aritmética fora de contrato vira panic
+  diagnosticável, não wrap silencioso).
+- **CI**: actions pinadas por SHA completo (supply-chain; tags são mutáveis).
+
 ## [1.6.0] — 2026-11-24 (friccoes do uso real + 5 issues: probe escopado, CAS em system, entidades, created_tick, GC/compact)
 
 ### Added

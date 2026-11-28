@@ -668,10 +668,14 @@ fn main() {
     // auditoria (hash-chain + rollback cognitivo) â€” novos ops do curate.
     let t = Instant::now();
     // consolidaÃ§Ã£o: 3 episÃ³dicos L2 com MESMO texto normalizado
+    // v1.6.0-fix: as respostas ganham marcador >= 2 chars — o tokenizer
+    // e4e097f derruba tokens de 1 char, e "resposta variavel 0/1/2" colapsava
+    // para o MESMO texto normalizado, criando um segundo grupo consolidÃ¡vel
+    // alÃ©m do user repetido (o hot test nÃ£o era rodado desde o commit).
     for i in 0..3 {
         let (txt, is_err) = srv.tool("remember", json!({
             "user": "qual o andar da sala de reunioes?",
-            "response": format!("resposta variavel {}", i),
+            "response": format!("resposta variavel distinct{}", i),
             "now": 1700000000000u64 + i
         }));
         rep.check(&format!("remember episodico L2 #{}", i), !is_err && txt.contains("md/L2/"), txt.clone());
