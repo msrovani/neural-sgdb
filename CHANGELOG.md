@@ -6,6 +6,67 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+Arvore 1.7.1 (Onda 2 de `docs/AUDIT-1.7.1.md`) — o que entrou, com o que foi
+medido e o que foi negado de proposito (ver o tracker e `BENCHMARKS.md`).
+
+### Added
+
+- **`Sgdb::keys_since_clock(node, since)`** — leitura derivada dos keys com
+  `counter > since` na ordem do `clock_index`; base do cursor de pagina do
+  `export_delta` sem materializar records.
+- **`src/counter.rs`** — `Counter` portatil: `AtomicU64` quando
+  `target_has_atomic = "64"`, senao par `hi`/`lo` `AtomicU32` com CAS
+  (`Acquire`/`Release`). Remove o `AtomicU64` global que impedia alvos 32-bit
+  (AUD-W2-09). CI ganhou o job `no-std-32bit`.
+
+### Changed (MCP, contrato 1.7.1)
+
+- **AUD-W2-05 — limites de entrada e saida.** Leitura do stdin passa a
+  `BufReader::read_until` com teto `MCP_MAX_LINE = 8 MiB`: acima disso a linha e
+  drenada e o cliente recebe erro estruturado (`data.code=invalid_params`), com
+  o servidor vivo. `k`/`limit`/`pageSize`/`max` sao aparados em `MCP_MAX_K =
+  1.000` num ponto unico antes do dispatch e o aparo e ecoado
+  (`clamped: true` + valor efetivo). `export_delta` (cursor `"<since>:<skip>"`),
+  `audit_trail` (`cursor` = proximo seq) e `conflicts` (offset) paginam com
+  `nextCursor`/`truncated` — antes o `limit=0` devolvia tudo.
+- Pins no mesmo commit: `contract.json`, `MCP_CONTRACT_VERSION`/`serverInfo`,
+  `connectors/mcp_client/client.py`, `docs/MCP.md` + superficie gerada.
+
+### Fixed
+
+- **AUD-W2-06 (glob).** `glob_match` era recursivo sem memoizacao: `*a*a*a…`
+  contra um caminho longo e exponencial (medido: 10 estrelas nao termina em
+  5 min; `curate op=set_trigger` e superficie MCP). Agora e DP de duas linhas,
+  `O(tokens × |texto|)`, sem recursao — 24 `*a` × 64 chars = 3.120 celulas,
+  ~1,5 µs nos casos que antes nao terminavam. Semantica pinada por matriz de
+  28 casos.
+- **Lock do DB: primitivo do SO, nao PID.** A primeira versao (AUD-W2-04) era
+  `create_new` + heuristica de PID; o gate de release mostrou duas falhas reais:
+  `pid_alive` no Windows usava `OpenProcess` como prova de vida (o objeto de um
+  processo morto continua enderecavel → reclaim de lock VIVO) e um lock orfao
+  cujo PID foi reciclado por um processo qualquer recusava o `open` para sempre.
+  Agora o lock e o de ARQUIVO do SO (`File::try_lock` → `LockFileEx`/`flock`),
+  liberado pelo SO quando o dono morre; o PID no arquivo e so diagnostico.
+  Fallback (FS sem lock de arquivo) = heuristica de PID + registro em processo.
+- **`mcp_server` abria o DB duas vezes com `NEURAL_SGDB_INDEX_SNAPSHOT=auto`.**
+  O `storage` do caminho comum era construido antes do `match` e o braco de
+  snapshot abria um segundo `FileStorage` no mesmo path — com o lock exclusivo
+  correto isso virou `panic: db: AlreadyLocked` na inicializacao (achado do gate
+  de release; antes passava porque o reclaim de PID era frouxo e os dois handles
+  escreviam no mesmo log). Agora cada braco abre UM handle.
+- **`tests/lock.rs`/`mcp_client`**: a fase de fast-mount IDX1 abre um segundo
+  servidor no mesmo arquivo — ganhou DB proprio, porque o lock exclusivo
+  (AUD-W2-04) agora recusa corretamente dois processos no mesmo path.
+
+### Denied (nao entregue, com medicao)
+
+- **AUD-W2-06 (ART recursiva)**: frame do `insert_rec` ~6 KB; cadeia adversarial
+  estoura a stack a ~60 niveis com 256 KB e ~2.000 com 8 MiB, e `MAX_KLEN`
+  (4.096) permite mais — risco real. O conserto e rewrite do indice quente;
+  ficou fora desta release (numeros em `BENCHMARKS.md`).
+- **AUD-W2-07 (split de `sgdb.rs`)**: refactor de manutencao sem ganho de
+  runtime mensuravel; diff de 14k linhas com sinal de erro fraco. Negado.
+
 ## [1.7.0] — 2026-11-27 (resolucao real, foco/atencao EXPERIMENTAL, performance medida)
 
 ### Added (EXPERIMENTAL)

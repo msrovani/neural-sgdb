@@ -530,7 +530,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   (`CountingStorage` com 1.000 docs; `changes_since(0, 10)` faz ≤ 40 leituras;
   a versão atual faz ~1.000) e `resolution_feed_paginates_with_since`.
   **Mutação:** remover o `take(limit+1)` → a contagem estoura e o teste falha.
-- **Depende de:** W1-09 · **Tam.:** M · **Status:** - [ ]
+- **Depende de:** W1-09 · **Tam.:** M · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
 
 ### AUD-W2-02 — `open` escreve uma entrada `sys/version/` por meta, sempre
 
@@ -547,7 +547,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `reopen_writes_nothing` (segundo `open` com `CountingStorage.put == 0`, e o
   arquivo do `FileStorage` tem o mesmo tamanho/`compact` não é disparado).
   **Mutação:** restaurar o loop → `put > 0` e o teste falha.
-- **Depende de:** — · **Tam.:** XS · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** XS · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
 
 ### AUD-W2-03 — `FileStorage::open` lê o arquivo inteiro para um `BTreeMap`
 
@@ -570,7 +570,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `get_after_reopen_returns_same_bytes` (paridade byte-a-byte, incluindo
   payload binário).
   **Mutação:** voltar o `std::fs::read` integral → o contador estoura.
-- **Depende de:** W1-11 · **Tam.:** L · **Status:** - [ ]
+- **Depende de:** W1-11 · **Tam.:** L · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
 
 ### AUD-W2-04 — `single_writer` é promessa de doc, não invariante de código
 
@@ -590,7 +590,18 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   (dois `Sgdb::open` no mesmo path; o segundo `Err`, o primeiro segue
   escrevendo) e `lock_is_released_on_drop`.
   **Mutação:** remover a aquisição → o segundo open passa e o teste falha.
-- **Depende de:** W2-03 · **Tam.:** S · **Status:** - [ ]
+- **Depende de:** W2-03 · **Tam.:** S · **Status:** - [x] · PR: — (worktree local)
+  **Implementação final (mudou durante a sessão, por medição):** a primeira
+  versão era `create_new` + heurística de PID. O gate de release mostrou que a
+  heurística NÃO é suficiente: (a) no Windows um lock de dono morto polui o
+  diretório e o PID reciclado num processo vivo faz o `open` recusar para
+  sempre; (b) `pid_alive` via `OpenProcess` mentia (objeto zumbi, não liveness).
+  Agora o primitivo é o **lock de arquivo do SO** (`File::try_lock` →
+  `LockFileEx`/`flock`): o SO libera no fim do processo, não há lock órfão nem
+  falso positivo; o PID no arquivo é só diagnóstico. Fallback conservador
+  (FS sem lock) = heurística de PID + registro em processo. Três testes em
+  `tests/lock.rs` (segundo open no mesmo processo, release no `Drop`, lock de
+  PID morto reclamado) e o `compact` mantém o lock.
 
 ### AUD-W2-05 — MCP: linha sem teto, `k`/`limit` sem clamp, export sem página
 
@@ -614,7 +625,16 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   9 MiB (espera erro estruturado e health depois), `k=1_000_000` (espera
   `clamped`), `export` sem cursor (espera `nextCursor`).
   **Mutação:** remover o clamp → a resposta traz k gigante e a fase falha.
-- **Depende de:** W2-01, W1-13 · **Tam.:** M · **Status:** - [ ]
+- **Depende de:** W2-01, W1-13 · **Tam.:** M · **Status:** - [x] · PR: — (worktree local)
+  **Fechado:** linha >8 MiB → `error.data.code=invalid_params` e `health` depois
+  (servidor drenou e segue vivo); `k=1_000_000` → `clamped:true`+`k:1000` (396 µs
+  medidos, o clamp não é custo); `export_delta`/`audit_trail`/`conflicts` com
+  `nextCursor`+`truncated`. Hot test fase "W2-05 limites" 6/6; **mutação
+  provada** (comentar `clamp_request` ⇒ "k=1000000 clampado" FALHA, 235/1).
+  Contrato → **1.7.1** com os 4 pins (`contract.json`, `serverInfo` do
+  `mcp_client`, `connectors/mcp_client/client.py`, `docs/MCP.md` + superfície
+  gerada). `gate-all` verde: lib 499 / p2p 515 / no_std 416 / multi 21 / hot
+  236/0.
 
 ### AUD-W2-06 — Glob com backtracking exponencial e ART recursiva
 
@@ -638,7 +658,26 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   versão atual passa de 16 M) e `glob_semantics_matrix_unchanged`.
   `src/art.rs` → `art_insert_4096_byte_key_does_not_overflow_stack`.
   **Mutação:** voltar a recursão sem memo → steps explodem e o teste falha.
-- **Depende de:** — · **Tam.:** S · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** S · **Status:** - [ ] **PARCIAL (honesto)**
+  - **Glob: FECHADO e medido.** `glob_rec` trocado por DP de duas linhas
+    (`O(tokens × |texto|)`, sem recursão, memória `O(|texto|)`). Probe release:
+    a versão recursiva **não terminava** o caso de 10 `*a` contra 40 chars
+    dentro do orçamento de 5 min; a DP faz 10→**17,2 µs** (primeira chamada) e
+    14/18/20 estrelas em **1,3–1,6 µs** (sem-match: 0,8–1,3 µs). Passos
+    contados: **3.120** células para 24 `*a` × 64 chars (teste exige < 100.000).
+    Semântica preservada por matriz de 28 casos — inclusive a sutileza
+    `src/**/test.rs` **não** casar `src/test.rs` (o `**` casa zero chars, mas a
+    `/` seguinte é literal: era o comportamento antigo).
+  - **ART: NEGADO (não entregue).** Medido: frame do `insert_rec` ≈ **6 KB**
+    (`match *node` move os arrays `[Option<Box<Node>>; 256]` para a stack em
+    TODOS os braços); cadeia adversarial de branch por byte estoura a stack a
+    **~60 níveis com 256 KB** de stack e a **~2.000 com 8 MiB**, e `MAX_KLEN`
+    (4.096) permite cadeia mais funda — o risco é real, não teórico. O conserto
+    (insert iterativo com pilha explícita, ou filhos boxados) é um rewrite de
+    ~430 linhas do índice quente; sem medição de ganho na mesma sessão, trocaria
+    um DoS remoto por risco de corrupção de índice (que o rebuild esconde).
+    Fica NÃO entregue, com o número acima como justificativa — não como
+    "feito".
 
 ### AUD-W2-07 — `sgdb.rs` com 14 mil linhas: quatro responsabilidades no mesmo arquivo
 
@@ -659,7 +698,14 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `docs/generated/mcp-surface.md` byte-idêntico. **Mutação de prova:** mover
   uma função mudando um `pub` para `pub(crate)` → o build dos exemplos quebra
   (é o sinal de que a API não mudou por acidente).
-- **Depende de:** W2-01, W1-07 · **Tam.:** M · **Status:** - [ ]
+- **Depende de:** W2-01, W1-07 · **Tam.:** M · **Status:** - [ ] **NEGADO**
+  (não entregue). O item é refactor de manutenção: **não há ganho de runtime a
+  medir** (mesma crate, mesmo código gerado; `open`/recall não mudam por
+  arquivo). O aceite é line-count + movimento puro de 14k linhas com os campos
+  privados de `Sgdb` virando `pub(crate)` em 4 submódulos — diff grande e sinal
+  de erro fraco (a matriz pega quebra de API, não divergência de regra copiada,
+  que é o motivo declarado). Sem medição que prove melhoria, entregar seria
+  churn: negado por honestidade, critério intacto para uma release dedicada.
 
 ### AUD-W2-08 — Sem métrica de recovery/compact e sem política de compact
 
@@ -683,7 +729,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `auto_compact_triggers_above_threshold` (limiar baixo, N puts, assert
   `compactions == 1` e dados intactos).
   **Mutação:** não incrementar `storage_skipped_bytes` no recovery → falha.
-- **Depende de:** W1-11, W1-12, W2-02 · **Tam.:** S · **Status:** - [ ]
+- **Depende de:** W1-11, W1-12, W2-02 · **Tam.:** S · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
 
 ### AUD-W2-09 — `AtomicU64` global impede alvos 32-bit
 
@@ -703,7 +749,15 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `next_id_is_monotonic_and_unique_under_contention` (threads, 10k ids).
   **Mutação:** usar `AtomicU64` no alvo 32-bit → o job de CI falha no compile
   (é a prova de que o cfg está correto).
-- **Depende de:** — · **Tam.:** S · **Status:** - [ ]
+- **Depende de:** — · **Tam.:** S · **Status:** - [x] · PR: — (worktree local)
+  **Fechado:** `src/counter.rs` (`Counter`: `AtomicU64` quando
+  `target_has_atomic = "64"`, senão par `hi`/`lo` `AtomicU32` + CAS spin com
+  `Acquire`/`Release` — o par sozinho não garante unicidade); `NEXT_ID`/`OPEN_COUNT`
+  migrados nos 8 sites; job CI `no-std-32bit` (thumbv7em no-default, i686
+  default/`file-storage`/no-default). Baseline provado: `cargo check --target
+  thumbv7em-none-eabihf --no-default-features` falhava com `cannot find AtomicU64`
+  em `src/engine.rs:22` e `src/sgdb.rs:63`; agora passa. 3 testes em
+  `src/counter.rs` (paridade 64-bit + monotonicidade sob contenção).
 
 ---
 

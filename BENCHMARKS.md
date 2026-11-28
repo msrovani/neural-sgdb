@@ -565,4 +565,59 @@ cargo run --release --example longmemeval -- \
 Relatorios: `evals/runs/1.5.12-lexical-pipeline.json` e
 `evals/runs/1.5.12-hybrid-real.json` (o JSON de hybrid carrega
 `"embedder": "http"`).
+## AUD-W2-03 — `open` do FileStorage nao le mais os payloads (1.7.1)
 
+`FileStorage` mantinha `map: key -> Vec<u8>` e o `open` fazia `fs::read` do log
+inteiro. Agora o indice vive num side-file `<path>.idx` (footer + entradas +
+CRC) e `open` le **so o indice** mais a cauda escrita depois do checkpoint;
+`get`/`scan` leem o record no offset. Formato de record inalterado.
+
+Medido (`cargo test --release --lib w203_bench_open -- --ignored --nocapture`,
+100k docs de 96 B, indice novo):
+
+| grandeza | valor |
+|---|---|
+| log | 12.000.000 B |
+| `.idx` | 2.800.028 B |
+| bytes lidos no `open` | 2.800.028 B (antes: 12.000.000 B, o log inteiro) |
+| `open` | 32 ms |
+
+4,3x menos bytes lidos no `open` e nenhum payload residente; o `.idx` custa
+28 B/doc (16 B fixos + 8 B de chave + CRC do indice). O primeiro `open` de um
+DB antigo (sem `.idx`) ainda faz uma varredura completa — e grava o indice,
+entao paga uma vez. Com 5,7 KB/doc (256-dim) a razao bytes-lidos no open cai
+para ~1/200 do log.
+
+## AUD-W2-06 — glob de trigger: DP substitui a recursao exponencial (1.7.1)
+
+`glob_match` (`src/trigger.rs`) tentava todos os pontos de corte em cada `*`/`**`
+sem memoizar. Medido com um probe release (`*a`×N contra 40 chars, cadeia de
+`a`): a versao recursiva **nao terminava** o caso N=10 dentro do orcamento de
+5 min do probe. A DP de duas linhas (uma por token do padrao, memoria
+`O(|texto|)`, sem recursao) faz:
+
+| caso | antes | depois |
+|---|---|---|
+| 10 `*a` × 40 chars (casa) | > 5 min (abortado) | 17,2 µs (1ª chamada) |
+| 14/18/20 `*a` × 40 chars | nao termina | 1,3-1,6 µs |
+| 10/16/20 `*a`+`b` × 40 chars (nao casa) | nao termina | 0,8-1,3 µs |
+
+Passos contados pela DP: **3.120** celulas para 24 `*a` × 64 chars (o teste
+`glob_adversarial_pattern_is_polynomial` exige `< 100.000`). Semantica
+preservada — `glob_semantics_matrix_unchanged`, 28 casos.
+
+## AUD-W2-06 — ART recursiva: medido, NAO consertado (1.7.1)
+
+A metade ART do item ficou **negada**. Medicao (probe com `ArtIndex::insert` de
+uma cadeia adversarial: chaves de 4.096 B que divergem a cada byte):
+
+| stack da thread | profundidade que estoura |
+|---|---|
+| 256 KB | ~60 niveis |
+| 8 MiB | ~2.000 niveis |
+
+`MAX_KLEN` = 4.096 permite cadeia mais funda, entao o risco e real. A causa e o
+frame do `insert_rec`: `match *node` move os arrays `[Option<Box<Node>>; 256]`
+para a stack em TODOS os bracos (~6 KB por nivel). O conserto (insert iterativo
+com pilha explicita, ou filhos boxados) e um rewrite do indice quente e nao
+entrou nesta release — fica registrado como divida medida, nao como "feito".
