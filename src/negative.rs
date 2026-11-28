@@ -180,10 +180,13 @@ mod tests {
 
     #[test]
     fn normalization_collides_same_words_and_key_is_fixed_width() {
-        // A normalização é a do BM25: lowercase + sem pontuação. NÃO dobra
-        // diacríticos — "café" e "cafe" são tokens distintos (limitação
-        // conhecida e documentada; o oráculo aqui é o tokenizer real).
-        assert_eq!(normalize_query("ONDE está o Café?"), "onde está o café");
+        // A normalização é a do BM25: lowercase + sem pontuação + sem
+        // stop-words/tokens de 1 char (e4e097f: o tokenizer corta "o"/"de" —
+        // e a identidade de ausência acompanha o BM25 por contrato, ver
+        // módulo). NÃO dobra diacríticos — "café" e "cafe" são tokens
+        // distintos (limitação conhecida e documentada; o oráculo aqui é o
+        // tokenizer real).
+        assert_eq!(normalize_query("ONDE está o Café?"), "onde está café");
         assert_eq!(
             normalize_query("CHA, verde!"),
             normalize_query("cha verde"),

@@ -143,6 +143,26 @@ impl Storage for Box<dyn Storage> {
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         (**self).sync_durable()
     }
+    // MG4: o batch do backend (ex.: `FileStorage::put_batch` = 1 write_all por
+    // lote) precisa atravessar o Box — sem esta linha, `Engine::checkpoint_l0l1`
+    // e `put_many_raw` caem no default (loop de `put`) e o batch é silencioso.
+    // MG4: o batch do backend (ex.: `FileStorage::put_batch` = 1 write_all por
+    // lote) precisa atravessar o Box — sem esta linha, `Engine::checkpoint_l0l1`
+    // e `put_many_raw` caem no default (loop de `put`) e o batch é silencioso.
+    fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
+        (**self).put_many(items)
+    }
+    // v1.6.0-fix (auditoria): sem esta linha `Sgdb::compact()` →
+    // `Engine::storage_compact()` chamava o DEFAULT no-op do trait (a resolução
+    // de métodos acha `<Box<dyn Storage> as Storage>::compact` antes do deref),
+    // então `curate op=compact` respondia `compacted: true` sem reescrever
+    // NADA — nem no FileStorage, que tem o override real. Regra da casa: um
+    // método novo no trait exige a linha de forwarding no Box no MESMO commit.
+    // Prova de mutação: `sgdb_compact_and_put_many_dispatch_through_box` e
+    // `sgdb_compact_shrinks_file_through_box` morrem sem estas duas linhas.
+    fn compact(&mut self) -> Result<(), SgdbError> {
+        (**self).compact()
+    }
 }
 
 pub trait Storage: Send {
@@ -1169,6 +1189,113 @@ mod tests {
         assert!(after_len < before_len, "compact não encolheu: {before_len}→{after_len}");
         let s = FileStorage::open(&p).unwrap();
         assert_eq!(s.map.len(), 50);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // ── Fix auditoria (v1.6.0): `Sgdb::compact`/`put_many` ATRAVESSAM o Box ──
+    //
+    // O Engine guarda `Box<dyn Storage>` (engine.rs) e o `impl Storage for
+    // Box<dyn Storage>` não encaminhava `compact` nem `put_many` — a resolução
+    // de métodos achava o DEFAULT do trait antes do deref, então
+    // `Sgdb::compact()` era um no-op silencioso (o `curate op=compact`
+    // respondia `compacted: true` sem reescrever nada) e o batch MG4 do
+    // `checkpoint_l0l1` virava loop de `put`. Ambos os testes morrem sem o
+    // forwarding no Box.
+
+    static SPY_COMPACTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static SPY_PUT_MANYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// Backend-espião: conta despachos de `compact`/`put_many` que chegam ao
+    /// backend de verdade (não ao default do trait).
+    struct DispatchSpy {
+        inner: InMemory,
+    }
+
+    impl Storage for DispatchSpy {
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn put(&mut self, k: &[u8], v: &[u8]) -> Result<(), SgdbError> {
+            self.inner.put(k, v)
+        }
+        fn get(&mut self, k: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
+            self.inner.get(k)
+        }
+        fn scan_prefix(&mut self, p: &[u8]) -> Result<ScanResult, SgdbError> {
+            self.inner.scan_prefix(p)
+        }
+        fn delete(&mut self, k: &[u8]) -> Result<(), SgdbError> {
+            self.inner.delete(k)
+        }
+        fn compact(&mut self) -> Result<(), SgdbError> {
+            SPY_COMPACTS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            self.inner.compact()
+        }
+        fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
+            SPY_PUT_MANYS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            self.inner.put_many(items)
+        }
+    }
+
+    #[test]
+    fn sgdb_compact_and_put_many_dispatch_through_box() {
+        SPY_COMPACTS.store(0, core::sync::atomic::Ordering::SeqCst);
+        SPY_PUT_MANYS.store(0, core::sync::atomic::Ordering::SeqCst);
+        let boxed: Box<dyn Storage> = Box::new(DispatchSpy { inner: InMemory::new() });
+        let mut db = crate::Sgdb::open(boxed).unwrap();
+        // L1 é tier RAM — o checkpoint flusha via `put_many` (MG4)
+        db.put(crate::memory_doc::MemoryDoc::new(
+            crate::memory_doc::MemoryLayer::L1Working,
+            "last_user",
+            b"oi".to_vec(),
+        ))
+        .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(
+            SPY_PUT_MANYS.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "checkpoint deve chegar ao backend como UM put_many (batch MG4)"
+        );
+        db.compact().unwrap();
+        assert_eq!(
+            SPY_COMPACTS.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "Sgdb::compact deve alcançar o override do backend via Box"
+        );
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn sgdb_compact_shrinks_file_through_box() {
+        // Prova FÍSICA do `curate op=compact`: sucesso não é `Ok(())` — é o
+        // arquivo encolher. Morre sem o forwarding (Ok falso, tamanho intacto).
+        let p = tmp_path("fz_sgdb_shrink.db");
+        let before_len;
+        let after_len;
+        {
+            let mut db = crate::Sgdb::open(FileStorage::open(&p).unwrap()).unwrap();
+            for i in 0..50 {
+                db.put(crate::memory_doc::MemoryDoc::new(
+                    crate::memory_doc::MemoryLayer::L3EpisodicLong,
+                    &format!("k{i:03}"),
+                    b"payload da memoria para inflar o log".to_vec(),
+                ))
+                .unwrap();
+            }
+            for i in (0..50).step_by(2) {
+                db.delete(&format!("md/L3/k{i:03}")).unwrap();
+            }
+            before_len = std::fs::metadata(&p).unwrap().len();
+            db.compact().unwrap();
+            after_len = std::fs::metadata(&p).unwrap().len();
+        }
+        assert!(
+            after_len < before_len,
+            "Sgdb::compact não encolheu o arquivo (forwarding do Box quebrou?): {before_len}→{after_len}"
+        );
+        // live set intacto pós-compacta (25 vivos das 50)
+        let mut db = crate::Sgdb::open(FileStorage::open(&p).unwrap()).unwrap();
+        assert_eq!(db.scan_prefix("md/L3/").unwrap().len(), 25);
         let _ = std::fs::remove_file(&p);
     }
 

@@ -1924,7 +1924,15 @@ fn main() {
         // Fast-mount: monta do snapshot IDX1 se existir e validar; senão
         // rebuild completo (mesma garantia, ADR-0009 §1).
         IndexSnapshotPolicy::Auto | IndexSnapshotPolicy::Always => {
-            match Sgdb::open_with_snapshot(1, FileStorage::open(&db_path).expect("db")) {
+            // v1.6.0-fix (auditoria): usa o backend JÁ ABERTO acima (o Box
+            // escolhido por extensão). Antes este ramo abria um SEGUNDO
+            // `FileStorage` no MESMO caminho — num db `.tk`/`.tickv` o
+            // recovery do append-log lia o header `TKLV` como klen absurdo e
+            // TRUNCAVA O ARQUIVO INTEIRO para zero (destruição do DB no boot);
+            // em `.db` ele duplicava o recovery + o mapa em RAM. O
+            // `Box<dyn Storage>` implementa `Storage` (forward impl), então o
+            // backend correto por extensão serve aos dois policies.
+            match Sgdb::open_with_snapshot(1, storage) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("[neural-sgdb] erro ao iniciar Sgdb: {e}");
