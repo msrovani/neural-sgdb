@@ -1598,3 +1598,67 @@ contrato de storage ficou registrado como pendencia.
   `docs/generated/gate-matrix.json` (regenerada por `bash scripts/gate-all.sh`).
 - **Matriz e medicao, nao prosa.** `docs/generated/gate-matrix.json` registra
   crate/contrato e as contagens; `gate-all.sh check` falha se a medicao divergir.
+
+## Auditoria tríade 1.6.0 → 1.6.1 — lições da auditoria completa (2026-11-28)
+
+Auditoria full-repo (arquitetura/bug hunt/simplificação, modo somente-leitura
+na fase 1, implementação em 3 ondas na fase 2). Sete achados críticos/altos
+consertados, cada um com teste que MORRE sem o fix (mutação rodada). O que a
+sessão ensinou de novo:
+
+- **`impl Storage for Box<dyn Storage>` exige forwarding de TODO método novo
+  do trait.** `compact` (1.6.0) e `put_many` (MG4) não foram encaminhados: a
+  resolução de métodos do Rust acha `<Box<dyn Storage> as Storage>::metodo`
+  (o DEFAULT do trait) ANTES do deref para `dyn Storage` — o override real do
+  tipo concreto fica inalcançável. Resultado: `Sgdb::compact()` era no-op
+  silencioso e o `curate op=compact` respondia `compacted: true` sem
+  reescrever nada. REGRA: método novo no trait = linha de forwarding no Box
+  no MESMO commit + teste que prova o EFEITO FÍSICO (arquivo encolhe), não o
+  `Ok(())`.
+- **A 5ª ocorrência da classe "teste na rota errada".** A compactação era
+  testada chamando `FileStorage::compact` direto — a rota de produção
+  (`Sgdb::compact` → Box → trait) estava quebrada e nenhum teste viu.
+  Mesma família de v1.4.4 (hot), 1.5.6 (all_scopes) e 1.6.0 (early-return):
+  todo método público da fachada precisa de ≥1 teste QUE PASSE PELA FACHADA.
+- **Commit que muda o tokenizer muda TODO consumidor de `tokenize` — e o
+  grep dos callers é parte do ritual.** `e4e097f` (stop-words) mexeu só no
+  `lexical.rs`; quebrou o pino de `normalize_query` (`negative.rs`) e o
+  `consolidate_recurrences` do hot test ("resposta variavel 0/1/2" colapsou
+  para o MESMO texto normalizado porque o dígito era token de 1 char) —
+  a árvore ficou VERMELHA no main (464/1) com a matriz de gate comitada
+  alegando 465/0. REGRA: mudança de normalização = grep `tokenize|normalize`
+  + suíte lib + hot test + regen da matriz ANTES do commit; matriz stale
+  é gate mentindo.
+- **Abrir o backend UMA vez e reusar.** O MCP com `INDEX_SNAPSHOT=auto|always`
+  reabria o MESMO caminho como `FileStorage` num db `.tk`: o recovery do
+  append-log lia o header `TKLV` como klen absurdo e TRUNCAVA o volume para
+  zero (perda total no boot). O backend Box escolhido por extensão implementa
+  `Storage` (forward impl) e serve aos dois policies.
+- **Cast float→int satura: NaN vira 0 = "melhor hit".** Score NaN no rescore
+  (`as u32`) ordena em primeiro. Guardas de finitude têm de morrer no CHOQUE
+  ÚNICO de escrita (`put_inner`) — `remember_semantic`/`check_embedding`
+  sozinhos deixavam `put`/`put_operational`/`import_record`/`merge_remote`
+  desviarem (peer hostil injeta memória que lidera TODO recall). E o decode
+  MDM1 saneia `confidence`/`importance` — `(NaN + d).clamp(0,1)` preserva
+  NaN e o regrava (o NaN se perpetua pelo reinforce).
+- **Companion é o mesmo datum: delete do primário L4/L5 cascata para `/L2/`.**
+  O TEXTO de memória "purgada" sobrevivia por recall lexical/`text_of`/
+  resources/`changes_since`, contradizendo o contrato do `forget_purge`
+  ("a evidência que sobrevive é o elo de auditoria"). Corpo extraído para
+  `purge_slot` — regra única para os dois slots.
+- **Ledger é APPEND-ONLY: marcador no TIP (`last+1`), nunca em `seq+1`.**
+  Rollback para checkpoint antigo sobrescrevia elos posteriores (forget/
+  resolve/checkpoints), destruindo evidência e quebrando a chain.
+- **Write path com índice reverso, como o delete.** `reindex_entities` varria
+  o `entity_index` INTEIRO por put/write_meta (O(E)) e o `LexicalIndex::
+  remove` varria TODAS as postings a cada overwrite de L2/L3 — o overwrite
+  quente (`remember_exchange` a cada turno) pagava varredura total. O padrão
+  que a 1.2.1 trouxe para o delete (reverso + remoção exata) fechou os dois.
+  Detalhe que a suíte pegou: a meta ANTIGA tem de ser lida ANTES do put da
+  nova (depois dele a lista de entidades a remover sumiu do disco).
+- **Windows/PowerShell na auditoria:** `>` de stdout converte para UTF-16
+  (use `cmd /c` para capturar bytes crus); `Get-Content`/console CP1252
+  mascaram UTF-8 e quebram âncoras de comparação byte a byte (compare via
+  bytes .NET, não via strings de console). `examples/mcp_client.rs` está
+  double-encoded no disco — âncoras de edição devem usar os bytes como
+  estão (e um cleanup de encoding é pendência estética).

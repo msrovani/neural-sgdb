@@ -4,7 +4,7 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [1.6.1] — 2026-11-28 (auditoria tríade técnica: corretude de ranking, resiliência e performance — 3 ondas, cada fix com prova de mutação)
 
 ### Fixed (auditoria tríade técnica, 2026-11-28 — 3 ondas, cada fix com prova de mutação)
 
