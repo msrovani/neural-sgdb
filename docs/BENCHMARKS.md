@@ -5,6 +5,18 @@ num Windows 11 (host de desenvolvimento), 2026-11-27. Numeros sao **deste**
 processo/maquina, nao promessa: rode voce mesmo antes de comparar. A regra da
 casa e' medir — resultado negativo tambem entra.
 
+## Onde ficam os numeros da release corrente (1.7.2)
+
+Este arquivo e' o snapshot de **hot paths da 1.7.0** (`bench_hotpaths`). O que
+depende da release vive no `BENCHMARKS.md` da RAIZ:
+
+- **AUD-W3-02** (ANN + re-ranking, 10k x 256, 50 queries, k=10): recall@10 por
+  orcamento, RaBitQ e IVF-Flat em §AUD-W3-02; a decisao de NAO adotar esta em
+  `docs/negative-results.md`.
+- **Atencao (1.7.2):** o lexical virou Okapi BM25 (`k1=1.2`, `b=0.75`, IDF
+  Lucene, `avgdl` incremental). Numeros de `lexical`/recall lexical deste
+  snapshot sao **pre-1.7.2** — nao comparar com a arvore atual sem remedir.
+
 ## Antes/depois na MESMA execucao (comparacao direta, mesmo dado)
 
 | caminho | n | antes | depois | ganho |

@@ -1,9 +1,12 @@
 # Plano executável — Auditoria Full-Codebase 1.7.0 → 1.7.1
 
-> **Status:** ONDA 1 IMPLEMENTADA (W1-01…W1-14 no worktree, gates verdes).
-> Ondas 2 e 3 continuam planejadas.
-> Este arquivo é um plano de trabalho, **não** uma claim de release: `1.7.1`
-> existe apenas quando a Onda 1 fechar (ver "Portões de saída").
+> **Status (2026-11-28):** plano executado e liberado como **1.7.1** e
+> **1.7.2**. Onda 1: W1-01…W1-14 fechados (1.7.1). Onda 2: W2-01…W2-05, W2-08 e
+> W2-09 fechados, W2-06 parcial (glob fechado, ART negada) e W2-07 negado
+> (1.7.1). Onda 3: W3-01/05/06/07 fechados, W3-03 parcial (HMAC deferido),
+> W3-02 negativa medida e W3-04 negado (1.7.2).
+> Este arquivo é um plano de trabalho, **não** uma claim de release; o estado
+> por item está no `**Status:**` de cada seção.
 >
 > **Origem:** auditoria estática estritamente somente-leitura do crate `1.7.0`
 > (tag `v1.7.0` em `b11e72c`; HEAD da auditoria `c031eb5`, `main`), 2026-11-27.
@@ -530,7 +533,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   (`CountingStorage` com 1.000 docs; `changes_since(0, 10)` faz ≤ 40 leituras;
   a versão atual faz ~1.000) e `resolution_feed_paginates_with_since`.
   **Mutação:** remover o `take(limit+1)` → a contagem estoura e o teste falha.
-- **Depende de:** W1-09 · **Tam.:** M · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
+- **Depende de:** W1-09 · **Tam.:** M · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all verde desde a 1.7.1)
 
 ### AUD-W2-02 — `open` escreve uma entrada `sys/version/` por meta, sempre
 
@@ -547,7 +550,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `reopen_writes_nothing` (segundo `open` com `CountingStorage.put == 0`, e o
   arquivo do `FileStorage` tem o mesmo tamanho/`compact` não é disparado).
   **Mutação:** restaurar o loop → `put > 0` e o teste falha.
-- **Depende de:** — · **Tam.:** XS · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
+- **Depende de:** — · **Tam.:** XS · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all verde desde a 1.7.1)
 
 ### AUD-W2-03 — `FileStorage::open` lê o arquivo inteiro para um `BTreeMap`
 
@@ -570,7 +573,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `get_after_reopen_returns_same_bytes` (paridade byte-a-byte, incluindo
   payload binário).
   **Mutação:** voltar o `std::fs::read` integral → o contador estoura.
-- **Depende de:** W1-11 · **Tam.:** L · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
+- **Depende de:** W1-11 · **Tam.:** L · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all verde desde a 1.7.1)
 
 ### AUD-W2-04 — `single_writer` é promessa de doc, não invariante de código
 
@@ -729,7 +732,7 @@ interno do bloco importa: o backend (W2-03) é reescrito uma vez só.
   `auto_compact_triggers_above_threshold` (limiar baixo, N puts, assert
   `compactions == 1` e dados intactos).
   **Mutação:** não incrementar `storage_skipped_bytes` no recovery → falha.
-- **Depende de:** W1-11, W1-12, W2-02 · **Tam.:** S · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all pendente)
+- **Depende de:** W1-11, W1-12, W2-02 · **Tam.:** S · **Status:** - [x] · PR: — (worktree local; cargo test + check --all-targets verdes, gate-all verde desde a 1.7.1)
 
 ### AUD-W2-09 — `AtomicU64` global impede alvos 32-bit
 
@@ -1080,10 +1083,20 @@ bash scripts/gate-all.sh check
 
 **Critérios:**
 
-- [ ] Cobertura medida e publicada; nenhum piso inventado.
-- [ ] `tests/audit_chain.rs` prova truncamento, reescrita completa e âncora.
-- [ ] Fixture de ANN medida; se negativa, pinada como negativa (padrão do repo).
-- [ ] `docs/BENCHMARKS.md` e `docs/implementation-status.md` com os números.
+- [ ] Cobertura medida e publicada; nenhum piso inventado. **ABERTO** —
+  depende da toolchain de Miri/fuzz/llvm-cov, negada no host Windows
+  (AUD-W3-04); um step de CI não executado é gate falso.
+- [x] `tests/audit_chain.rs` prova truncamento de cauda (`tail_truncated`),
+  âncora que não bate (`anchored_head_mismatch_fails`) e chain antiga sem marca
+  que continua verificando; 3/3 no `release-gate.sh` desde a 1.7.2. Limite
+  honesto: reescrita COMPLETA sem âncora externa segue indiscernível
+  (ADR-0006) — daí o HMAC deferido.
+- [x] Fixture de ANN medida e pinada como **negativa**: `BENCHMARKS.md`
+  §AUD-W3-02, `docs/negative-results.md` e `examples/bench_ann_rerank.rs`
+  (nada ligado por default).
+- [x] `docs/implementation-status.md` com os números (1.7.2). A tabela do
+  W3-02 vive no `BENCHMARKS.md` da RAIZ; `docs/BENCHMARKS.md` é snapshot de
+  hot paths da 1.7.0 e agora aponta para lá.
 
 ### 6.4 Quando 1.7.1 for de fato liberada (fora do escopo deste plano)
 
