@@ -719,7 +719,6 @@ impl AiosDatabaseEngine {
         // pode deixar half-state no storage (AUD-W1-02).
         let meta_bytes = m.try_encode().map_err(SgdbError::Invalid)?;
         self.storage
-        self.storage
             .put(&version_key(&vid), &encode_version_entry(sk, &m)?)?;
         self.storage.put(&meta_key(sk), &meta_bytes)?;
         // v1.6.0-fix (auditoria, S1): persist_meta JÁ TEM a meta antiga em

@@ -2072,11 +2072,12 @@ fn main() {
         // Fast-mount: monta do snapshot IDX1 se existir e validar; sem
         // snapshot, rebuild completo (mesma garantia, ADR-0009 §1).
         IndexSnapshotPolicy::Auto | IndexSnapshotPolicy::Always => {
-            let st = FileStorage::open(&db_path).unwrap_or_else(|e| {
-                eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
-                std::process::exit(1);
-            });
-            match Sgdb::open_with_snapshot(1, st) {
+            // v1.6.0-fix (auditoria): usa o backend JA aberto por extensao
+            // (`open_storage`) — abrir `FileStorage::open` direto num db
+            // `.tk`/`.tickv` lia o header TKLV como klen absurdo e TRUNCAVA o
+            // volume para zero no boot (o lock evita o double-handle, nao a
+            // abertura com formato errado).
+            match Sgdb::open_with_snapshot(1, open_storage()) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("[neural-sgdb] erro ao iniciar Sgdb: {e}");
