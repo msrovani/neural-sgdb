@@ -164,7 +164,7 @@ Qual rota de escrita usar — a tabela que só existia lendo `engine.rs`:
 | `Sgdb::put(doc)` | doc NMD1 cru de autoria local | sim (+watermark) | todos | estável por key |
 | `Sgdb::put_operational(doc)` | dado de SISTEMA próprio (`sys/`, `hw/`, config) | **não** | todos | estável por key |
 | `import_record(rec)` | memória ALHEIA replicada (P0-5) | não | todos | DO REMETENTE |
-| `merge_remote(...)` | decisão CRDT de merge (conflito → `Conflict`) | não | todos | vencedor do clock |
+| `merge_remote_trusted(rec)` / `merge_remote_verified(rec, signer)` | decisão CRDT de merge ATESTADA (conflito → `Conflict`); `merge_remote` puro recusa (AUD-W1-03) | não | todos | vencedor do clock |
 | `put_many_raw(items)` | NMD1 CRU em massa (replicação/checkpoint) | não | **nenhum** (reindexar depois) | a do blob |
 
 Regra: overwrite operacional repetido (`hw/cpu/avx2` a cada boot) usa
@@ -1012,9 +1012,10 @@ not one universal LWW rule):
 
 The policy is consulted at two levels: version sync
 (`apply_remote_version_with_policy`; local layers return `MergeVerdict::Rejected`)
-and record merge (`Sgdb::merge_remote` — Applied/Stale/Duplicate/Conflict/
-Rejected). **Concurrent same-key memories are never silently overwritten** —
-`merge_remote` returns `Conflict`, preserves the local value and leaves the
+and record merge (`Sgdb::merge_remote_trusted`/`merge_remote_verified` —
+Applied/Stale/Duplicate/Conflict/Rejected; o `merge_remote` sem atestação
+recusa, AUD-W1-03). **Concurrent same-key memories are never silently overwritten** —
+`merge_remote_trusted` returns `Conflict`, preserves the local value and leaves the
 resolution to the cognitive layer (roadmap Phase 14/15).
 
 ## Causal DAG (v0.7 — Phase 3)
@@ -1041,7 +1042,10 @@ resolution to the cognitive layer (roadmap Phase 14/15).
   record with its side-tables; import WITHOUT ticking the local clock (the
   receiver never becomes an author of someone else's memory). Pre-v0.6
   records get a deterministic identity derived from the clock's author.
-- **`Sgdb::merge_remote(record)`** — policy-aware import (see table above).
+- **`Sgdb::merge_remote(record)`** — recusa SEMPRE (AUD-W1-03): um MDR1 sem
+  procedência não pode forjar `authority`. A entrada é
+  `merge_remote_verified(record, signer)` (transporte assinado) ou
+  `merge_remote_trusted(record)` (o próprio host) — policy-aware (tabela acima).
 - **`MemoryDelta` / `MemorySnapshot`** — wire codecs (`MDLT`/`MSNP`) that
   carry `Vec<MemoryRecord>`, replacing the pre-v0.6 stubs (`docs: Vec<u8>`).
   **Wire-safety (P1-2)**: every wire type (`ConflictRecord`, `MemoryDelta`,
@@ -1139,7 +1143,7 @@ resolution to the cognitive layer (roadmap Phase 14/15).
   (MDR1-encoded `MemoryRecord` per candidate, parallel to `candidates`) —
   evidence is self-contained: resolving does not require re-fetching the
   remote node. Wire `CFL1 v1`, bounds-checked decode.
-- **`Sgdb::merge_remote`** — on CONCURRENT verdict, upserts a
+- **`Sgdb::merge_remote_trusted`/`_verified`** — on CONCURRENT verdict, upserts a
   `ConflictRecord` in `sys/conflict/<id>` with both candidates' evidence;
   re-delivery of the same concurrent pair upserts (never duplicates).
 - **`Sgdb::conflicts()` / `conflict(id)` / `dismiss_conflict(id)`** —
