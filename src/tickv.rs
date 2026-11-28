@@ -372,6 +372,10 @@ fn try_mount_from_ckpt(data: &[u8]) -> Option<MountResult> {
 #[cfg(feature = "file-storage")]
 pub struct TickvFile {
     path: std::path::PathBuf,
+    /// AUD-W2-04: lock do DB (side-file `.lock`), liberado no `Drop`.
+    /// Só existe pelo efeito do `Drop` (RAII): nenhum método o lê.
+    #[allow(dead_code)]
+    lock: crate::storage::DbLock,
     map: BTreeMap<String, Vec<u8>>,
     offsets: BTreeMap<String, u64>,
     append_off: u64,
@@ -402,17 +406,23 @@ static TICKV_SYNC_CALLS: core::sync::atomic::AtomicUsize =
 impl TickvFile {
     /// Modo legado v1.1: open+flush POR operação (janela de crash mínima,
     /// custo máximo). `durability() == Flushed`.
-    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::storage::SgdbError> {
         let path = path.as_ref().to_path_buf();
         // HOT TEST v1.1 (2026-08-13): paridade com FileStorage — criar o
         // diretório pai para que o append lazy não falhe com volume ausente.
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| crate::storage::SgdbError::Storage("tickv mkdir"))?;
             }
         }
+        // AUD-W2-04: lock antes de ler/truncar o volume (recovery concorrente).
+        let lock = crate::storage::DbLock::acquire(&path)?;
         let (map, offsets, append_off) = if path.exists() {
-            let data = std::fs::read(&path)?;
+            let data = std::fs::read(&path)
+                .map_err(|_| crate::storage::SgdbError::Storage("tickv read"))?;
             match try_mount_from_ckpt(&data) {
                 Some(m) => m,
                 None => {
@@ -424,9 +434,12 @@ impl TickvFile {
                         use std::io::{Seek, SeekFrom};
                         let mut f = std::fs::OpenOptions::new()
                             .write(true)
-                            .open(&path)?;
-                        f.seek(SeekFrom::Start(append_off))?;
-                        f.set_len(append_off)?;
+                            .open(&path)
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv open"))?;
+                        f.seek(SeekFrom::Start(append_off))
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv seek"))?;
+                        f.set_len(append_off)
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv truncate"))?;
                     }
                     (scan.map, scan.offsets, append_off)
                 }
@@ -436,6 +449,7 @@ impl TickvFile {
         };
         Ok(TickvFile {
             path,
+            lock,
             map,
             offsets,
             append_off,
@@ -454,13 +468,16 @@ impl TickvFile {
     /// crash de PROCESSO perde no máximo o buffer (o OS escreve páginas
     /// sujas normalmente); power loss pode perder mais. Por isso o modo
     /// reporta `Durability::Buffered`. Opt-in explícito do host.
-    pub fn open_buffered(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    pub fn open_buffered(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::storage::SgdbError> {
         let mut s = Self::open(path)?;
         s.buffered = Some(
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&s.path)?,
+                .open(&s.path)
+                .map_err(|_| crate::storage::SgdbError::Storage("tickv append"))?,
         );
         s.had_buffered_handle = true;
         Ok(s)
@@ -947,11 +964,15 @@ mod tests {
         assert_eq!(s.get(b"k1").unwrap(), Some(b"v1b".to_vec()));
         assert_eq!(s.get(b"k2").unwrap(), None);
         s.checkpoint().unwrap();
+        // AUD-W2-04: um handle (lock) por path — fecha antes de comparar.
+        drop(s);
         // Pós-ckpt + reopen (modo legado): paridade total dos bytes.
         let mut legacy = TickvFile::open(&path).unwrap();
         assert_eq!(legacy.durability(), crate::storage::Durability::Flushed);
         assert_eq!(legacy.get(b"k1").unwrap(), Some(b"v1b".to_vec()));
         assert_eq!(legacy.get(b"k2").unwrap(), None);
+        drop(legacy);
+        let mut s = TickvFile::open_buffered(&path).unwrap();
         // compact em modo buffered: handle reaberto, modo preservado.
         s.compact().unwrap();
         assert_eq!(s.durability(), crate::storage::Durability::Buffered);

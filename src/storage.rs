@@ -15,6 +15,10 @@ pub enum SgdbError {
     Corrupt,
     /// Entrada fora de contrato (ex: importância não-finita; chave sem memória).
     Invalid(&'static str),
+    /// AUD-W2-04: outro processo (ou handle) já tem o lock exclusivo do DB.
+    /// Acionável: o caller fecha o writer existente ou usa outro path — nunca
+    /// espera. O lock é liberado no `Drop` do storage dono.
+    AlreadyLocked,
 }
 
 /// Código de erro ESTÁVEL para branqueamento máquina (triagem s413, ISSUE 8):
@@ -45,6 +49,9 @@ impl SgdbError {
     pub fn code(&self) -> ErrorCode {
         match self {
             SgdbError::Storage(_) => ErrorCode::Storage,
+            // O lock é do DB, não do registro: sem retry no storage, o caller
+            // decide se espera o outro writer (triage de host).
+            SgdbError::AlreadyLocked => ErrorCode::Storage,
             SgdbError::Corrupt => ErrorCode::Corrupt,
             SgdbError::Invalid(m) => {
                 const NOT_FOUND: &[&str] = &["no memory", "not found", "no doc", "no ckpt"];
@@ -64,6 +71,9 @@ impl core::fmt::Display for SgdbError {
             SgdbError::Storage(m) => write!(f, "storage: {m}"),
             SgdbError::Corrupt => write!(f, "corrupt record"),
             SgdbError::Invalid(m) => write!(f, "invalid: {m}"),
+            SgdbError::AlreadyLocked => {
+                f.write_str("already locked: another process holds this database")
+            }
         }
     }
 }
@@ -154,6 +164,9 @@ impl Storage for Box<dyn Storage> {
     }
     fn recovery_after_gap(&self) -> bool {
         (**self).recovery_after_gap()
+    }
+    fn recovery_recovered_records(&self) -> u64 {
+        (**self).recovery_recovered_records()
     }
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         (**self).sync_durable()
@@ -255,6 +268,11 @@ pub trait Storage: Send {
     /// (em vez de truncar e perder writes que retornaram `Ok`).
     fn recovery_after_gap(&self) -> bool {
         false
+    }
+
+    /// AUD-W2-08: records válidos aceitos DEPOIS da lacuna de recovery.
+    fn recovery_recovered_records(&self) -> u64 {
+        0
     }
 
     /// Batch put — default: loop de `put`; backends `Flushed` podem sobrescrever
@@ -481,31 +499,231 @@ pub(crate) fn crc32_parts(a: &[u8], b: &[u8]) -> u32 {
     !crc32_update(crc32_update(0xFFFF_FFFF, a), b)
 }
 
+/// AUD-W2-04: lock exclusivo por DB, materializado num side-file
+/// `<path>.lock` criado com `create_new` (atômico no mesmo FS, sem dep).
+///
+/// O conteúdo é o PID do dono. Se o lock existe mas o PID não está vivo
+/// (crash sem `Drop`), ele é considerado obsoleto e reclamado UMA vez:
+/// - Linux: `/proc/<pid>` ausente ⇒ morto;
+/// - Windows: `OpenProcess(SYNCHRONIZE)` falha ⇒ morto;
+/// - outros alvos: sem reclaim (conservador: nunca remove um lock vivo).
+///
+/// O lock pertence ao DB, não ao arquivo do log: `compact` troca o log por
+/// rename e o `.lock` continua o mesmo; `Drop` do storage dono libera.
+#[cfg(feature = "file-storage")]
+#[derive(Debug)]
+pub(crate) struct DbLock {
+    path: std::path::PathBuf,
+    /// Handle do `.lock` — e o lock de arquivo vivo (o SO o solta quando o
+    /// processo morre). `None` so depois do `Drop` comecar.
+    file: Option<std::fs::File>,
+}
+
+#[cfg(all(feature = "file-storage", target_os = "linux"))]
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(all(feature = "file-storage", windows))]
+fn pid_alive(pid: u32) -> bool {
+    // FFI mínima (sem dep): OpenProcess(SYNCHRONIZE) + WaitForSingleObject(0).
+    //
+    // Abrir o handle NAO prova vida: o objeto de processo de um servidor morto
+    // (`kill` sem `wait` do outro lado) continua enderecavel pelo PID ate o
+    // kernel reciclar o slot — o hot test via "already locked" para um dono
+    // morto. A espera com timeout 0 responde a pergunta certa: o objeto
+    // sinalizou (processo terminou)?
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            false
+        } else {
+            let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            let _ = CloseHandle(h);
+            alive
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "file-storage",
+    not(any(windows, target_os = "linux"))
+))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// AUD-W2-04: locks que ESTE processo mantem agora. So a heuristica de PID
+/// (fallback) precisa disso: ela nao distingue "o dono e outro processo" de
+/// "o dono sou eu, num `open` anterior" — dois `open` no mesmo processo tem de
+/// RECUSAR. O caminho normal (`File::try_lock`) dispensa o registro, mas
+/// mante-lo custa nada e o fallback depende dele.
+#[cfg(feature = "file-storage")]
+fn held_lock_paths() -> &'static std::sync::Mutex<alloc::vec::Vec<std::path::PathBuf>> {
+    static HELD: std::sync::Mutex<alloc::vec::Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(alloc::vec::Vec::new());
+    &HELD
+}
+
+#[cfg(feature = "file-storage")]
+fn lock_is_held_by_this_process(path: &std::path::Path) -> bool {
+    match held_lock_paths().lock() {
+        Ok(v) => v.iter().any(|p| p == path),
+        // Lock envenenado nao pode virar permissao: trata como meu.
+        Err(_) => true,
+    }
+}
+
+#[cfg(feature = "file-storage")]
+impl DbLock {
+    fn path_for(db: &std::path::Path) -> std::path::PathBuf {
+        let name = db
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        db.with_file_name(format!("{name}.lock"))
+    }
+
+    /// Lock exclusivo do DB. O primitivo e o lock de ARQUIVO do SO
+    /// (`File::try_lock`, `LockFileEx`/`flock`), nao o PID: o SO libera o lock
+    /// quando o dono morre, entao nao existe "lock orfao" nem o falso positivo
+    /// de PID reciclado (o PID do servidor morto reaparece num processo vivo e
+    /// o `.lock` parecia legitimo — achado do gate de release). O PID continua
+    /// sendo escrito, mas apenas como diagnostico.
+    ///
+    /// Fallback (FS sem lock de arquivo, ex. alguns mounts de rede): heuristica
+    /// de PID conservadora — na duvida, RECUSA.
+    pub(crate) fn acquire(db: &std::path::Path) -> Result<Self, SgdbError> {
+        let path = Self::path_for(db);
+        let mut f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            // Acabei de criar o arquivo: ninguem podia estar segurando.
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|_| SgdbError::Storage("lock open"))?,
+            Err(_) => return Err(SgdbError::Storage("lock create")),
+        };
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(SgdbError::AlreadyLocked),
+            Err(std::fs::TryLockError::Error(_)) => {
+                let holder = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let refuse = match holder {
+                    // Dono vivo e que NAO e este processo.
+                    Some(pid) => {
+                        (pid != std::process::id() && pid_alive(pid))
+                            // Dono sou eu E o path esta no meu registro: e um
+                            // segundo `open` legitimo no mesmo processo.
+                            || (pid == std::process::id()
+                                && lock_is_held_by_this_process(&path))
+                    }
+                    None => false,
+                };
+                if refuse {
+                    return Err(SgdbError::AlreadyLocked);
+                }
+            }
+        }
+        if let Ok(mut held) = held_lock_paths().lock() {
+            held.push(path.clone());
+        }
+        use std::io::Write as _;
+        let _ = writeln!(f, "{}", std::process::id());
+        let _ = f.sync_all();
+        Ok(Self {
+            path,
+            file: Some(f),
+        })
+    }
+}
+
+#[cfg(feature = "file-storage")]
+impl Drop for DbLock {
+    fn drop(&mut self) {
+        // Ordem importa: solta o lock (fecha o handle) e so depois remove o
+        // arquivo, senao outro processo pode abrir o mesmo path no meio.
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+        if let Ok(mut held) = held_lock_paths().lock() {
+            held.retain(|p| p != &self.path);
+        }
+    }
+}
+
 /// Append-log em arquivo (feature `file-storage`): registros
 /// `[klen u32][vlen u32][crc u32][key][val]`, tombstone = vlen `u32::MAX`.
-/// Recovery determinístico: records válidos são aplicados em ordem (last-wins
-/// por key). Um record inválido (CRC falho, klen/vlen fora dos limites,
-/// header malformado, cauda cortada) NÃO encerra a leitura (AUD-W1-11): o
-/// parser procura o próximo record válido byte a byte e continua — writes que
-/// retornaram `Ok` depois de um write parcial continuam legíveis. Só a cauda
-/// sem nenhum record válido depois é truncada no open.
+/// AUD-W2-03: o valor NAO fica residente — `index: key -> offset` vem do
+/// side-file `<path>.idx` (footer com tail_len + entradas + CRC) e `get` le o
+/// record no offset. `open` de um DB de 10 MB le o indice (dezenas de bytes
+/// por doc) + o tail escrito depois dele, nunca os payloads.
+/// Recovery deterministico: records validos sao aplicados em ordem (last-wins
+/// por key). Um record invalido NAO encerra a leitura (AUD-W1-11): o parser
+/// procura o proximo record valido byte a byte e continua. So a cauda sem
+/// nenhum record valido depois e truncada no open.
 #[cfg(feature = "file-storage")]
 pub struct FileStorage {
     path: std::path::PathBuf,
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// AUD-W2-03: key → (offset do record no log, vlen). É o que substitui o
+    /// `BTreeMap` de VALORES: `open` carrega só o side-file `.idx` (dezenas de
+    /// bytes por doc), nunca os payloads — o RSS deixa de ≈ tamanho do DB.
+    index: BTreeMap<Vec<u8>, IndexEntry>,
+    /// AUD-W2-04: lock do DB (side-file `.lock`); liberado no `Drop`.
+    /// Só existe pelo efeito do `Drop` (RAII): nenhum método o lê.
+    #[allow(dead_code)]
+    lock: DbLock,
     /// Handle de append persistente e LAZY (perf): evita abrir+fechar o
     /// arquivo em CADA put — medido ~422µs/op vs ~8µs InMemory antes. Abre no
     /// primeiro `append`; `None` antes do primeiro put e durante `compact()`
     /// (fechado antes do rename — não apontar para inode/objeto antigo).
     file: Option<std::fs::File>,
+    /// Handle de LEITURA lazy, usado por `get`/`scan_prefix` (seek no offset).
+    read: Option<std::fs::File>,
+    /// O `.idx` está atrás do log (append novo / migração) — `Drop` e
+    /// `compact` gravam.
+    index_dirty: bool,
     /// AUD-W1-11: bytes de lixo pulados no recovery + se houve retomada.
     skipped_bytes: u64,
     recovered_after_gap: bool,
+    /// AUD-W2-08: records válidos lidos depois da lacuna.
+    recovered_records: u64,
     /// Seam de teste: força erro de flush DEPOIS do write, exercitando o
     /// rollback do `append` com bytes realmente gravados.
     #[cfg(test)]
     fail_next_flush: bool,
+    /// AUD-W2-03: bytes lidos do log desde o último reset (teste de `open`:
+    /// abrir um DB de 10 MB não pode ler 10 MB).
+    #[cfg(test)]
+    read_bytes: u64,
 }
+
+/// Entrada do índice de offsets: onde o record começa e o tamanho do valor.
+#[cfg(feature = "file-storage")]
+#[derive(Clone, Copy, Debug)]
+struct IndexEntry {
+    off: u64,
+    vlen: u32,
+}
+
+/// Side-file de índice: `[MAGIC8][tail_len u64][count u64]` + `count ×
+/// [klen u32][off u64][vlen u32][key]` + `[crc32 u32]`.
+#[cfg(feature = "file-storage")]
+const IDX_MAGIC: &[u8; 8] = b"NSGIDX01";
 
 /// AUD-W1-10: chamadas de `sync_all` feitas pelo `compact` (tmp + diretório).
 #[cfg(all(test, feature = "file-storage"))]
@@ -526,6 +744,9 @@ use crate::limits::{MAX_KLEN, MAX_VLEN};
 /// Parse seguro de u32 LE: retorna `None` se o slice é curto — nunca panics
 /// em dados externos (maturation P2: parsing safety). `pub(crate)` para o
 /// codec TKLV (tickv.rs) reutilizar; puro e no_std-safe, sem gate.
+#[cfg(feature = "file-storage")]
+use std::io::{Read as _, Seek as _, SeekFrom};
+
 pub(crate) fn le32(b: &[u8]) -> Option<u32> {
     if b.len() < 4 {
         return None;
@@ -535,7 +756,13 @@ pub(crate) fn le32(b: &[u8]) -> Option<u32> {
 
 #[cfg(feature = "file-storage")]
 impl FileStorage {
-    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    /// Abre (ou cria) o append-log lendo SÓ o índice de offsets.
+    ///
+    /// Caminho normal: `.idx` válido → replay do TAIL (records escritos depois
+    /// do último índice/`Drop`, só headers + CRC). `.idx` ausente/velho →
+    /// varredura completa UMA vez (migração de formato antigo), que grava o
+    /// `.idx`; nenhum byte de record muda.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, SgdbError> {
         let path = path.as_ref().to_path_buf();
         // HOT TEST v1.1 (2026-08-13): o handle de append é LAZY e o append
         // falhava com `storage: open append` quando o diretório pai não
@@ -543,126 +770,352 @@ impl FileStorage {
         // ponto de falha — paridade com TickvFile.
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| SgdbError::Storage("open mkdir"))?;
             }
         }
+        // AUD-W2-04: o lock vem ANTES de tocar no log — o recovery do segundo
+        // processo truncaria a cauda que o primeiro está escrevendo.
+        let lock = DbLock::acquire(&path)?;
         // AUD-W1-10: tmp órfão de uma compactação interrompida (crash entre o
         // create e o rename) não sobrevive ao open — o original é a verdade.
         let _ = std::fs::remove_file(path.with_extension("compact.tmp"));
-        let mut map = BTreeMap::new();
-        let mut skipped_bytes = 0u64;
-        let mut recovered_after_gap = false;
-        if path.exists() {
-            let data = std::fs::read(&path)?;
-            let mut off = 0usize;
-            let mut valid_end = 0usize;
-            // AUD-W1-11: record inválido no MEIO não trunca mais — procura o
-            // próximo record válido (header + CRC) byte a byte e continua.
-            let mut gap_from: Option<usize> = None;
-            while off + 12 <= data.len() {
-                // Um record só é aceito com header plausível, bounds
-                // checked e CRC válido; qualquer falha = candidato a lixo.
-                let mut record: Option<RecoveredRecord<'_>> = None;
-                if let (Some(klen), Some(vlen), Some(crc)) = (
-                    le32(&data[off..off + 4]),
-                    le32(&data[off + 4..off + 8]),
-                    le32(&data[off + 8..off + 12]),
-                ) {
-                    let klen = klen as usize;
-                    if klen <= MAX_KLEN {
-                        // TOMBSTONE PRIMEIRO: vlen = u32::MAX é delete válido.
-                        if vlen == TOMBSTONE {
-                            if let Some(end) = off
-                                .checked_add(12)
-                                .and_then(|e| e.checked_add(klen))
-                            {
-                                if end <= data.len() {
-                                    let key = &data[off + 12..end];
-                                    // MED #3: tombstone também confere CRC.
-                                    if crc32(key) == crc {
-                                        record = Some((end, Some(key), &data[0..0]));
-                                    }
-                                }
-                            }
-                        } else if (vlen as usize) <= MAX_VLEN {
-                            if let Some(end) = off
-                                .checked_add(12)
-                                .and_then(|e| e.checked_add(klen))
-                                .and_then(|e| e.checked_add(vlen as usize))
-                            {
-                                if end <= data.len() {
-                                    let key = &data[off + 12..off + 12 + klen];
-                                    let val = &data[off + 12 + klen..end];
-                                    // CRC cobre key‖val, streaming sem concat.
-                                    if crc32_parts(key, val) == crc {
-                                        record = Some((end, None, val));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                match record {
-                    Some((end, tomb_key, val)) => {
-                        if let Some(g) = gap_from.take() {
-                            skipped_bytes += (off - g) as u64;
-                            recovered_after_gap = true;
-                        }
-                        match tomb_key {
-                            Some(k) => {
-                                map.remove(k);
-                            }
-                            None => {
-                                let klen = le32(&data[off..off + 4]).unwrap_or(0) as usize;
-                                let key = &data[off + 12..off + 12 + klen];
-                                map.insert(key.to_vec(), val.to_vec());
-                            }
-                        }
-                        off = end;
-                        valid_end = end;
-                    }
-                    None => {
-                        // Não é record válido aqui: avança UM byte e tenta de
-                        // novo. Avançar por 512 perderia writes reais (o
-                        // append é contíguo e não alinhado).
-                        if gap_from.is_none() {
-                            gap_from = Some(off);
-                        }
-                        off += 1;
-                    }
-                }
-            }
-            if let Some(g) = gap_from {
-                skipped_bytes += data.len().saturating_sub(g) as u64;
-            }
-            // Trunca cauda inválida (crash/corrupção) — determinístico
-            if valid_end < data.len() {
-                use std::io::{Seek, SeekFrom};
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)?;
-                f.seek(SeekFrom::Start(valid_end as u64))?;
-                f.set_len(valid_end as u64)?;
-            }
-        }
-        // Handle de append é LAZY (abre no primeiro append): manter o open()
-        // sem custo extra de syscall — open/close estressado não paga um
-        // CreateFile que não usará (medido 404µs→585µs com open eager).
-        Ok(FileStorage {
+        let mut st = FileStorage {
             path,
-            map,
+            index: BTreeMap::new(),
+            lock,
             file: None,
-            skipped_bytes,
-            recovered_after_gap,
+            read: None,
+            index_dirty: false,
+            skipped_bytes: 0,
+            recovered_after_gap: false,
+            recovered_records: 0,
             #[cfg(test)]
             fail_next_flush: false,
-        })
+            #[cfg(test)]
+            read_bytes: 0,
+        };
+        if !st.path.exists() {
+            return Ok(st);
+        }
+        let len = std::fs::metadata(&st.path)
+            .map_err(|_| SgdbError::Storage("open meta"))?
+            .len();
+        let mut indexed = false;
+        if let Some(tail) = st.load_index(len) {
+            if st.replay_tail(tail).is_ok() {
+                indexed = true;
+            }
+        }
+        if !indexed {
+            st.index.clear();
+            st.skipped_bytes = 0;
+            st.recovered_after_gap = false;
+            st.recovered_records = 0;
+            st.recover_full()
+                .map_err(|_| SgdbError::Storage("open recover"))?;
+            st.index_dirty = true;
+        }
+        if st.index_dirty {
+            let _ = st.write_index();
+            st.index_dirty = false;
+        }
+        Ok(st)
+    }
+
+    fn idx_path(&self) -> std::path::PathBuf {
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.path.with_file_name(format!("{name}.idx"))
+    }
+
+    /// Carrega o índice de offsets. `None` = ausente/corrompido/velho (cai na
+    /// varredura completa). `Some(tail)` = offset do log coberto pelo índice.
+    fn load_index(&mut self, file_len: u64) -> Option<u64> {
+        let data = std::fs::read(self.idx_path()).ok()?;
+        #[cfg(test)]
+        {
+            self.read_bytes += data.len() as u64;
+        }
+        if data.len() < 24 + 4 {
+            return None;
+        }
+        if &data[..8] != IDX_MAGIC {
+            return None;
+        }
+        let crc_stored = le32(data.get(data.len() - 4..)?)?;
+        if crc32(&data[..data.len() - 4]) != crc_stored {
+            return None;
+        }
+        let tail = u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
+        let count = u64::from_le_bytes(data.get(16..24)?.try_into().ok()?);
+        if tail > file_len {
+            return None;
+        }
+        let end = data.len() - 4;
+        let mut off = 24usize;
+        let mut index: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
+        for _ in 0..count {
+            let klen = le32(data.get(off..off + 4)?)? as usize;
+            let rec_off = u64::from_le_bytes(data.get(off + 4..off + 12)?.try_into().ok()?);
+            let vlen = le32(data.get(off + 12..off + 16)?)?;
+            off += 16;
+            let key = data.get(off..off + klen)?.to_vec();
+            off += klen;
+            if rec_off.saturating_add(12) > file_len {
+                return None;
+            }
+            index.insert(key, IndexEntry { off: rec_off, vlen });
+        }
+        if off != end {
+            return None;
+        }
+        self.index = index;
+        Some(tail)
+    }
+
+    /// Grava o side-file de índice (tmp + rename: nunca um `.idx` parcial).
+    fn write_index(&mut self) -> Result<(), SgdbError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(IDX_MAGIC);
+        let tail = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        out.extend_from_slice(&tail.to_le_bytes());
+        out.extend_from_slice(&(self.index.len() as u64).to_le_bytes());
+        for (k, e) in self.index.iter() {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(&e.off.to_le_bytes());
+            out.extend_from_slice(&e.vlen.to_le_bytes());
+            out.extend_from_slice(k);
+        }
+        let crc = crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        let idx = self.idx_path();
+        let tmp = idx.with_extension("idx.tmp");
+        std::fs::write(&tmp, &out).map_err(|_| SgdbError::Storage("index write"))?;
+        std::fs::rename(&tmp, &idx).map_err(|_| SgdbError::Storage("index rename"))?;
+        Ok(())
+    }
+
+    /// Records escritos DEPOIS do índice: só headers + key + CRC (o payload é
+    /// lido porque o CRC cobre key‖val — ainda assim o custo é o TAIL, não o
+    /// arquivo). Qualquer anomalia → `Err`, e o chamador cai no recovery
+    /// completo (que decide truncar ou pular).
+    fn replay_tail(&mut self, from: u64) -> Result<(), SgdbError> {
+        let len = std::fs::metadata(&self.path)
+            .map(|m| m.len())
+            .map_err(|_| SgdbError::Storage("tail meta"))?;
+        if from >= len {
+            return Ok(());
+        }
+        let mut f = std::fs::File::open(&self.path).map_err(|_| SgdbError::Storage("tail open"))?;
+        let mut off = from;
+        #[cfg(test)]
+        let mut read = 0u64;
+        while off + 12 <= len {
+            let mut hdr = [0u8; 12];
+            f.seek(SeekFrom::Start(off))
+                .map_err(|_| SgdbError::Storage("tail seek"))?;
+            f.read_exact(&mut hdr)
+                .map_err(|_| SgdbError::Storage("tail read"))?;
+            #[cfg(test)]
+            {
+                read += 12;
+            }
+            let klen = le32(&hdr[0..4]).ok_or(SgdbError::Storage("tail header"))? as usize;
+            let vlen = le32(&hdr[4..8]).ok_or(SgdbError::Storage("tail header"))?;
+            let crc = le32(&hdr[8..12]).ok_or(SgdbError::Storage("tail header"))?;
+            if klen > MAX_KLEN {
+                return Err(SgdbError::Storage("tail klen"));
+            }
+            let tomb = vlen == TOMBSTONE;
+            if !tomb && vlen as usize > MAX_VLEN {
+                return Err(SgdbError::Storage("tail vlen"));
+            }
+            let body_len = klen + if tomb { 0 } else { vlen as usize };
+            let total = 12u64 + body_len as u64;
+            if off.saturating_add(total) > len {
+                return Err(SgdbError::Storage("tail torn"));
+            }
+            let mut body = vec![0u8; body_len];
+            f.read_exact(&mut body)
+                .map_err(|_| SgdbError::Storage("tail body"))?;
+            #[cfg(test)]
+            {
+                read += body_len as u64;
+            }
+            let (key, val) = body.split_at(klen);
+            let crc_ok = if tomb {
+                crc32(key) == crc
+            } else {
+                crc32_parts(key, val) == crc
+            };
+            if !crc_ok {
+                return Err(SgdbError::Storage("tail crc"));
+            }
+            if tomb {
+                self.index.remove(key);
+            } else {
+                self.index.insert(key.to_vec(), IndexEntry { off, vlen });
+            }
+            off += total;
+        }
+        if off != len {
+            return Err(SgdbError::Storage("tail partial"));
+        }
+        #[cfg(test)]
+        {
+            self.read_bytes += read;
+        }
+        Ok(())
+    }
+
+    /// Varredura completa (arquivo sem `.idx` válido): o caminho de migração.
+    fn recover_full(&mut self) -> std::io::Result<()> {
+        let data = std::fs::read(&self.path)?;
+        #[cfg(test)]
+        {
+            self.read_bytes += data.len() as u64;
+        }
+        let mut off = 0usize;
+        let mut valid_end = 0usize;
+        // AUD-W1-11: record inválido no MEIO não trunca mais — procura o
+        // próximo record válido (header + CRC) byte a byte e continua.
+        let mut gap_from: Option<usize> = None;
+        let mut in_gap_recovery = false;
+        while off + 12 <= data.len() {
+            // Um record só é aceito com header plausível, bounds
+            // checked e CRC válido; qualquer falha = candidato a lixo.
+            let mut record: Option<RecoveredRecord<'_>> = None;
+            if let (Some(klen), Some(vlen), Some(crc)) = (
+                le32(&data[off..off + 4]),
+                le32(&data[off + 4..off + 8]),
+                le32(&data[off + 8..off + 12]),
+            ) {
+                let klen = klen as usize;
+                if klen <= MAX_KLEN {
+                    // TOMBSTONE PRIMEIRO: vlen = u32::MAX é delete válido.
+                    if vlen == TOMBSTONE {
+                        if let Some(end) = off
+                            .checked_add(12)
+                            .and_then(|e| e.checked_add(klen))
+                        {
+                            if end <= data.len() {
+                                let key = &data[off + 12..end];
+                                // MED #3: tombstone também confere CRC.
+                                if crc32(key) == crc {
+                                    record = Some((end, Some(key), &data[0..0]));
+                                }
+                            }
+                        }
+                    } else if (vlen as usize) <= MAX_VLEN {
+                        if let Some(end) = off
+                            .checked_add(12)
+                            .and_then(|e| e.checked_add(klen))
+                            .and_then(|e| e.checked_add(vlen as usize))
+                        {
+                            if end <= data.len() {
+                                let key = &data[off + 12..off + 12 + klen];
+                                let val = &data[off + 12 + klen..end];
+                                // CRC cobre key‖val, streaming sem concat.
+                                if crc32_parts(key, val) == crc {
+                                    record = Some((end, None, val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match record {
+                Some((end, tomb_key, _val)) => {
+                    if let Some(g) = gap_from.take() {
+                        self.skipped_bytes += (off - g) as u64;
+                        self.recovered_after_gap = true;
+                        in_gap_recovery = true;
+                    }
+                    if in_gap_recovery {
+                        self.recovered_records += 1;
+                    }
+                    match tomb_key {
+                        Some(k) => {
+                            self.index.remove(k);
+                        }
+                        None => {
+                            let klen = le32(&data[off..off + 4]).unwrap_or(0) as usize;
+                            let vlen = le32(&data[off + 4..off + 8]).unwrap_or(0);
+                            let key = &data[off + 12..off + 12 + klen];
+                            self.index
+                                .insert(key.to_vec(), IndexEntry { off: off as u64, vlen });
+                        }
+                    }
+                    off = end;
+                    valid_end = end;
+                }
+                None => {
+                    // Não é record válido aqui: avança UM byte e tenta de
+                    // novo. Avançar por 512 perderia writes reais (o
+                    // append é contíguo e não alinhado).
+                    if gap_from.is_none() {
+                        gap_from = Some(off);
+                    }
+                    off += 1;
+                }
+            }
+        }
+        if let Some(g) = gap_from {
+            self.skipped_bytes += data.len().saturating_sub(g) as u64;
+        }
+        // Trunca cauda inválida (crash/corrupção) — determinístico
+        if valid_end < data.len() {
+            use std::io::{Seek, SeekFrom};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+            f.seek(SeekFrom::Start(valid_end as u64))?;
+            f.set_len(valid_end as u64)?;
+        }
+        Ok(())
+    }
+
+    fn read_handle(&mut self) -> Result<&mut std::fs::File, SgdbError> {
+        if self.read.is_none() {
+            self.read = Some(
+                std::fs::File::open(&self.path).map_err(|_| SgdbError::Storage("open read"))?,
+            );
+        }
+        Ok(self.read.as_mut().expect("read handle"))
+    }
+
+    /// Lê o valor de um record pelo offset do índice. Header/key/CRC são
+    /// reconferidos: um `.idx` stale devolve `None` (nunca bytes errados).
+    fn read_value(&mut self, key: &[u8], e: IndexEntry) -> Result<Option<Vec<u8>>, SgdbError> {
+        let vlen = e.vlen as usize;
+        let mut buf = vec![0u8; 12 + key.len() + vlen];
+        {
+            let f = self.read_handle()?;
+            f.seek(SeekFrom::Start(e.off))
+                .map_err(|_| SgdbError::Storage("get seek"))?;
+            if f.read_exact(&mut buf).is_err() {
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.read_bytes += buf.len() as u64;
+        }
+        if le32(&buf[0..4]) != Some(key.len() as u32) || le32(&buf[4..8]) != Some(e.vlen) {
+            return Ok(None);
+        }
+        let (k, v) = buf[12..].split_at(key.len());
+        if k != key || crc32_parts(k, v) != le32(&buf[8..12]).unwrap_or(0) {
+            return Ok(None);
+        }
+        Ok(Some(v.to_vec()))
     }
 
     /// MG4: batch append — escreve N records com um único `write_all` + `flush`.
     /// Mantém `Flushed` por lote, não por record. Usado por `remember_exchange`
     /// (L1+L2) e pelo host scheduler (`compact`+batch). Sem quebrar o trait.
-    #[allow(dead_code)]
     pub fn put_batch(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
         use std::io::Write;
         if items.is_empty() {
@@ -684,6 +1137,42 @@ impl FileStorage {
             buf.extend_from_slice(key);
             buf.extend_from_slice(val);
         }
+        self.ensure_append_handle()?;
+        // AUD-W1-11: lote é tudo-ou-nada por record — rollback do lote inteiro.
+        let start = self
+            .file
+            .as_mut()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if self.file.as_mut().expect("append").write_all(&buf).is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("write"));
+        }
+        if self.file.as_mut().expect("append").flush().is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("flush"));
+        }
+        let mut off = start;
+        for (key, val) in items {
+            if val.is_empty() {
+                self.index.remove(*key);
+            } else {
+                self.index.insert(
+                    key.to_vec(),
+                    IndexEntry {
+                        off,
+                        vlen: val.len() as u32,
+                    },
+                );
+            }
+            off += (12 + key.len() + val.len()) as u64;
+        }
+        self.index_dirty = true;
+        Ok(())
+    }
+
+    fn ensure_append_handle(&mut self) -> Result<(), SgdbError> {
         if self.file.is_none() {
             self.file = Some(
                 std::fs::OpenOptions::new()
@@ -693,33 +1182,11 @@ impl FileStorage {
                     .map_err(|_| SgdbError::Storage("open append"))?,
             );
         }
-        // AUD-W1-11: lote é tudo-ou-nada por record — rollback do lote inteiro.
-        let start = self
-            .file
-            .as_mut()
-            .unwrap()
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if self.file.as_mut().unwrap().write_all(&buf).is_err() {
-            self.rollback_to(start);
-            return Err(SgdbError::Storage("write"));
-        }
-        if self.file.as_mut().unwrap().flush().is_err() {
-            self.rollback_to(start);
-            return Err(SgdbError::Storage("flush"));
-        }
-        for (key, val) in items {
-            if val.is_empty() {
-                self.map.remove(*key);
-            } else {
-                self.map.insert(key.to_vec(), val.to_vec());
-            }
-        }
         Ok(())
     }
 
-    fn append(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
+    /// Anexa um record e devolve o offset em que ele começou.
+    fn append(&mut self, key: &[u8], val: &[u8]) -> Result<u64, SgdbError> {
         use std::io::Write;
         // Bounds check ANTES do append (bughunt #11): um valor/chave acima dos
         // limites (MAX_KLEN/MAX_VLEN) era aceito aqui mas REJEITADO no recovery
@@ -742,25 +1209,16 @@ impl FileStorage {
         buf.extend_from_slice(val);
         // append(true) => cada write_all vai ao fim do arquivo (O_APPEND /
         // FILE_APPEND_DATA); flush em File é no-op (dados já no OS).
-        if self.file.is_none() {
-            self.file = Some(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)
-                    .map_err(|_| SgdbError::Storage("open append"))?,
-            );
-        }
+        self.ensure_append_handle()?;
         // AUD-W1-11: write parcial não pode deixar lixo no meio do stream —
         // guarda o comprimento e volta ao estado anterior em qualquer erro.
         let start = self
             .file
             .as_mut()
-            .unwrap()
-            .metadata()
+            .and_then(|f| f.metadata().ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        if self.file.as_mut().unwrap().write_all(&buf).is_err() {
+        if self.file.as_mut().expect("append").write_all(&buf).is_err() {
             self.rollback_to(start);
             return Err(SgdbError::Storage("write"));
         }
@@ -769,15 +1227,15 @@ impl FileStorage {
             self.fail_next_flush = false;
             Err(std::io::Error::other("injected flush failure"))
         } else {
-            self.file.as_mut().unwrap().flush()
+            self.file.as_mut().expect("append").flush()
         };
         #[cfg(not(test))]
-        let flush_res = self.file.as_mut().unwrap().flush();
+        let flush_res = self.file.as_mut().expect("append").flush();
         if flush_res.is_err() {
             self.rollback_to(start);
             return Err(SgdbError::Storage("flush"));
         }
-        Ok(())
+        Ok(start)
     }
 
     /// AUD-W1-11: volta o append-log ao comprimento `start` depois de um
@@ -787,19 +1245,22 @@ impl FileStorage {
     fn rollback_to(&mut self, start: u64) {
         if let Some(f) = self.file.as_mut() {
             if f.set_len(start).is_ok() {
+                self.read = None;
                 return;
             }
         }
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
             let _ = f.set_len(start);
         }
+        self.read = None;
     }
 
-    /// Compactação (maturation P4): reescreve o **live set** (map atual) como
-    /// records frescos num arquivo temporário e troca atomicamente via rename.
+    /// Compactação (maturation P4): reescreve o **live set** (índice atual)
+    /// como records frescos num arquivo temporário e troca atomicamente via
+    /// rename.
     ///
-    /// - Preserva keys vivas; remove tombstones e versões obsoletas (map já é
-    ///   last-wins, e keys deletadas não estão no map).
+    /// - Preserva keys vivas; remove tombstones e versões obsoletas (o índice
+    ///   já é last-wins, e keys deletadas não estão nele).
     /// - Crash-safe: enquanto o temp não é renomeado, o arquivo original
     ///   permanece íntegro (recovery normal). Um temp órfão é sobrescrito na
     ///   próxima compactação.
@@ -809,7 +1270,14 @@ impl FileStorage {
         let tmp = self.path.with_extension("compact.tmp");
         let mut f = std::fs::File::create(&tmp)
             .map_err(|_| SgdbError::Storage("compact create"))?;
-        for (key, val) in self.map.iter() {
+        let mut new_index: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
+        let mut off = 0u64;
+        for (key, entry) in self.index.clone() {
+            let Some(val) = self.read_value(&key, entry)? else {
+                // Record ilegível no log: cai fora do live set (o `validate`
+                // do host reporta a chave como perdida).
+                continue;
+            };
             let mut buf = Vec::with_capacity(12 + key.len() + val.len());
             buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
             // LOW #4 (review P6): espelha o append — valor vazio = TOMBSTONE,
@@ -817,11 +1285,21 @@ impl FileStorage {
             // (append grava u32::MAX p/ delete; compact gravaria vlen=0 = put)
             let vlen = if val.is_empty() { TOMBSTONE } else { val.len() as u32 };
             buf.extend_from_slice(&vlen.to_le_bytes());
-            buf.extend_from_slice(&crc32_parts(key, val).to_le_bytes());
-            buf.extend_from_slice(key);
-            buf.extend_from_slice(val);
+            buf.extend_from_slice(&crc32_parts(&key, &val).to_le_bytes());
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&val);
             f.write_all(&buf)
                 .map_err(|_| SgdbError::Storage("compact write"))?;
+            if !val.is_empty() {
+                new_index.insert(
+                    key,
+                    IndexEntry {
+                        off,
+                        vlen: val.len() as u32,
+                    },
+                );
+            }
+            off += buf.len() as u64;
         }
         // AUD-W1-10: rename dá atomicidade de NAMESPACE, não durabilidade.
         // Sem `sync_all` no tmp, um crash pode deixar o original trocado por
@@ -831,14 +1309,15 @@ impl FileStorage {
         #[cfg(all(test, feature = "file-storage"))]
         SYNC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         drop(f);
-        // Fecha o handle persistente ANTES do rename: com um handle aberto,
-        // escrever no inode/objeto antigo pós-rename seria perda de dados
-        // (Unix: inode órfão; Windows: objeto trocado). Reabre LAZY no próximo
-        // append (agora no novo arquivo).
+        // Fecha os handles ANTES do rename: com um handle aberto, escrever no
+        // inode/objeto antigo pós-rename seria perda de dados (Unix: inode
+        // órfão; Windows: objeto trocado). Reabre LAZY no próximo uso.
         self.file = None;
+        self.read = None;
         // troca atômica: rename sobre o original (Windows: MoveFileEx replace)
         std::fs::rename(&tmp, &self.path)
             .map_err(|_| SgdbError::Storage("compact rename"))?;
+        self.index = new_index;
         // Durabilidade do rename: fsync do DIRETÓRIO (Unix). Windows não
         // expõe fsync de diretório via std — o `sync_all` do tmp acima é o
         // limite honesto lá (documentado no README/MCP).
@@ -856,7 +1335,20 @@ impl FileStorage {
                 SYNC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        self.write_index()?;
+        self.index_dirty = false;
         Ok(())
+    }
+}
+
+/// Persiste o índice ao soltar o handle: o próximo `open` não paga replay de
+/// um log inteiro (só do tail escrito depois deste ponto).
+#[cfg(feature = "file-storage")]
+impl Drop for FileStorage {
+    fn drop(&mut self) {
+        if self.index_dirty {
+            let _ = self.write_index();
+        }
     }
 }
 
@@ -890,6 +1382,9 @@ impl Storage for FileStorage {
     fn recovery_after_gap(&self) -> bool {
         self.recovered_after_gap
     }
+    fn recovery_recovered_records(&self) -> u64 {
+        self.recovered_records
+    }
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         // fsync/fdatasync real: força dados do page cache para o dispositivo.
         // Handle read+write: no Windows, FlushFileBuffers (sync_all) exige
@@ -899,33 +1394,52 @@ impl Storage for FileStorage {
             .write(true)
             .open(&self.path)
             .map_err(|_| SgdbError::Storage("open sync"))?;
-        f.sync_all().map_err(|_| SgdbError::Storage("sync_all"))
+        f.sync_all().map_err(|_| SgdbError::Storage("sync_all"))?;
+        // AUD-W2-03: o índice também é estado derivado durável — persiste aqui
+        // para que um restart não pague replay.
+        self.write_index()
     }
     fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
         self.put_batch(items)
     }
 
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
-        self.append(key, val)?;
-        // Valor vazio == tombstone no log (vlen u32::MAX) — o mapa deve
+        let off = self.append(key, val)?;
+        // Valor vazio == tombstone no log (vlen u32::MAX) — o índice deve
         // espelhar o mesmo (bughunt #11): senão put(k, &[]) devolveria
         // Some([]) em sessão mas None após reopen (last-wins inconsistente
         // entre os dois pontos de leitura).
         if val.is_empty() {
-            self.map.remove(key);
+            self.index.remove(key);
         } else {
-            self.map.insert(key.to_vec(), val.to_vec());
+            self.index.insert(
+                key.to_vec(),
+                IndexEntry {
+                    off,
+                    vlen: val.len() as u32,
+                },
+            );
         }
+        self.index_dirty = true;
         Ok(())
     }
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
-        Ok(self.map.get(key).cloned())
+        let Some(entry) = self.index.get(key).copied() else {
+            return Ok(None);
+        };
+        self.read_value(key, entry)
     }
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, SgdbError> {
-        let mut out = Vec::new();
-        for (k, v) in self.map.iter() {
-            if k.starts_with(prefix) {
-                out.push((k.clone(), v.clone()));
+        let keys: Vec<(Vec<u8>, IndexEntry)> = self
+            .index
+            .range(prefix.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, e)| (k.clone(), *e))
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for (k, e) in keys {
+            if let Some(v) = self.read_value(&k, e)? {
+                out.push((k, v));
             }
         }
         Ok(out)
@@ -935,16 +1449,25 @@ impl Storage for FileStorage {
         prefix: &[u8],
         visit: &mut VisitFn<'_>,
     ) -> Result<(), SgdbError> {
-        for (k, v) in self.map.iter() {
-            if k.starts_with(prefix) {
-                visit(k, v)?;
+        // Streaming: UM record fora do log por vez — o payload de doc não
+        // pedido nunca é materializado junto com os demais.
+        let keys: Vec<(Vec<u8>, IndexEntry)> = self
+            .index
+            .range(prefix.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, e)| (k.clone(), *e))
+            .collect();
+        for (k, e) in keys {
+            if let Some(v) = self.read_value(&k, e)? {
+                visit(&k, &v)?;
             }
         }
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
         self.append(key, &[])?;
-        self.map.remove(key);
+        self.index.remove(key);
+        self.index_dirty = true;
         Ok(())
     }
 }
@@ -1036,8 +1559,11 @@ mod tests {
             fs.put(b"k", b"v").unwrap();
             // sync_durable explícito funciona (fsync real em arquivo)
             assert!(fs.sync_durable().is_ok());
+            // AUD-W2-04: um handle por path — fecha antes de reabrir.
+            drop(fs);
             let mut fs2 = FileStorage::open(&p).unwrap();
             assert_eq!(fs2.get(b"k").unwrap(), Some(b"v".to_vec()));
+            drop(fs2);
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1170,7 +1696,12 @@ mod tests {
         let dir = std::env::temp_dir().join("neural_sgdb_test");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join(name);
+        // side-files também são estado: um `.idx` de outra execução mudaria o
+        // caminho de recovery (e um `.lock` órfão testaria o reclaim errado).
         let _ = std::fs::remove_file(&p);
+        let fname = name.to_string();
+        let _ = std::fs::remove_file(dir.join(format!("{fname}.idx")));
+        let _ = std::fs::remove_file(dir.join(format!("{fname}.lock")));
         p
     }
 
@@ -1195,7 +1726,7 @@ mod tests {
         let p = tmp_path("fz_empty.db");
         write_raw(&p, b"");
         let s = FileStorage::open(&p).unwrap();
-        assert!(s.map.is_empty());
+        assert!(s.index.is_empty());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1263,16 +1794,24 @@ mod tests {
                 .unwrap_or(0);
             let n_complete = boundaries.iter().filter(|&&b| b <= cut).count();
             // mapa = exatamente os records completos
-            assert_eq!(s.map.len(), n_complete, "cut={cut}");
+            assert_eq!(s.index.len(), n_complete, "cut={cut}");
             for (k, _) in recs.iter().take(n_complete) {
-                assert!(s.map.contains_key(k), "cut={cut} key={k:?}");
+                assert!(s.index.contains_key(k), "cut={cut} key={k:?}");
             }
             // arquivo truncado fisicamente em valid_end
             let raw_len = std::fs::metadata(&p).unwrap().len() as usize;
             assert_eq!(raw_len, last_boundary, "cut={cut}");
-            // determinismo: reopen reproduz o mesmo mapa
+            let n_index = s.index.len();
+            let keys: Vec<Vec<u8>> = s.index.keys().cloned().collect();
+            // determinismo: reopen reproduz o mesmo mapa (lock é 1 handle por
+            // path, então fecha o primeiro antes de reabrir).
+            drop(s);
             let s2 = FileStorage::open(&p).unwrap();
-            assert_eq!(s2.map, s.map, "cut={cut}");
+            assert_eq!(s2.index.len(), n_index, "cut={cut}");
+            for k in &keys {
+                assert!(s2.index.contains_key(k), "cut={cut} key={k:?}");
+            }
+            drop(s2);
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1309,7 +1848,7 @@ mod tests {
         write_raw(&p, &data);
         let mut s = FileStorage::open(&p).unwrap(); // não panics
         assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
-        assert!(s.map.len() == 1);
+        assert!(s.index.len() == 1);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1323,7 +1862,7 @@ mod tests {
         write_raw(&p, &data);
         let mut s = FileStorage::open(&p).unwrap();
         assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
-        assert!(s.map.len() == 1);
+        assert!(s.index.len() == 1);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1336,7 +1875,7 @@ mod tests {
         write_raw(&p, &data);
         let mut s = FileStorage::open(&p).unwrap();
         assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
-        assert!(s.map.len() == 1);
+        assert!(s.index.len() == 1);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1447,7 +1986,7 @@ mod tests {
         // 50 keys vivas, 50 tombstoned — compactação remove os tombstones
         assert!(after_len < before_len, "compact não encolheu: {before_len}→{after_len}");
         let s = FileStorage::open(&p).unwrap();
-        assert_eq!(s.map.len(), 50);
+        assert_eq!(s.index.len(), 50);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1592,5 +2131,95 @@ mod tests {
         assert!(s.recovery_skipped_bytes() > 0);
         assert!(s.recovery_after_gap());
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// Bench manual (AUD-W2-03): custo de `open` @ 100k docs.
+    /// `cargo test --release --lib w203_bench_open -- --ignored --nocapture`
+    #[cfg(feature = "file-storage")]
+    #[test]
+    #[ignore]
+    fn w203_bench_open_100k() {
+        let p = tmp_path("w203_bench.db");
+        let payload = vec![9u8; 96];
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            for i in 0..100_000u32 {
+                s.put(format!("md/L3/{i:06}").as_bytes(), &payload)
+                    .unwrap();
+            }
+            s.compact().unwrap();
+        }
+        let len = std::fs::metadata(&p).unwrap().len();
+        let idx = p.with_extension("db.idx");
+        let idx_len = std::fs::metadata(&idx).map(|m| m.len()).unwrap_or(0);
+        let t = std::time::Instant::now();
+        let s = FileStorage::open(&p).unwrap();
+        let ms = t.elapsed().as_millis();
+        eprintln!(
+            "W2-03 bench: log={len} B idx={idx_len} B open_read={} B open={ms} ms",
+            s.read_bytes
+        );
+        drop(s);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&idx);
+    }
+
+    /// AUD-W2-03 — abrir um DB de ~10 MB lê o ÍNDICE (side-file `.idx`), não
+    /// o log: `READ_BYTES` fica abaixo de 1% do arquivo.
+    /// Mutação que falha: voltar o `std::fs::read` integral no `open`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn open_reads_only_footer() {
+        let p = tmp_path("w203_open_footer.db");
+        let payload = vec![7u8; 9_800];
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            for i in 0..1_000u32 {
+                let k = format!("md/L4/{i:04}");
+                s.put(k.as_bytes(), &payload).unwrap();
+            }
+            s.compact().unwrap();
+        }
+        let len = std::fs::metadata(&p).unwrap().len();
+        assert!(len > 9_000_000, "arquivo de ~10 MB: {len}");
+
+        let mut s = FileStorage::open(&p).unwrap();
+        assert!(
+            s.read_bytes < len / 100,
+            "open leu {} de {len} bytes (índice, não payloads)",
+            s.read_bytes
+        );
+        // E o dado continua acessível pelo offset.
+        let got = s.get(b"md/L4/0500").unwrap().expect("key viva");
+        assert_eq!(got.len(), payload.len());
+    }
+
+    /// AUD-W2-03 — paridade byte-a-byte depois do reopen, inclusive payload
+    /// binário com zeros e prefixos compartilhados.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn get_after_reopen_returns_same_bytes() {
+        let p = tmp_path("w203_parity.db");
+        let vals: Vec<(Vec<u8>, Vec<u8>)> = (0..32usize)
+            .map(|i| {
+                let k = format!("k/{i:02}").into_bytes();
+                let v: Vec<u8> = (0..=255u8).cycle().take(4_096 + i * 37).collect();
+                (k, v)
+            })
+            .collect();
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            for (k, v) in &vals {
+                s.put(k, v).unwrap();
+            }
+        }
+        let mut s = FileStorage::open(&p).unwrap();
+        for (k, v) in &vals {
+            assert_eq!(s.get(k).unwrap().as_ref(), Some(v), "key {k:?}");
+        }
+        // scan_prefix também vem do log, na ordem do índice.
+        let all = s.scan_prefix(b"k/").unwrap();
+        assert_eq!(all.len(), vals.len());
+        assert_eq!(all[7].1, vals[7].1);
     }
 }

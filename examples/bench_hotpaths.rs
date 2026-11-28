@@ -208,7 +208,7 @@ fn bench_p4(n: usize) {
     );
 }
 
-fn bench_open(n: usize) -> std::io::Result<()> {
+fn bench_open(n: usize) -> Result<(), Box<dyn std::error::Error>> {
     use neural_sgdb::FileStorage;
     let path = std::env::temp_dir().join(format!("nsgdb-bench-{}-{n}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
