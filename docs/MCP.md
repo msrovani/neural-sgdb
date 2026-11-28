@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.7.0)
+## Contrato atual (v1.7.1)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.7.0` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.7.1` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,7 +53,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.7.0`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.7.1`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -142,7 +142,10 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 
 1. Dois chats no **mesmo** DB partilhado = memórias comuns via storage — use
    `scope=agent/<id>` para isolar identidade sem rede.
-2. Dois writers no mesmo ficheiro FileStorage = **risco** (append-log). Prefira
+2. Dois writers no mesmo ficheiro = **impossível por contrato** desde a 1.7.1
+   (AUD-W2-04): `FileStorage::open`/`TickvFile::open` criam `<db>.lock` com
+   `create_new` + PID; o segundo recebe `SgdbError::AlreadyLocked` antes de
+   tocar no append-log (o `Drop` liberta; lock de PID morto é reclamado). Use
    um servidor MCP por path de DB.
 3. Telepatia CRDT (já implementada e **verificada**):  
    `cargo run --release --example p2p_telepathy --features p2p`  
@@ -467,8 +470,15 @@ ultimo), depois `key` asc. `state` e' **derivado** (`open|overdue|acknowledged`)
   ordena versoes (maior = mais nova) e alimenta o state-first. Para wall-clock,
   use o `now` do `remember_episodic` (codificado na key) ou grave um timestamp
   como entidade (`ts/<epoch_ms>`).
-- **Limites de paginacao.** `k` e `pageSize` vao ate 20. "Listar tudo" e
-  paginacao: siga `nextCursor`/`cursor`; nao existe dump numa unica resposta.
+- **Limites de paginacao.** `k`/`limit`/`pageSize`/`max` sao aparados em
+  **1.000** (AUD-W2-05): pedir mais nao fica mais preciso, so mais caro, e o
+  pedido aparado e REPORTADO no `structuredContent` (`clamped: true` + o valor
+  efetivo) — nunca aplicado em silencio. "Listar tudo" e paginacao:
+  `export_delta`/`audit_trail`/`conflicts` respondem uma pagina com
+  `nextCursor`/`truncated`; nao existe dump numa unica resposta.
+- **Teto de linha do stream.** Uma linha JSON-RPC acima de **8 MiB** e recusada
+  com `error.code = -32602` e `data.code = "invalid_params"`, a linha e drenada
+  e o servidor continua atendendo (antes, `lines()` alocava a linha inteira).
 - **`NEURAL_SGDB_EMBEDDER=demo` NAO e semantico.** O demo e hash de trigramas
   (ADR-0008): bom para palavra-chave, nao para parafrase. Use um embedder real
   (`examples/embedder_http`, `crates/nsgdb-embed`) ou passe `embedding=`.

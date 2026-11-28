@@ -1713,7 +1713,11 @@ fn main() {
 
     // ---------- fase 9b: fast-mount IDX1 (v1.1.29, ADR-0009 §5) ----------
     let t = Instant::now();
-    let mut srv_idx = Mcp::spawn_env(&bin, &db, &[("NEURAL_SGDB_INDEX_SNAPSHOT", "auto")]);
+    // DB próprio: o lock exclusivo (W1-13/AUD-W2-04) recusa um segundo
+    // servidor no MESMO arquivo — `srv` segue vivo nesta fase.
+    let db_idx = format!("{db}_idxmount.db");
+    let _ = std::fs::remove_file(&db_idx);
+    let mut srv_idx = Mcp::spawn_env(&bin, &db_idx, &[("NEURAL_SGDB_INDEX_SNAPSHOT", "auto")]);
     // 1º open com snapshot=auto num db NOVO: sem snapshot → rebuild normal;
     // escreve um fato para o 2º open montar do índice persistido.
     let (txt, is_err) = srv_idx.tool("remember", json!({"text": "hot idx mount fact"}));
@@ -1723,7 +1727,7 @@ fn main() {
         !is_err && txt.contains("snapshot idx persistido"), txt.clone());
     srv_idx.stop();
     // 2º open: monta do IDX1 (banner do server no stderr: "Sgdb fast-mount")
-    let mut srv_idx2 = Mcp::spawn_env(&bin, &db, &[("NEURAL_SGDB_INDEX_SNAPSHOT", "auto")]);
+    let mut srv_idx2 = Mcp::spawn_env(&bin, &db_idx, &[("NEURAL_SGDB_INDEX_SNAPSHOT", "auto")]);
     let (txt, _) = srv_idx2.tool("recall", json!({"query": "hot idx mount fact", "k": 3}));
     rep.check("idx: fast-mount pós-restart recupera o fato (lexical)",
         txt.contains("hot idx mount fact"), txt.clone());
@@ -1731,6 +1735,7 @@ fn main() {
     rep.check("idx: validate pós-fast-mount saudável", !is_err && txt.contains("saudavel"), txt.clone());
     // (corrupção do blob IDX1 → fallback rebuild é coberto pelos testes de lib em sgdb.rs)
     srv_idx2.stop();
+    let _ = std::fs::remove_file(&db_idx);
     rep.phase("fast-mount IDX1", &t);
 
     // regressão claw-sandbox: TTL vencido some no OPEN da próxima sessão
@@ -1878,6 +1883,83 @@ fn main() {
     }
     srv_bad.stop();
     rep.phase("contrato por modo + falhas storage", &t);
+
+    // ---------- fase 12: AUD-W2-05 (limites: linha, clamp, pagina) ----------
+    let t = Instant::now();
+    let db_lim = format!("{db}_lim.db");
+    let _ = std::fs::remove_file(&db_lim);
+    let mut srv4 = Mcp::spawn(&bin, &db_lim);
+    let _ = srv4.rpc("initialize", json!({
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "hot-limits", "version": "1.0"}
+    }));
+    for i in 0..3 {
+        let _ = srv4.tool("remember", json!({"text": format!("limite teste {i}"), "scope": "lim"}));
+    }
+    // (1) linha de 9 MiB > MCP_MAX_LINE (8 MiB): erro estruturado, servidor vivo.
+    let pad = "a".repeat(9 * 1024 * 1024);
+    let big = json!({"jsonrpc":"2.0","id":9_000_001,"method":"tools/call",
+        "params":{"name":"health","arguments":{"pad": pad}}});
+    writeln!(srv4.stdin, "{big}").expect("write linha gigante");
+    srv4.stdin.flush().expect("flush linha gigante");
+    // um `ping` DEPOIS prova que o servidor drenou a linha e continua lendo.
+    srv4.id += 1;
+    let ping_id = srv4.id;
+    writeln!(srv4.stdin, "{}", json!({"jsonrpc":"2.0","id":ping_id,"method":"ping"}))
+        .expect("write ping");
+    srv4.stdin.flush().expect("flush ping");
+    let mut oversized_rejected = false;
+    loop {
+        let mut line = String::new();
+        let n = srv4.stdout.read_line(&mut line).expect("read pos-gigante");
+        if n == 0 {
+            break;
+        }
+        let m: Value = serde_json::from_str(&line).expect("resposta pos-gigante invalida");
+        if m.get("error").is_some() {
+            oversized_rejected = m["error"]["data"]["code"] == "invalid_params";
+            continue;
+        }
+        if m["id"] == json!(ping_id) {
+            break;
+        }
+    }
+    rep.check("W2-05: linha de 9 MiB recusada com error.data.code=invalid_params",
+        oversized_rejected, "erro estruturado nao veio".into());
+    let r = srv4.rpc("tools/call", json!({"name":"health","arguments":{}}));
+    rep.check("W2-05: servidor segue vivo e atende health apos a linha gigante",
+        r["result"].is_object() && r["result"]["isError"].as_bool() != Some(true), r.to_string());
+
+    // (2) `k` gigante: clamp de trabalho + eco (`clamped` + valor efetivo).
+    let t_k = Instant::now();
+    let r = srv4.rpc("tools/call", json!({"name":"recall",
+        "arguments":{"query":"limite teste","k":1_000_000,"mode":"lexical","scope":"lim"}}));
+    let k_us = t_k.elapsed().as_micros();
+    let sc = &r["result"]["structuredContent"];
+    rep.check("W2-05: k=1000000 clampado a 1000 (clamped=true + k efetivo)",
+        sc["clamped"].as_bool() == Some(true) && sc["k"].as_u64() == Some(1000),
+        format!("k=1e6 em {k_us} us | {}", r));
+
+    // (3) export/audit_trail/conflicts: pagina com nextCursor, nunca ilimitados.
+    let r = srv4.rpc("tools/call", json!({"name":"curate","arguments":{"op":"export_delta"}}));
+    let sc = &r["result"]["structuredContent"];
+    rep.check("W2-05: export_delta pagina (nextCursor + truncated + page_size<=1000)",
+        sc.get("nextCursor").map(|v| v.is_string() || v.is_null()).unwrap_or(false)
+            && sc["truncated"].is_boolean()
+            && sc["page_size"].as_u64() == Some(1000),
+        r.to_string());
+    let r = srv4.rpc("tools/call", json!({"name":"curate","arguments":{"op":"audit_trail"}}));
+    rep.check("W2-05: audit_trail com nextCursor/truncated",
+        r["result"]["structuredContent"]["truncated"].is_boolean()
+            && r["result"]["structuredContent"].get("nextCursor").is_some(),
+        r.to_string());
+    let r = srv4.rpc("tools/call", json!({"name":"conflicts","arguments":{}}));
+    rep.check("W2-05: conflicts com structuredContent paginado",
+        r["result"]["structuredContent"]["truncated"].is_boolean(), r.to_string());
+    srv4.stop();
+    let _ = std::fs::remove_file(&db_lim);
+    rep.phase("W2-05 limites (linha/clamp/pagina)", &t);
 
     let _ = std::fs::remove_file(&db);
     std::process::exit(rep.finish());
