@@ -1,0 +1,15 @@
+# AUD-W1-14 — exceções de advisory do host crate (candle 0.11).
+#
+# Só entram aqui avisos INFORMATIVOS ("unmaintained"), nunca vulnerabilidade:
+# um CVE/GHSA neste arquivo tem que virar upgrade, não supressão.
+#
+# Revisão obrigatória: 2027-01-31 (ou no próximo bump de candle/tokenizers).
+[advisories]
+ignore = [
+  # number_prefix (transitivo de indicatif/candle) — sem versão substituta;
+  # não recebe dados externos, só formatação de progresso.
+  "RUSTSEC-2025-0119",
+  # paste (macro unmaintained, transitivo de candle-core) — sem substituto
+  # ainda; usado só em compile-time, não processa entrada não confiável.
+  "RUSTSEC-2024-0436",
+]

@@ -59,6 +59,14 @@ jobs:
       - name: MCP smoke (5 tools + structured health)
         run: bash scripts/mcp-smoke.sh
 
+      # AUD-W1-14: advisory de dependência bloqueia merge. Roda no lock do
+      # workspace E no lock do host crate (candle/zip vivem lá).
+      - name: cargo audit (RustSec, deny warnings)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings
+          (cd crates/nsgdb-embed && cargo audit --deny warnings)
+
       # v1.4.5: o conector host ficou no contrato de 4 tools desde o 1.4.3 e
       # `assert_contract` recusava o servidor PROPRIO — sem ninguem rodar os
       # testes dele, a divergencia ficou invisivel. Agora o gate existe.
@@ -108,6 +116,29 @@ jobs:
       # OS e provada do lado do kernel; aqui ficam os vetores de NMD1/MDM1/AUD1).
       - name: golden vectors (NMD1/MDM1 v8/AUD1/TKLV)
         run: cargo test --lib golden
+
+  # AUD-W2-09 (1.7.1): `AtomicU64` nao existe em todo alvo 32-bit, e o crate
+  # se declara portatil/bare-metal. O `x86_64-unknown-none` do gate NAO cobre
+  # isso (64-bit), entao o caso concreto `thumbv7em-none-eabihf` (Cortex-M4/M7,
+  # `target_has_atomic = "32"`) entra aqui — e i686 cobre 32-bit COM std, onde
+  # `file-storage` (que implica `std`) e compilavel.
+  no-std-32bit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf, i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      # Mutacao de prova: voltar `AtomicU64` em `src/counter.rs` (braco de
+      # 32 bits) quebra este step no COMPILE, antes de qualquer teste.
+      - name: thumbv7em (no_std, 32-bit sem atomico de 64)
+        run: cargo check --no-default-features --target thumbv7em-none-eabihf
+      - name: i686 (32-bit com std: default + file-storage)
+        run: |
+          cargo check --target i686-unknown-linux-gnu
+          cargo check --target i686-unknown-linux-gnu --features file-storage
+          cargo check --no-default-features --target i686-unknown-linux-gnu
 
   # v1.5.6+: fechar release era um ritual de oito comandos colados em prosa, e
   # gate que nao roda nao falha (o `--shuffle` de v1.4.5 e os 220/0 do hot test

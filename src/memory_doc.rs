@@ -594,7 +594,7 @@ pub struct LineageEntry {
 ///   concomitantes e 'identicos' gerando um terceiro registro, que validaria qual
 ///   é o melhor/mais atual"
 /// - ResolutionRecord captures the evolution chain without physical deletion
-/// - Backward compatible: existing sys/deltomb/<key> tombstones still work
+/// - Backward compatible: existing `sys/deltomb/<key>` tombstones still work
 /// - changes_since can include resolution entries for full chain analysis
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolutionRecord {
@@ -629,6 +629,9 @@ impl ResolutionRecord {
     }
 
     /// Serializa para bytes (formato TMB2).
+    ///
+    /// Infalivel de proposito: goldens, fuzz e testes. **Persistencia usa
+    /// `try_encode`** (AUD-W1-02) — aqui os comprimentos u16 truncariam.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         // Magic "TMB2" — 4 bytes identificador
@@ -652,13 +655,33 @@ impl ResolutionRecord {
         out
     }
 
+    /// Variante fallivel do `encode` para a fronteira de persistencia
+    /// (AUD-W1-02): todo comprimento do TMB2 e u16, entao um `reason` (ou um
+    /// id) acima de 65.535 bytes era truncado no header e o record ficava
+    /// ilegivel no decode. `encode` continua infalivel para goldens/testes.
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.winner_memory_id.len() > u16::MAX as usize {
+            return Err("winner_memory_id too long");
+        }
+        if self.winner_version_id.len() > u16::MAX as usize {
+            return Err("winner_version_id too long");
+        }
+        if self.reason.len() > u16::MAX as usize {
+            return Err("reason too long");
+        }
+        Ok(self.encode())
+    }
+
     /// Decode a ResolutionRecord from bytes (formato TMB2).
     /// Retorna Err se os dados estiverem truncados ou form Invalid.
     pub fn decode(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() < 4 || &data[0..4] != b"TMB2" {
             return Err("bad resolution magic");
         }
-        if data.len() < 8 {
+        // AUD-W1-01: o tick ocupa 4..12 — a guarda tem de cobrir 12 bytes,
+        // nao 8. Com `< 8`, os tamanhos 8..11 passavam e o slice `data[4..12]`
+        // entrava em panico (violacao do contrato `Result` do decode).
+        if data.len() < 12 {
             return Err("truncated tick");
         }
         let tick = u64::from_le_bytes(data[4..12].try_into().map_err(|_| "tick decode")?);
@@ -718,9 +741,14 @@ impl ResolutionRecord {
         })
     }
 
-    /// Returns the storage key for this resolution record.
+    /// Storage key do record: `sys/resolution/<memory_id>/<tick:016x>`.
+    ///
+    /// v1.7.0: a versao anterior (`sys/resolution/<memory_id>`, sem tick) so
+    /// cabia UM record por memoria — a "chain" append-only nunca existiu. O
+    /// tick em hex de largura fixa ordena a cadeia e respeita a regra de
+    /// non-prefix keys da ART.
     pub fn storage_key(&self, memory_id: &str) -> String {
-        alloc::format!("sys/resolution/{}", memory_id)
+        alloc::format!("sys/resolution/{}/{:016x}", memory_id, self.tick)
     }
 
     /// Returns the latest tick from a chain of resolution records.
@@ -785,6 +813,8 @@ const META_MAGIC: &[u8; 4] = b"MDM1";
 const META_VERSION: u8 = 8;
 
 impl MemoryMeta {
+    /// Infalivel de proposito: goldens, fuzz e testes. **Persistencia usa
+    /// `try_encode`** (AUD-W1-02) — aqui os comprimentos u16 truncariam.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48 + self.memory_id.len() + self.parent_ids.len() * 4);
         out.extend_from_slice(META_MAGIC);
@@ -840,6 +870,73 @@ impl MemoryMeta {
         // v8: authority (1 byte; 0 = learned)
         out.push(self.authority);
         out
+    }
+
+    /// Valida os limites do wire MDM1 antes de serializar (AUD-W1-02).
+    ///
+    /// Todo campo variavel do MDM1 usa u16 de comprimento. O `encode` antigo
+    /// fazia `len as u16` e gravava os bytes inteiros: acima de 65.535 o
+    /// header dizia N e o corpo tinha M > N, deslocando todos os campos
+    /// seguintes — meta ilegivel de forma permanente.
+    ///
+    /// `authority` **nao** e validado aqui: o host usa o byte livre (200, por
+    /// exemplo) e a politica de confianca e da importacao remota (AUD-W1-03),
+    /// nao do codec.
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        fn fits(s: &str) -> bool {
+            s.len() <= u16::MAX as usize
+        }
+        if !fits(&self.memory_id) {
+            return Err("memory_id too long");
+        }
+        if !fits(&self.version_id) {
+            return Err("version_id too long");
+        }
+        if !fits(&self.scope) {
+            return Err("scope too long");
+        }
+        if !fits(&self.model_id) {
+            return Err("model_id too long");
+        }
+        if self.parent_ids.len() > u16::MAX as usize {
+            return Err("too many parent ids");
+        }
+        // A janela e invariante de persistencia (AI-user audit): sem o teto
+        // aqui, o encode de um meta importado reabre a amplificacao O(n^2).
+        if self.parent_ids.len() > crate::limits::MAX_PARENT_IDS {
+            return Err("parent ids above window");
+        }
+        for p in &self.parent_ids {
+            if !fits(p) {
+                return Err("parent id too long");
+            }
+        }
+        // O VectorClock tem 8 slots fixos; overflow acima disso e impossivel
+        // pela construcao do crate (nao ha onde couber o nono no NMD1).
+        if self.clock_overflow.len() > 8 {
+            return Err("clock overflow too large");
+        }
+        if !fits(&self.scope_dims.user)
+            || !fits(&self.scope_dims.agent)
+            || !fits(&self.scope_dims.app)
+            || !fits(&self.scope_dims.run)
+        {
+            return Err("scope dim too long");
+        }
+        if self.entities.len() > u16::MAX as usize {
+            return Err("too many entities");
+        }
+        for e in &self.entities {
+            if !fits(e) {
+                return Err("entity too long");
+            }
+        }
+        if let Some(ct) = &self.content_type {
+            if !fits(ct) {
+                return Err("content_type too long");
+            }
+        }
+        Ok(self.encode())
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, &'static str> {
@@ -1292,7 +1389,9 @@ impl MemoryDoc {
         // externos — helpers `rd_u32`/`rd_u64` retornam Option (bounds-checked)
         let klen = rd_u32(data, off).ok_or("trunc keylen")? as usize;
         off += 4;
-        if off.checked_add(klen).ok_or("keylen overflow")? > data.len() {
+        // AUD-W1-13: avanços derivados de comprimento em checked_add — em
+        // wasm32 `off + klen` dava wrap e o slice passava do buffer.
+        if off.checked_add(klen).ok_or("trunc key")? > data.len() {
             return Err("trunc key");
         }
         let key = core::str::from_utf8(&data[off..off + klen])
@@ -1303,7 +1402,7 @@ impl MemoryDoc {
         off += n;
         let plen = rd_u32(data, off).ok_or("trunc plen")? as usize;
         off += 4;
-        if off.checked_add(plen).ok_or("plen overflow")? > data.len() {
+        if off.checked_add(plen).ok_or("trunc payload")? > data.len() {
             return Err("trunc payload");
         }
         let payload = data[off..off + plen].to_vec();
@@ -1316,10 +1415,10 @@ impl MemoryDoc {
         let bitvec = if has_bv == 1 {
             let n = rd_u32(data, off).ok_or("trunc bvlen")? as usize;
             off += 4;
-            if off.checked_add(n.checked_mul(8).ok_or("bvlen overflow")?)
-                .ok_or("bvlen overflow")?
-                > data.len()
-            {
+            // AUD-W1-13: n*8 estava em aritmética crua — em usize de 32 bits
+            // dava wrap e o bound passava; `with_capacity(n)` alocava GiB.
+            let need = n.checked_mul(8).ok_or("trunc bv")?;
+            if off.checked_add(need).ok_or("trunc bv")? > data.len() {
                 return Err("trunc bv");
             }
             let mut bv = Vec::with_capacity(n);
@@ -1413,7 +1512,7 @@ impl MemoryRecord {
         let validity = match vflag {
             0 => None,
             1 => {
-                if off.checked_add(16).ok_or("validity overflow")? > data.len() {
+                if off.checked_add(16).ok_or("trunc validity")? > data.len() {
                     return Err("trunc validity");
                 }
                 let from = u64::from_le_bytes(data[off..off + 8].try_into().map_err(|_| "v")?);
@@ -1433,7 +1532,7 @@ impl MemoryRecord {
                 off += 1;
                 let mlen = rd_u32(data, off).ok_or("trunc metalen")? as usize;
                 off += 4;
-                if off.checked_add(mlen).ok_or("metalen overflow")? > data.len() {
+                if off.checked_add(mlen).ok_or("trunc meta")? > data.len() {
                     return Err("trunc meta");
                 }
                 let m = MemoryMeta::decode(&data[off..off + mlen]).map_err(|_| "bad meta")?;
@@ -1510,19 +1609,19 @@ impl<'a> MemoryDocView<'a> {
         }
         let klen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        if off + klen > data.len() {
+        if off.checked_add(klen).ok_or("trunc key")? > data.len() {
             return Err("trunc key");
         }
         let key = core::str::from_utf8(&data[off..off + klen]).map_err(|_| "utf8")?;
         off += klen;
         let clock_off = off;
-        if off + 72 > data.len() {
+        if off.checked_add(72).ok_or("trunc clock")? > data.len() {
             return Err("trunc clock");
         }
         off += 72; // VectorClock fixed size
         let plen = rd_u32(data, off).ok_or("trunc plen")? as usize;
         off += 4;
-        if off + plen > data.len() {
+        if off.checked_add(plen).ok_or("trunc payload")? > data.len() {
             return Err("trunc payload");
         }
         let payload = &data[off..off + plen];
@@ -1624,6 +1723,19 @@ mod tests {
     fn bad_magic_rejected() {
         assert!(MemoryDoc::decode(b"XXXXgarbage").is_err());
         assert!(MemoryDocView::parse(b"XXXX").is_err());
+    }
+
+    /// AUD-W1-13 — mutação que deve falhar: `off + n*8` sem checked_mul
+    /// (wrap em usize de 32 bits) e `with_capacity(n)` com n = u32::MAX.
+    #[test]
+    fn decode_rejects_bitvec_len_u32_max() {
+        let doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![]);
+        let mut enc = doc.encode();
+        let last = enc.len() - 1;
+        assert_eq!(enc[last], 0, "sem bitvec = flag 0 no fim");
+        enc[last] = 1;
+        enc.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(MemoryDoc::decode(&enc).is_err());
     }
 
     /// Fuzz determinístico (maturation P6): decoders NUNCA panics com entrada
@@ -2431,6 +2543,41 @@ mod v144_golden_tests {
     }
 
     #[test]
+    fn tmb2_decode_rejects_lengths_8_to_11() {
+        // AUD-W1-01: mutacao que deve falhar = voltar a guarda para `< 8`
+        // (o slice 4..12 entra em panico e este loop morre).
+        for len in 8..=11usize {
+            let mut buf = alloc::vec![0u8; len];
+            buf[0..4].copy_from_slice(b"TMB2");
+            assert!(
+                ResolutionRecord::decode(&buf).is_err(),
+                "len {len} deveria ser rejeitado sem panic"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_try_encode_rejects_long_reason() {
+        let long = "x".repeat(u16::MAX as usize + 1);
+        let rec = ResolutionRecord::new(1, "mid", "vid", 0, &long);
+        assert_eq!(rec.try_encode(), Err("reason too long"));
+        let at_limit = "x".repeat(u16::MAX as usize);
+        let ok = ResolutionRecord::new(1, "mid", "vid", 0, &at_limit);
+        assert!(ok.try_encode().is_ok());
+    }
+
+    #[test]
+    fn meta_try_encode_rejects_oversized_fields() {
+        let mut m = meta_v8();
+        m.scope = "s".repeat(u16::MAX as usize + 1);
+        assert_eq!(m.try_encode(), Err("scope too long"));
+        m.scope.clear();
+        assert!(m.try_encode().is_ok());
+        m.parent_ids = alloc::vec![String::from("p"); crate::limits::MAX_PARENT_IDS + 1];
+        assert_eq!(m.try_encode(), Err("parent ids above window"));
+    }
+
+    #[test]
     fn resolution_record_latest_tick() {
         let rr1 = ResolutionRecord::new(50, "m1", "v1", 1, "first");
         let rr2 = ResolutionRecord::new(200, "m2", "v2", 3, "second wins");
@@ -2450,7 +2597,7 @@ mod v144_golden_tests {
     fn resolution_record_storage_key() {
         let rr = ResolutionRecord::new(100, "mem_abc", "ver_xyz", 0, "test");
         let key = rr.storage_key("my_memory_id");
-        assert_eq!(key, "sys/resolution/my_memory_id");
+        assert_eq!(key, "sys/resolution/my_memory_id/0000000000000064"); // tick 100, hex fixo
     }
 
     #[test]

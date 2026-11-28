@@ -134,6 +134,20 @@ impl TrustStore {
     }
 }
 
+/// Quem atesta um record na fronteira de importação (AUD-W1-03).
+///
+/// O default [`crate::Sgdb::merge_remote`] não atesta nada e recusa. Um
+/// transporte verificado usa [`crate::Sgdb::merge_remote_verified`] (envelope
+/// assinado + [`Signer`]); replicação interna do próprio host usa
+/// [`crate::Sgdb::merge_remote_trusted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// O chamador é o host dono do banco (replicação interna, restauração).
+    Host,
+    /// Record chegou com `SignedEnvelope` verificado pelo signer do transporte.
+    VerifiedPeer,
+}
+
 /// Assinatura/autenticação de payloads no seam de transporte.
 ///
 /// O CORE não assina nem verifica — transportes usam o trait para preencher

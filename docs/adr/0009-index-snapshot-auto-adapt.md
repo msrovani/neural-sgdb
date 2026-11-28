@@ -127,6 +127,26 @@ Forbidden:
   TKLV change (must not). Feature-gate optional (`std` / file-storage) is
   fine. Document thresholds in `BENCHMARKS.md` + `health` / `nsgdb://session`.
 
+## Decisão de implementação (AUD-W1-04, v1.7.1) — IDX2 carrega o watermark
+
+Das duas opções aceitas pela auditoria (watermark no formato **ou** recomputar
+varrendo `sys/meta/` no mount), a escolhida foi **gravar no snapshot**:
+
+- `IDX_VERSION` 1 → 2. O body do IDX1 passa a carregar, após o wire IDX1,
+  `own_clock_watermark: u64` + `clock_index: (node, counter, keys)` appends.
+- `open_with_snapshot` restaura o watermark e o `clock_index` do snapshot;
+  sem isso o primeiro `put` local reusava `version_id`/tick históricos e
+  `changes_since` voltava vazio (ver `tests/mount_invariants.rs`).
+- Snapshot **v1** (sem os campos) é recusado no decode e cai no
+  `rebuild_indices_from_storage` — nunca monta com watermark 0.
+- Recomputar varrendo `sys/meta/` foi descartado: O(N) no cold start, que é
+  exatamente o custo que o snapshot existe para evitar, e o watermark é
+  estado derivado que o snapshot já precisa provar (ADR-0011 §1).
+
+Consequência de contrato: o wire IDX2 é interno (side-table do core); NMD1 e
+TKLV permanecem byte-identical. Um snapshot antigo não corrompe nada — vira
+rebuild.
+
 ## Non-goals
 
 - Replacing FileStorage single-writer discipline for multi-MCP (ops, not

@@ -76,6 +76,10 @@ run "lib-serial"    cargo test --lib -- --test-threads=1
 run "p2p"           cargo test --features p2p
 run "no-std-tests"  cargo test --no-default-features
 run "integration"   cargo test --test multi_agent
+# AUD-W3-05: consistencia apos QUEDA (nao so' Err) — validate pos-reboot.
+run "fault-injection" cargo test --test fault_injection
+# AUD-W3-03: truncamento de cauda/ancora da audit chain.
+run "audit-chain"   cargo test --test audit_chain
 run "goldens"       cargo test --lib golden
 run "wire-fuzz"     cargo test --release --lib wire_fuzz -- --nocapture
 run "rustdoc"       env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
@@ -83,6 +87,18 @@ ensure_target x86_64-unknown-none \
   || RESULTS+=("SKIP target-none (target x86_64-unknown-none ausente)")
 run "target-none"   cargo check --no-default-features --target x86_64-unknown-none
 run "host-crates"   cargo check --manifest-path crates/nsgdb-embed/Cargo.toml
+# AUD-W1-14: advisory de dependência é gate, não aviso. Sem a ferramenta o
+# gate FALHA (skip silencioso foi como o zip 1.1.4 passou por várias releases).
+if cargo audit --version >/dev/null 2>&1; then
+  run "audit"       cargo audit --deny warnings
+  # do diretório do crate para ler crates/nsgdb-embed/.cargo/audit.toml
+  # (exceções informativas com motivo e prazo); CVE nunca é exceção.
+  run "audit-embed" bash -c "cd crates/nsgdb-embed && cargo audit --deny warnings"
+else
+  RESULTS+=("FAIL audit (cargo-audit ausente: cargo install cargo-audit --locked)")
+  FAILED=1
+  printf '%sFAIL%s audit (cargo-audit ausente)\n' "$RED" "$OFF"
+fi
 ensure_target wasm32-unknown-unknown \
   || RESULTS+=("SKIP host-wasm32 (target wasm32-unknown-unknown ausente)")
 run "host-wasm32"   cargo check --manifest-path crates/nsgdb-wasm/Cargo.toml \

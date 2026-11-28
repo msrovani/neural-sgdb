@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.6.1)
+## Contrato atual (v1.7.2)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.6.1` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.7.2` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -53,7 +53,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.6.1`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.7.2`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -134,7 +134,7 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 |-------|-----|
 | `scopes_to_probe` | Scopes a recallar no início (inclui `unseen` do default) |
 | `steps` | Ritual gather → act |
-| `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` |
+| `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` (imposto no storage: `<db>.lock` via LockFileEx/flock — `src/storage.rs`, `SgdbError::AlreadyLocked`) |
 | `telepathy_when` | Quando usar `p2p` (DBs/nós distintos) |
 | `embedder_host` | Caminho semântico fora do core (ADR-0008) |
 
@@ -142,7 +142,10 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 
 1. Dois chats no **mesmo** DB partilhado = memórias comuns via storage — use
    `scope=agent/<id>` para isolar identidade sem rede.
-2. Dois writers no mesmo ficheiro FileStorage = **risco** (append-log). Prefira
+2. Dois writers no mesmo ficheiro = **impossível por contrato** desde a 1.7.1
+   (AUD-W2-04): `FileStorage::open`/`TickvFile::open` criam `<db>.lock` com
+   `create_new` + PID; o segundo recebe `SgdbError::AlreadyLocked` antes de
+   tocar no append-log (o `Drop` liberta; lock de PID morto é reclamado). Use
    um servidor MCP por path de DB.
 3. Telepatia CRDT (já implementada e **verificada**):  
    `cargo run --release --example p2p_telepathy --features p2p`  
@@ -301,7 +304,7 @@ O host decide quando governar a memória. O core expõe operações explícitas;
 | `decay_importance(now, cfg)` | Diário (ou a cada 24h) | Curva Ebbinghaus. Preset conservador: `half_life_ms = 7*24*3600*1000`, `floor = 0.05`, `decay_state_at = 0.05`, `decay_confidence = true`. Ajuste por domínio. |
 | `consolidate_recurrences(cfg)` | Diário | L2 episódicos verbatim repetidos → L3 fato determinístico. Preset: `min_repeats = 3`, `min_len = 24`, `max_new = 16` (limita churn). |
 | `audit_checkpoint(now)` + `audit_verify()` | Por ciclo / antes de operações críticas | Anexa elo à hash-chain; `audit_verify()` deve retornar `chain_intact=true`. |
-| GC/compactação | Sob demanda ou por pressão | Use `curate op=compact` (reescreve o append-log) quando houver tombstones/órfãos acumulados. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
+| GC/compactação | Sob demanda ou por pressão | Use `curate op=compact` (reescreve o append-log) quando houver tombstones/órfãos acumulados. `FileStorage` e `TickvFile` reescrevem de verdade; backend sem compactação responde `structuredContent {compacted:false, supported:false}` — nunca finge. `forget`/`forget_purge` são operações explícitas do host (não automáticas). |
 
 Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 
@@ -310,8 +313,8 @@ Veja `examples/host_scheduler.rs` para um daemon pronto com estes presets.
 | Backend | Persistência | Durabilidade | Recuperação | Notas |
 |---------|--------------|--------------|-------------|-------|
 | `InMemory` | Nenhuma | VOLATILE | N/A | Testes/prototipagem. Dados perdidos ao encerrar processo. |
-| `FileStorage` | Arquivo append-log (`.db`) | FLUSHED por padrão; `sync_durable()` para fsync | CRC recovery: truncar tail corrupto, last-wins por chave, skip tombstones. Rebuild de índices derivado no `open()`. | Compaction atômica disponível. Lazy handle após writes. |
-| `TickvFile` | Volume TKLV/TKCK byte-exact | FLUSHED por padrão; `sync_durable()` para fsync | Fast-mount via TKCK quando válido; fallback para `scan_volume`. Invalidação in-place antes de append. | OS-readable, checkpoint como último registro. |
+| `FileStorage` | Arquivo append-log (`.db`) | FLUSHED por padrão; `sync_durable()`/`compact()` com fsync | CRC recovery (`FileStorage::open` em `src/storage.rs`): record inválido no meio é PULADO (varredura byte a byte) e a leitura continua; só a cauda sem record válido é truncada; last-wins por chave, skip tombstones. `metrics.skipped_bytes`/`recovered_after_gap` contam o que foi pulado. Rebuild de índices derivado no `open()`. | Compaction atômica e durável (`FileStorage::compact`): `sync_all` no tmp antes do rename + fsync do diretório no Unix (Windows: só o tmp, limite do std). Lazy handle após writes; tmp órfão é removido no `open()`. Append que falha faz rollback do comprimento (sem lixo parcial). |
+| `TickvFile` | Volume TKLV/TKCK byte-exact | FLUSHED por padrão; `sync_durable()` faz `sync_all` (power loss) | Fast-mount via TKCK quando válido; fallback para `scan_volume`. Append primeiro, invalidação in-place do record antigo depois (append que falha preserva o valor anterior). | OS-readable, checkpoint como último registro; `compact()` reescreve live set + TKCK (v1.6.2). |
 
 **Semântica de retenção:** `set_state`/`supersede`/`forget` são lógicas (side-tables). `delete` é físico (tombstone + limpeza de índices/side-tables). `expire_old` invalida por janela temporal. Decay marca estado `Decayed` abaixo do limiar (recall `active-only` ignora; histórico via `recall_historical`).
 
@@ -420,7 +423,38 @@ em voz alta (versionar o vetor e outra release). `create_only` + `expect_version
 juntos e `-32602`. O CAS e otimista contra o
 estado LOCAL do processo — nao ha lock entre processos.
 
-## Contrato de uso e limites (v1.6.1)
+## Foco/atencao (EXPERIMENTAL, v1.7.0)
+
+> **EXPERIMENTAL** — pode mudar ou sair em release minor. Contrato completo,
+> rubrica e criterio de remocao: `docs/attention-experimental.md`.
+
+| chamada | args | devolve |
+|---|---|---|
+| `remember` | `attention` (`critical|urgent|verify|watch`), `attention_ttl_ms?`, `attention_reason?` | aplica a cada key escrita; `ttl`/`reason` sem `attention` = erro |
+| `curate op=set_attention` | `key, class, ttl_ms?|due_at?, reason?, now?` | `{key, class, due_at, set_tick, reason, experimental:true}` |
+| `curate op=ack_attention` | `key, now?` | `{key, class, ack_tick, state:"acknowledged", experimental:true}` (idempotente) |
+| `curate op=attention` | `now?, class?, include_acknowledged?, limit?` | `{experimental:true, now, counts:{critical,urgent,verify,watch,overdue}, items:[...]}` |
+| `health view=attention` | `now?` | `{experimental:true, counts, oldest_overdue_key, oldest_overdue_ms}` |
+| `explain full=true` | — | ecoa `attention` quando existe |
+
+Ordem: `critical > urgent > verify > watch`, depois `due_at` asc (0 por
+ultimo), depois `key` asc. `state` e' **derivado** (`open|overdue|acknowledged`)
+— nao existe job de expiracao. **O `recall` NAO ordena nem filtra por atencao**
+(foco != relevancia): a ordem e' byte-identica com ou sem marcacao.
+
+## Resolucao e feed (v1.7.0)
+
+- Layout `sys/resolution/<memory_id>/<tick:016x>` (append-only; ordem
+  lexicografica = cronologica). Produtor no `put_inner` para **L4/L5** quando a
+  versao muda (L0-L3 fora: medido >5% no write — `docs/BENCHMARKS.md`).
+- `curate op=changes_since` ganha `include_resolution` (default `false`):
+  com `true`, `structuredContent.resolutions[]` =
+  `{key,tick,latest_tick,winner_version_id,lost_votes,reason}` no MESMO stream
+  por tick. Com `false` a resposta e' **byte-identica** a 1.6.2.
+- `recall` ganha `adaptive`/`adaptive_max_oversample` (default off) e ecoa
+  `{oversample_used, escalations, boundary_decisive}`.
+
+## Contrato de uso e limites (v1.7.0)
 
 - **Dois canais de erro.** Pedido que nem pode ser executado (argumento
   obrigatorio faltando) responde erro JSON-RPC `-32602` (o cliente levanta);
@@ -436,8 +470,15 @@ estado LOCAL do processo — nao ha lock entre processos.
   ordena versoes (maior = mais nova) e alimenta o state-first. Para wall-clock,
   use o `now` do `remember_episodic` (codificado na key) ou grave um timestamp
   como entidade (`ts/<epoch_ms>`).
-- **Limites de paginacao.** `k` e `pageSize` vao ate 20. "Listar tudo" e
-  paginacao: siga `nextCursor`/`cursor`; nao existe dump numa unica resposta.
+- **Limites de paginacao.** `k`/`limit`/`pageSize`/`max` sao aparados em
+  **1.000** (AUD-W2-05): pedir mais nao fica mais preciso, so mais caro, e o
+  pedido aparado e REPORTADO no `structuredContent` (`clamped: true` + o valor
+  efetivo) — nunca aplicado em silencio. "Listar tudo" e paginacao:
+  `export_delta`/`audit_trail`/`conflicts` respondem uma pagina com
+  `nextCursor`/`truncated`; nao existe dump numa unica resposta.
+- **Teto de linha do stream.** Uma linha JSON-RPC acima de **8 MiB** e recusada
+  com `error.code = -32602` e `data.code = "invalid_params"`, a linha e drenada
+  e o servidor continua atendendo (antes, `lines()` alocava a linha inteira).
 - **`NEURAL_SGDB_EMBEDDER=demo` NAO e semantico.** O demo e hash de trigramas
   (ADR-0008): bom para palavra-chave, nao para parafrase. Use um embedder real
   (`examples/embedder_http`, `crates/nsgdb-embed`) ou passe `embedding=`.
@@ -446,7 +487,7 @@ estado LOCAL do processo — nao ha lock entre processos.
   silenciosa. De um DB por consumidor (ou um unico dono do arquivo).
 - **Manutencao.** `curate op=gc` remove docs mortos; `curate op=compact`
   reescreve o append-log e devolve o espaco ao disco (o arquivo so encolhe com
-  compact). Rode `compact` apos limpezas grandes.
+  compact). Rode `compact` apos limpezas grandes — o `structuredContent` diz `compacted`/`supported`/`backend`, entao `supported:false` significa que o backend nao tem live set a reescrever.
 
 ## Feed incremental: `curate op=changes_since` (v1.5.12)
 

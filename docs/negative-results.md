@@ -5,6 +5,46 @@ negative result is an asset: it stops the next agent from re-deriving it, and
 it is the main reason to trust the positive numbers. Each entry names the
 artifact that reproduces it.
 
+## ANN + re-ranking para recall@10 (AUD-W3-02, v1.7.2) — NAO ADOTADO
+
+- **Benchmark:** `examples/bench_ann_rerank.rs` (fixture do aceite: 10k × 256,
+  LCG, 50 queries, k=10, verdade por cosseno exato).
+- **Result:** alvo `recall@10 >= 0,80` NAO atingido. `recall_oversampled` satura
+  em **40%** (ov=32/64/128: 40% a 2,1/4,7/9,9 ms por query). O MESMO pool montado
+  a mao (`top_k_f32` ∪ `top_k_f32_minus_mean` + rescore FP32) chega a **100%**
+  com 2,5x do ADC-lite 1x (599 µs). RaBitQ + rerank: **0%** (ordenando
+  ascendente, 15-56% — o estimador esta ANTI-correlacionado). IVF-Flat: 88%/100%
+  com nprobe=4/8, mas ~1,42 s/query (retreina k-means por query).
+- **Decision:** nada ligado por default; `AnnMode::RaBitQ` e
+  `tests/ann_quality.rs` nao foram criados (nao ha modo a pinar sem um caminho
+  que atinja o alvo). Tabela completa em `BENCHMARKS.md` §AUD-W3-02.
+- **Lesson:** o gargalo e' o **pool de candidatos**, nao a quantizacao nem o
+  rerank (mesma conclusao do v1.4.4). Investigacao aberta: por que o pool do
+  `recall_impl` satura em 40% quando o pool equivalente montado por fora chega a
+  100%.
+
+## IDX2 como default do fast-mount (P5, v1.7.0) — NAO FLIPADO
+
+- **Benchmark:** `examples/bench_hotpaths.rs` (`open`/rebuild em `FileStorage`)
+  + `health(view=index)` para o `index_fingerprint`.
+- **Result:** nao apareceu ganho >=2x com fingerprint igual nas escalas medidas
+  (1k/10k). O snapshot continua **opt-in**.
+- **Decision:** nao flipar default sem a evidencia que a regra da casa exige.
+  O caminho P1/P2 (varredura por visita + um `entries()`) ja cortou o custo do
+  rebuild; o snapshot resolveria outro gargalo (parse), nao medido aqui.
+- **Lesson:** "o snapshot deve ser default" e' uma hipotese, nao um fato — o
+  fingerprint e o tempo juntos decidem.
+
+## BQ dual em passada unica (P4, v1.7.0) — implementado, ganho pequeno
+
+- **Benchmark:** `examples/bench_hotpaths.rs` (`top_k_pair` vs `top_k`+`top_k`).
+- **Result:** 1.03-1.25x. O custo e' dominado pelo hamming por vetor, nao pelo
+  numero de varreduras do `flat`.
+- **Decision:** mantido (nao regride, remove uma passada e tem teste
+  diferencial), mas **nao** anunciado como otimizacao relevante.
+- **Lesson:** duas passadas sobre memoria quente custam pouco; medir antes de
+  prometer 2x.
+
 ## RaBitQ (1-bit randomized quantization) — REJECTED
 
 - **Benchmark:** `examples/bench_rabitq_ab.rs` (A/B, same harness).

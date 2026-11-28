@@ -64,6 +64,230 @@ All notable changes to this project. Format based on
   diagnosticável, não wrap silencioso).
 - **CI**: actions pinadas por SHA completo (supply-chain; tags são mutáveis).
 
+Nada em arvore.
+
+## [1.7.2] — 2026-11-28 (Onda 3: BM25 real, auditoria ancorada, ANN medido e recusado)
+
+Onda 3 de `docs/AUDIT-1.7.1.md` (W3-01…W3-07) — o que entrou, com o que foi
+medido e o que foi negado de proposito. **Contrato MCP 1.7.2**: `curate
+op=audit_verify` ganhou `expected_head` e devolve `tail_truncated`/`anchor_ok`
+(pins no mesmo commit: `contract.json`, `serverInfo.version`, `docs/MCP.md`,
+`connectors/mcp_client/client.py`).
+
+### Added
+
+- **AUD-W3-01 — BM25 de verdade no lexical.** `score = IDF·tf·(k1+1) /
+  (tf + k1·(1 − b + b·dl/avgdl))` com `k1=1.2`, `b=0.75` e IDF Lucene
+  (`ln(1+(N−df+0.5)/(df+0.5))`); `dl`/`avgdl` mantidos incrementalmente por
+  add/remove/overwrite. `search` e `search_fast` delegam ao MESMO scorer
+  (regra duplicada diverge). **Mudanca de comportamento**: o golden de ranking
+  foi atualizado de proposito (`[2.250_216_7, 1.989_030_8]`, mesma ordem) e o
+  fixture "recall vazio" do hot test perdeu o token `nao` — palavra real do
+  corpus semeado, que o BM25 pontua como casamento legitimo (sem stopwords).
+- **AUD-W3-03 — audit chain detecta truncamento de cauda e reescrita
+  ancorada.** `AuditReport` ganhou `tail_truncated` e `anchor_ok`;
+  `Sgdb::audit_verify_anchored(expected_head)` compara o head publicado pelo
+  host; a marca `sys/audit/head` (seq + hash do ultimo elo) e escrita por
+  `write_audit_elo` nos 4 caminhos de escrita da chain. MCP
+  `curate op=audit_verify` aceita `expected_head` e devolve os dois campos.
+  Sem ancora externa, uma reescrita COMPLETA da chain segue indistinguivel de
+  uma legitima (limite do ADR-0006); HMAC e algoritmo por chain ficam para a
+  proxima (precisam de chave/contrato).
+- **AUD-W3-05 — harness de crash-consistency permanente.**
+  `tests/fault_injection.rs` (`CrashStorage`/`CrashKey`/`CrashFlag`) e roda no
+  `scripts/release-gate.sh`; 6 testes, incluindo queda no put do doc, no put
+  de meta, no checkpoint de auditoria e no persist do snapshot (fallback para o
+  storage).
+- **AUD-W3-06 — prosa alinhada ao codigo.** `open_with_snapshot` documenta o
+  que o snapshot restaura e o que nao restaura (o BQ **viaja**: `bq_entries`);
+  `docs/MCP.md`/`README.md` apontam para `FileStorage::open`,
+  `FileStorage::compact` e para o lock `<db>.lock` que impoe `single_writer`.
+- **AUD-W3-07 — divida menor.** `collect_clock_range` unico para
+  `changes_since`/`keys_since`; `bq_live` deixa de ser lido-e-descartado (o
+  mount compara com a contagem viva e cai no rebuild se o snapshot mente);
+  mojibake de `examples/mcp_server.rs`/`mcp_client.rs` corrigido.
+
+### Denied / deferred (Onda 3, com medicao)
+
+- **AUD-W3-02 (ANN com re-ranking)**: medido em 10k × 256 (`bench_ann_rerank`),
+  alvo `recall@10 >= 0,80` NAO atingido no core. `recall_oversampled` satura em
+  40% com 32x-128x de orcamento, enquanto o mesmo pool montado a mao chega a
+  100% a 2,5x do ADC-lite 1x — o rerank nao e o gargalo, o pool e (mesma
+  conclusao do v1.4.4). RaBitQ+rerank fica em 0% (estimador anti-correlacionado)
+  e o IVF-Flat acerta o recall a 1,4 s/query (retreina k-means por query).
+  Nada ligado por default; numeros em `BENCHMARKS.md`.
+- **AUD-W3-04 (Miri/ASan/fuzz/coverage)**: negado — toolchain ausente no host e
+  step de CI nao verificado e gate falso (licao do v1.4.5).
+- **`cargo fmt --check` no CI**: nao gateado; a arvore precisa de um commit
+  isolado de `fmt` antes do job.
+
+## [1.7.1] — 2026-11-27 (durabilidade, limites do MCP, performance medida)
+
+Ondas 1 e 2 de `docs/AUDIT-1.7.1.md` — o que entrou, com o que foi medido e
+o que foi negado de proposito (ver o tracker e `BENCHMARKS.md`).
+
+### Added
+
+- **`Sgdb::keys_since_clock(node, since)`** — leitura derivada dos keys com
+  `counter > since` na ordem do `clock_index`; base do cursor de pagina do
+  `export_delta` sem materializar records.
+- **`src/counter.rs`** — `Counter` portatil: `AtomicU64` quando
+  `target_has_atomic = "64"`, senao par `hi`/`lo` `AtomicU32` com CAS
+  (`Acquire`/`Release`). Remove o `AtomicU64` global que impedia alvos 32-bit
+  (AUD-W2-09). CI ganhou o job `no-std-32bit`.
+
+### Changed (MCP, contrato 1.7.1)
+
+- **AUD-W2-05 — limites de entrada e saida.** Leitura do stdin passa a
+  `BufReader::read_until` com teto `MCP_MAX_LINE = 8 MiB`: acima disso a linha e
+  drenada e o cliente recebe erro estruturado (`data.code=invalid_params`), com
+  o servidor vivo. `k`/`limit`/`pageSize`/`max` sao aparados em `MCP_MAX_K =
+  1.000` num ponto unico antes do dispatch e o aparo e ecoado
+  (`clamped: true` + valor efetivo). `export_delta` (cursor `"<since>:<skip>"`),
+  `audit_trail` (`cursor` = proximo seq) e `conflicts` (offset) paginam com
+  `nextCursor`/`truncated` — antes o `limit=0` devolvia tudo.
+- Pins no mesmo commit: `contract.json`, `MCP_CONTRACT_VERSION`/`serverInfo`,
+  `connectors/mcp_client/client.py`, `docs/MCP.md` + superficie gerada.
+
+### Fixed
+
+- **AUD-W2-06 (glob).** `glob_match` era recursivo sem memoizacao: `*a*a*a…`
+  contra um caminho longo e exponencial (medido: 10 estrelas nao termina em
+  5 min; `curate op=set_trigger` e superficie MCP). Agora e DP de duas linhas,
+  `O(tokens × |texto|)`, sem recursao — 24 `*a` × 64 chars = 3.120 celulas,
+  ~1,5 µs nos casos que antes nao terminavam. Semantica pinada por matriz de
+  28 casos.
+- **Lock do DB: primitivo do SO, nao PID.** A primeira versao (AUD-W2-04) era
+  `create_new` + heuristica de PID; o gate de release mostrou duas falhas reais:
+  `pid_alive` no Windows usava `OpenProcess` como prova de vida (o objeto de um
+  processo morto continua enderecavel → reclaim de lock VIVO) e um lock orfao
+  cujo PID foi reciclado por um processo qualquer recusava o `open` para sempre.
+  Agora o lock e o de ARQUIVO do SO (`File::try_lock` → `LockFileEx`/`flock`),
+  liberado pelo SO quando o dono morre; o PID no arquivo e so diagnostico.
+  Fallback (FS sem lock de arquivo) = heuristica de PID + registro em processo.
+- **`mcp_server` abria o DB duas vezes com `NEURAL_SGDB_INDEX_SNAPSHOT=auto`.**
+  O `storage` do caminho comum era construido antes do `match` e o braco de
+  snapshot abria um segundo `FileStorage` no mesmo path — com o lock exclusivo
+  correto isso virou `panic: db: AlreadyLocked` na inicializacao (achado do gate
+  de release; antes passava porque o reclaim de PID era frouxo e os dois handles
+  escreviam no mesmo log). Agora cada braco abre UM handle.
+- **`tests/lock.rs`/`mcp_client`**: a fase de fast-mount IDX1 abre um segundo
+  servidor no mesmo arquivo — ganhou DB proprio, porque o lock exclusivo
+  (AUD-W2-04) agora recusa corretamente dois processos no mesmo path.
+
+### Denied (nao entregue, com medicao)
+
+- **AUD-W2-06 (ART recursiva)**: frame do `insert_rec` ~6 KB; cadeia adversarial
+  estoura a stack a ~60 niveis com 256 KB e ~2.000 com 8 MiB, e `MAX_KLEN`
+  (4.096) permite mais — risco real. O conserto e rewrite do indice quente;
+  ficou fora desta release (numeros em `BENCHMARKS.md`).
+- **AUD-W2-07 (split de `sgdb.rs`)**: refactor de manutencao sem ganho de
+  runtime mensuravel; diff de 14k linhas com sinal de erro fraco. Negado.
+
+## [1.7.0] — 2026-11-27 (resolucao real, foco/atencao EXPERIMENTAL, performance medida)
+
+### Added (EXPERIMENTAL)
+
+- **Foco/atencao (`curate op=set_attention|ack_attention|attention`,
+  `health(view=attention)`, `remember.attention*`)** — marcado **EXPERIMENTAL:
+  pode mudar ou sair em minor**. A classe vem da **consequencia para a proxima
+  acao**, nao da importancia do tema: `critical` (bloqueia/risco, sem prazo),
+  `urgent` (agir nesta sessao, 24h), `verify` (premissa a conferir, 72h),
+  `watch` (acompanhar, 7d). Side-table `sys/attention/<storage_key>` (codec
+  `ATN1`, 32B de header + reason <=512B), estado **derivado** de `now`/`due_at`/
+  `ack_tick` (`open|overdue|acknowledged`) — sem job de escrita. `ack` e
+  idempotente e preserva historico; `delete` limpa a side-table; `validate`
+  varre orfas; `explain(full=true)` ecoa o registro; `nsgdb://session`
+  publica `next_actions` com `op=attention` quando ha abertos.
+  **`recall` NAO ordena nem filtra por atencao** (foco != relevancia) — a
+  ordem e byte-identica; a side-table e local ao no (fora do `export_delta`).
+  Rubrica, contrato e criterios de graduacao/remocao em
+  `docs/attention-experimental.md`; instrumento em `examples/attention_eval.rs`
+  (PASS em 1.7.0: 5/5 classes, foco em 1 chamada vs 5 leituras ad-hoc, 0 stale
+  apos ack).
+- **`changes_since(include_resolution=true)`** — `structuredContent.resolutions[]`
+  (`key,tick,latest_tick,winner_version_id,lost_votes,reason`) no MESMO stream
+  por tick; `next_cursor` cobre docs e resolucoes. Default `false` = resposta
+  1.6.x **byte-identica** (a chave `resolutions` nem aparece).
+- **`recall(adaptive=true, adaptive_max_oversample=8)`** — recall adaptativo
+  exposto, com echo `{oversample_used, escalations, boundary_decisive}`.
+  Default **off**: escalar o pool muda a ORDEM dos hits. `recall(adaptive=true)`
+  exige embedding.
+- `examples/bench_hotpaths.rs` — bench de hot paths (write/recall/delete/
+  changes/open/compact + comparacoes P1/P4 no mesmo processo).
+
+### Changed
+
+- **Cadeia de resolucao de verdade.** O layout era `sys/resolution/<memory_id>`
+  (sem tick) e o produtor so gravava "se ausente" — no maximo UM record por
+  memoria, e `resolution_chain` varria a ART (onde records nunca entram):
+  devolvia vazio. Agora `sys/resolution/<memory_id>/<tick:016x>` (append-only,
+  ordem lexicografica = cronologica) e o **produtor roda no `put_inner`** quando
+  ja havia meta e a versao mudou.
+- **Escopo do produtor: L4/L5** (nao L0-L3). Medido em `bench_hotpaths`
+  (release): incluir L3 custava **+27..46%** no write L3 (0.013 -> 0.019 ms/op
+  em 10k) — acima do teto de 5% da release; pela regra do plano, a cadeia fica
+  no conhecimento vetorial (overwrite raro e significativo) e L0-L3 saem do
+  caminho quente. `persist_meta` passou a devolver `(prior, escrita)` para o
+  produtor nao pagar leituras extras.
+- **`Storage::scan_prefix_visit`** (default delega a `scan_prefix`; `InMemory`,
+  `FileStorage`, `SnapshotStorage` e `TickvFile` emprestam `(k,v)` do proprio
+  mapa). O `rebuild_indices_from_storage` deixou de clonar todos os docs:
+  varredura medida **7-13x** mais rapida (10k: 1.576 -> 0.121 ms) — ver
+  `docs/BENCHMARKS.md`.
+- **Rebuild:** um unico `clock.entries()` (antes dois) e sem temporarios no
+  `clock_index`.
+- **`LexicalIndex`** ganhou o reverso `doc -> termos`: `remove` e O(termos do
+  doc) em vez de O(vocabulario); indice restaurado de snapshot continua
+  correto (fallback com varredura). Goldens BM25 e `index_fingerprint`
+  intocados.
+- **BQ dual (ADC-lite)** passou a fazer as duas consultas numa **unica
+  passada** sobre o `flat` (`top_k_pair`), com teste diferencial contra
+  `top_k`+`top_k` (mesma ordem `(dist,id)`). Ganho medido modesto
+  (1.03-1.25x): o custo e dominado pelo hamming, nao pelo numero de passadas.
+- `recall_adaptive_default` deixou de passar `max_oversample=1` (nunca
+  escalava); o default do `recall` continua intocado.
+
+### Fixed
+
+- `resolution_chain` lia a ART; agora le a storage (`sys/resolution/`), a fonte
+  real dos records.
+
+## [1.6.2] — 2026-11-27 (fix: `compact` honesto no `TickvFile` + drift de docs)
+
+### Fixed
+
+- **`compact` no `TickvFile` era no-op pelo trait** (1.6.1): o `impl Storage`
+  nao declarava `compact`, entao `Sgdb::compact()`/`curate op=compact` caia no
+  default no-op do trait mesmo com o `TickvFile::compact` inerente pronto —
+  o volume TKLV nunca encolhia. O trait impl agora delega ao rewrite real
+  (live set + TKCK + rename atomico); o teste
+  `tickvfile_compact_through_box_shrinks_volume` prova pelo dispatch do trait.
+- **`curate op=compact` reporta o backend** em vez de afirmar sucesso sempre:
+  o trait ganhou `Storage::supports_compact()` (default `false`; `true` em
+  `FileStorage`/`TickvFile`, com forward pelo `Box<dyn Storage>`) e o retorno
+  passou a `structuredContent {compacted, supported, backend}`. Backend
+  RAM/append-only puro responde `{compacted:false, supported:false}` — nao e
+  falha, e ausencia declarada.
+- **Drift de versao nos docs vivos**: `ROADMAP.md`, `docs/PLAN.md`,
+  `docs/implementation-status.md` e `docs/architecture/README.md` ainda
+  anunciavam 1.5.x; o bloco v1.6.0 do ROADMAP foi reconciliado com o codigo
+  (ResolutionRecord/`resolution_chain`/validacao de dims entregues;
+  auto-resolution sem call site, `include_resolution` e adaptive default
+  seguem abertos).
+
+## [1.6.1] — 2026-11-27 (fix: `curate op=compact` era placebo)
+
+### Fixed
+
+- **`curate op=compact` era placebo** (1.6.0): o `Engine` guarda
+  `Box<dyn Storage>` e o `impl Storage for Box<dyn Storage>` nao encaminhava
+  `compact`, entao a chamada caia no default no-op do trait e o `.db` nunca
+  encolhia. O Box agora encaminha `compact` e `put_many` (batch unico dos
+  backends `Flushed` preservado), e o teste
+  `compact_through_engine_shrinks_file_storage` prova que um `FileStorage` com
+  overwrites + deletes encolhe de fato via `Sgdb::compact()`.
+
 ## [1.6.0] — 2026-11-24 (friccoes do uso real + 5 issues: probe escopado, CAS em system, entidades, created_tick, GC/compact)
 
 ### Added

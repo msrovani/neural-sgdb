@@ -298,6 +298,13 @@ fn try_mount_from_ckpt(data: &[u8]) -> Option<MountResult> {
     }
     let stored_hash = u64::from_le_bytes(body[12..20].try_into().ok()?);
     let n = u32::from_le_bytes(body[20..24].try_into().ok()?) as usize;
+    // AUD-W1-13: `n` vem do header e NÃO é confiável — o menor entry tem 10
+    // bytes (klen u16 + key vazia + off u64), então um corpo só pode declarar
+    // até (len-24)/10 entradas. Sem o bound, um corpo de 24 bytes com
+    // n = u32::MAX pedia 4 GiB em `with_capacity` → abort no fast-mount.
+    if n > (body.len() - 24) / 10 {
+        return None;
+    }
     let mut off2 = 24usize;
     let mut entries: Vec<(String, u64)> = Vec::with_capacity(n);
     for _ in 0..n {
@@ -365,6 +372,10 @@ fn try_mount_from_ckpt(data: &[u8]) -> Option<MountResult> {
 #[cfg(feature = "file-storage")]
 pub struct TickvFile {
     path: std::path::PathBuf,
+    /// AUD-W2-04: lock do DB (side-file `.lock`), liberado no `Drop`.
+    /// Só existe pelo efeito do `Drop` (RAII): nenhum método o lê.
+    #[allow(dead_code)]
+    lock: crate::storage::DbLock,
     map: BTreeMap<String, Vec<u8>>,
     offsets: BTreeMap<String, u64>,
     append_off: u64,
@@ -381,23 +392,37 @@ pub struct TickvFile {
     buffered: Option<std::fs::File>,
     /// Memoriza o modo opt-in para reabrir o handle após `compact()`.
     had_buffered_handle: bool,
+    /// Seam de teste: o próximo `append` falha sem tocar o volume.
+    #[cfg(test)]
+    fail_next_append: bool,
 }
+
+/// AUD-W1-10: chamadas de `sync_all` feitas por `sync_durable`.
+#[cfg(all(test, feature = "file-storage"))]
+static TICKV_SYNC_CALLS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "file-storage")]
 impl TickvFile {
     /// Modo legado v1.1: open+flush POR operação (janela de crash mínima,
     /// custo máximo). `durability() == Flushed`.
-    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::storage::SgdbError> {
         let path = path.as_ref().to_path_buf();
         // HOT TEST v1.1 (2026-08-13): paridade com FileStorage — criar o
         // diretório pai para que o append lazy não falhe com volume ausente.
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| crate::storage::SgdbError::Storage("tickv mkdir"))?;
             }
         }
+        // AUD-W2-04: lock antes de ler/truncar o volume (recovery concorrente).
+        let lock = crate::storage::DbLock::acquire(&path)?;
         let (map, offsets, append_off) = if path.exists() {
-            let data = std::fs::read(&path)?;
+            let data = std::fs::read(&path)
+                .map_err(|_| crate::storage::SgdbError::Storage("tickv read"))?;
             match try_mount_from_ckpt(&data) {
                 Some(m) => m,
                 None => {
@@ -409,9 +434,12 @@ impl TickvFile {
                         use std::io::{Seek, SeekFrom};
                         let mut f = std::fs::OpenOptions::new()
                             .write(true)
-                            .open(&path)?;
-                        f.seek(SeekFrom::Start(append_off))?;
-                        f.set_len(append_off)?;
+                            .open(&path)
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv open"))?;
+                        f.seek(SeekFrom::Start(append_off))
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv seek"))?;
+                        f.set_len(append_off)
+                            .map_err(|_| crate::storage::SgdbError::Storage("tickv truncate"))?;
                     }
                     (scan.map, scan.offsets, append_off)
                 }
@@ -419,7 +447,17 @@ impl TickvFile {
         } else {
             (BTreeMap::new(), BTreeMap::new(), 0)
         };
-        Ok(TickvFile { path, map, offsets, append_off, buffered: None, had_buffered_handle: false })
+        Ok(TickvFile {
+            path,
+            lock,
+            map,
+            offsets,
+            append_off,
+            buffered: None,
+            had_buffered_handle: false,
+            #[cfg(test)]
+            fail_next_append: false,
+        })
     }
 
     /// v1.2.1 (passo 1 do plano de otimizações): modo BUFFERED — handle de
@@ -430,13 +468,16 @@ impl TickvFile {
     /// crash de PROCESSO perde no máximo o buffer (o OS escreve páginas
     /// sujas normalmente); power loss pode perder mais. Por isso o modo
     /// reporta `Durability::Buffered`. Opt-in explícito do host.
-    pub fn open_buffered(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    pub fn open_buffered(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::storage::SgdbError> {
         let mut s = Self::open(path)?;
         s.buffered = Some(
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&s.path)?,
+                .open(&s.path)
+                .map_err(|_| crate::storage::SgdbError::Storage("tickv append"))?,
         );
         s.had_buffered_handle = true;
         Ok(s)
@@ -561,6 +602,11 @@ impl TickvFile {
     /// índice de offsets / ckpt). `append_off` = offset físico corrente.
     fn append(&mut self, key: &[u8], val: &[u8]) -> Result<u64, crate::storage::SgdbError> {
         use std::io::Write;
+        #[cfg(test)]
+        if self.fail_next_append {
+            self.fail_next_append = false;
+            return Err(crate::storage::SgdbError::Storage("injected append failure"));
+        }
         let rec = encode_record(key, val);
         let off = self.append_off;
         if let Some(f) = self.buffered.as_mut() {
@@ -600,6 +646,15 @@ impl crate::storage::Storage for TickvFile {
                 .unwrap_or(self.append_off),
         )
     }
+    /// v1.6.2: o `impl Storage` NÃO declarava `compact`, então `Sgdb::compact()`
+    /// (`curate op=compact`) caía no default no-op do trait mesmo com o
+    /// `TickvFile::compact` inerente pronto — o volume TKLV só crescia.
+    fn compact(&mut self) -> Result<(), crate::storage::SgdbError> {
+        TickvFile::compact(self)
+    }
+    fn supports_compact(&self) -> bool {
+        true
+    }
     fn durability(&self) -> crate::storage::Durability {
         // Pareado com a realidade do modo: buffered = os records podem estar
         // só no buffer do handle até o próximo flush (checkpoint/sync).
@@ -610,22 +665,33 @@ impl crate::storage::Storage for TickvFile {
         }
     }
     fn sync_durable(&mut self) -> Result<(), crate::storage::SgdbError> {
-        // Modo buffered: flush do handle (dados vão ao OS; power-loss sync
-        // completo ficaria num sync_all — não feito aqui, mesmo nível do
-        // FileStorage, que também reporta Flushed).
-        self.flush_buffered()
+        // AUD-W1-10: `sync_durable` promete sobreviver a POWER LOSS, mas o
+        // flush só entrega os bytes ao OS (page cache) — faltava o fsync.
+        // Flush do buffer + `sync_all` no volume fecham a lacuna.
+        self.flush_buffered()?;
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            f.sync_all()
+                .map_err(|_| crate::storage::SgdbError::Storage("sync_all tickv"))?;
+            #[cfg(test)]
+            TICKV_SYNC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), crate::storage::SgdbError> {
         if key.len() > MAX_KLEN || val.len() > MAX_VLEN {
             return Err(crate::storage::SgdbError::Storage("tickv limits"));
         }
         let ks = String::from_utf8_lossy(key).into_owned();
-        // #6: invalida o record anterior IN-PLACE (TKL\0) antes do append —
-        // o valor antigo vira dead-space detectável, nunca ressuscita
+        // AUD-W1-12: append PRIMEIRO, invalidação DEPOIS. A ordem inversa
+        // (v1.6.x) apagava o valor antigo antes de saber se o novo record
+        // entrou: um append que falhava (ENOSPC/IO) deixava a chave sem
+        // NENHUM valor válido — perda de dados reportada como erro.
+        let off = self.append(key, val)?;
+        // #6: o record anterior vira dead-space in-place (TKL\0) só agora,
+        // com o novo record já durável no volume, nunca ressuscita.
         if let Some(&old_off) = self.offsets.get(&ks) {
             self.invalidate_in_place(old_off)?;
         }
-        let off = self.append(key, val)?;
         // Valor vazio == tombstone no volume (vlen=0, idêntico ao delete) — o
         // mapa deve espelhar o mesmo (bughunt #11): put(k, &[]) não pode
         // devolver Some([]) em sessão e None após reopen.
@@ -653,6 +719,19 @@ impl crate::storage::Storage for TickvFile {
             }
         }
         Ok(out)
+    }
+    fn scan_prefix_visit(
+        &mut self,
+        prefix: &[u8],
+        visit: &mut crate::storage::VisitFn<'_>,
+    ) -> Result<(), crate::storage::SgdbError> {
+        let p = String::from_utf8_lossy(prefix).into_owned();
+        for (k, v) in self.map.iter() {
+            if k.starts_with(&p) {
+                visit(k.as_bytes(), v)?;
+            }
+        }
+        Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), crate::storage::SgdbError> {
         let ks = String::from_utf8_lossy(key).into_owned();
@@ -885,11 +964,15 @@ mod tests {
         assert_eq!(s.get(b"k1").unwrap(), Some(b"v1b".to_vec()));
         assert_eq!(s.get(b"k2").unwrap(), None);
         s.checkpoint().unwrap();
+        // AUD-W2-04: um handle (lock) por path — fecha antes de comparar.
+        drop(s);
         // Pós-ckpt + reopen (modo legado): paridade total dos bytes.
         let mut legacy = TickvFile::open(&path).unwrap();
         assert_eq!(legacy.durability(), crate::storage::Durability::Flushed);
         assert_eq!(legacy.get(b"k1").unwrap(), Some(b"v1b".to_vec()));
         assert_eq!(legacy.get(b"k2").unwrap(), None);
+        drop(legacy);
+        let mut s = TickvFile::open_buffered(&path).unwrap();
         // compact em modo buffered: handle reaberto, modo preservado.
         s.compact().unwrap();
         assert_eq!(s.durability(), crate::storage::Durability::Buffered);
@@ -1102,6 +1185,44 @@ mod tests {
 
     #[cfg(feature = "file-storage")]
     #[test]
+    fn tickvfile_compact_through_box_shrinks_volume() {
+        // v1.6.2: prova pelo dispatch de TRAIT (`Box<dyn Storage>`, o caminho
+        // real do `Engine`) que `compact` chega ao live set e encolhe o volume;
+        // antes ele caía no default no-op e só o método inerente funcionava.
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_compact_box.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut s: Box<dyn Storage> = Box::new(TickvFile::open(&path).unwrap());
+            assert!(s.supports_compact(), "TickvFile deve declarar compactacao real");
+            for i in 0..100 {
+                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes())
+                    .unwrap();
+            }
+            for i in (0..100).step_by(2) {
+                s.delete(format!("k/{i:03}").as_bytes()).unwrap(); // 50 tombstones
+            }
+            let before = std::fs::metadata(&path).unwrap().len();
+            s.compact().unwrap();
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                after < before,
+                "compact via trait deveria encolher o volume ({after} !< {before})"
+            );
+            assert_eq!(s.get(b"k/001").unwrap(), Some(b"v1".to_vec()));
+            assert!(s.get(b"k/000").unwrap().is_none());
+        }
+        // O compact grava o TKCK como ULTIMO record -> reopen faz fast-mount.
+        let mut s = TickvFile::open(&path).unwrap();
+        assert_eq!(s.map.len(), 50);
+        assert_eq!(s.get(b"k/099").unwrap(), Some(b"v99".to_vec()));
+        assert!(s.get(b"k/000").unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[test]
     fn tickvfile_compact_shrinks_and_preserves() {
         let dir = std::env::temp_dir().join("neural_sgdb_test");
         let _ = std::fs::create_dir_all(&dir);
@@ -1209,6 +1330,32 @@ mod tests {
         assert!(m.len() <= 50);
     }
 
+    /// AUD-W1-13 — mutação que deve falhar: alocar `n` antes do bound (o
+    /// `with_capacity(u32::MAX)` aborta o processo de teste).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn ckpt_with_u32_max_entries_is_rejected_without_alloc() {
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_ckpt_u32max.db");
+        let _ = std::fs::remove_file(&path);
+        // corpo TKCK mínimo (24 B) declarando u32::MAX entradas
+        let mut body = Vec::new();
+        body.extend_from_slice(b"TKCK");
+        body.extend_from_slice(&[0u8; 8]);
+        body.extend_from_slice(&0u64.to_le_bytes()); // hash
+        body.extend_from_slice(&u32::MAX.to_le_bytes()); // n
+        assert_eq!(body.len(), 24);
+        let rec = encode_record(CKPT_KEY.as_bytes(), &body);
+        std::fs::write(&path, &rec).unwrap();
+        // fast-mount recusa sem alocar; open cai no scan_volume e não panica
+        assert!(try_mount_from_ckpt(&rec).is_none());
+        let mut s = TickvFile::open(&path).unwrap();
+        assert!(s.map.is_empty());
+        assert_eq!(s.get(b"k").unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[cfg(feature = "file-storage")]
     #[test]
     fn tickvfile_open_survives_torn_and_corrupt_ckpt() {
@@ -1280,6 +1427,54 @@ mod tests {
         }
         assert_eq!(a.scan_prefix(b"md/L2/").unwrap().len(),
                    b.scan_prefix(b"md/L2/").unwrap().len());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AUD-W1-10 — mutação que deve falhar: `sync_durable` só com
+    /// `flush_buffered` (o contador fica em 0).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn tickv_sync_durable_calls_sync_all() {
+        use core::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_sync_durable.db");
+        let _ = std::fs::remove_file(&path);
+        let mut s = TickvFile::open_buffered(&path).unwrap();
+        crate::storage::Storage::put(&mut s, b"k", b"v").unwrap();
+        TICKV_SYNC_CALLS.store(0, Ordering::Relaxed);
+        crate::storage::Storage::sync_durable(&mut s).unwrap();
+        assert!(
+            TICKV_SYNC_CALLS.load(Ordering::Relaxed) >= 1,
+            "sync_durable deve chamar sync_all no volume"
+        );
+        drop(s);
+        let mut s = TickvFile::open(&path).unwrap();
+        assert_eq!(s.get(b"k").unwrap(), Some(b"v".to_vec()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AUD-W1-12 — mutação que deve falhar: invalidar o record antigo antes
+    /// do append (o valor anterior some quando o append falha).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn tickv_put_append_failure_preserves_previous_value() {
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_append_failure.db");
+        let _ = std::fs::remove_file(&path);
+        let mut s = TickvFile::open(&path).unwrap();
+        crate::storage::Storage::put(&mut s, b"k", b"v1").unwrap();
+        s.fail_next_append = true;
+        assert!(crate::storage::Storage::put(&mut s, b"k", b"v2").is_err());
+        assert_eq!(
+            s.get(b"k").unwrap(),
+            Some(b"v1".to_vec()),
+            "append que falhou não pode destruir o valor anterior"
+        );
+        drop(s);
+        let mut s = TickvFile::open(&path).unwrap();
+        assert_eq!(s.get(b"k").unwrap(), Some(b"v1".to_vec()));
         let _ = std::fs::remove_file(&path);
     }
 }

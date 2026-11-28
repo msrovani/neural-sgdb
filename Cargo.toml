@@ -1,6 +1,6 @@
 [package]
 name = "neural-sgdb"
-version = "1.6.1"
+version = "1.7.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Persistent, transferable memory substrate for AI agents (no_std + std)"
@@ -52,6 +52,10 @@ required-features = ["file-storage"]
 
 [[example]]
 name = "bench_index_snapshot"
+required-features = ["file-storage"]
+
+[[example]]
+name = "bench_hotpaths"
 required-features = ["file-storage"]
 
 [[example]]

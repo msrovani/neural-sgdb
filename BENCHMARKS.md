@@ -451,6 +451,55 @@ natural a remoção, ou a reimplementação com a rotação — mas só com dema
 medida, como a casa faz.
 
 
+## AUD-W3-02 (1.7.2) — recall@10 com re-ranking em 10k × 256
+
+`cargo run --release --example bench_ann_rerank` — a fixture que a auditoria
+pediu (10k × 256, LCG determinístico, 20 clusters de 500, 50 queries, k=10,
+ground truth por cosseno FP32 exato), três caminhos medidos no MESMO corpus.
+Objetivo declarado: `recall@10 ≥ 0,80` com latência ≤ 3× o ADC-lite.
+
+| caminho | recall@10 | µs/query | vs ADC-lite ov=1 |
+|---|---|---|---|
+| ADC-lite dual (pool à mão) ov=1 | 6% | 239 | 1,0× |
+| ADC-lite dual (pool à mão) ov=4 | 27% | 198 | 0,8× |
+| ADC-lite dual (pool à mão) ov=16 | 71% | 288 | 1,2× |
+| ADC-lite dual (pool à mão) ov=64 | **100%** | 599 | 2,5× |
+| ADC-lite dual (pool à mão) ov=200 | 100% | 1543 | 6,5× |
+| `recall_oversampled` ov=1 | 6% | 272 | 1,1× |
+| `recall_oversampled` ov=16 | 34% | 1204 | 5,0× |
+| `recall_oversampled` ov=32 | 40% | 2143 | 9,0× |
+| `recall_oversampled` ov=64 | 40% | 4697 | 19,7× |
+| `recall_oversampled` ov=128 | 40% | 9921 | 41,6× |
+| IVF-Flat (`recall_ann_ivf`) nprobe=4 | 88% | 1 426 000 | ~5 980× |
+| IVF-Flat nprobe=8 | 100% | 1 430 000 | ~6 000× |
+| RaBitQ + rerank FP32 (k_rr=200) | 0% | 3 990 | 16,7× |
+| RaBitQ + rerank ASCENDENTE (k_rr=200) | 56% | — | — |
+
+Três leituras:
+
+1. **O `rerank` não é o gargalo — o pool é.** Com o MESMO rerank FP32, a
+   diferença entre 27% e 100% é só o tamanho do pool de candidatos. É a mesma
+   conclusão do v1.4.4 (`recall@5 pós-RaBitQ`), agora em 10k × 256 e em
+   `recall@10`.
+2. **RaBitQ continua fora, e pior: está anti-correlacionado.** Ordenado pelo
+   estimador (DESC, o ranking pretendido) o recall@10 é **0%** em todos os
+   `k_rr`; ordenado ASCENDENTE sobe para 15%/56%. Sem a rotação aleatória do
+   paper (Householder por era, não implementada), o snap `±1/√d` não preserva
+   direção — o negativo pinado em `src/rabitq.rs` é este, e o
+   `set_proj_correction` não muda nada.
+3. **O IVF-Flat acerta o recall a um custo absurdo**: `recall_ann_ivf` coleta os
+   vetores do storage e RETREINA o k-means por query (1,4 s/query em 10k docs).
+   `nprobe=4` já entrega 88%, mas o custo é ~5 000× o ADC-lite — não é um
+   caminho utilizável até o índice IVF ser persistido (não é escopo do W3-02).
+
+**Veredito: alvo NÃO atingido no core.** `recall_oversampled` satura em **40%**
+mesmo com 128× de orçamento (mais candidatos não melhoram nada e o custo cresce
+linear), enquanto o pool equivalente montado à mão — `top_k_f32` ∪
+`top_k_f32_minus_mean`, rescore FP32 — chega a 100% com 2,5× de custo. A
+diferença fica registrada como **investigação aberta** (pool do `recall_impl`
+vs rescorar o pool montado por fora); nenhum default foi mudado e nenhum modo
+`AnnMode::RaBitQ` foi ligado.
+
 ## LongMemEval-S — benchmark público (release 1.5.7)
 
 Primeiro número de retrieval do nsgdb comparável a outro projeto: 500 perguntas
@@ -565,4 +614,59 @@ cargo run --release --example longmemeval -- \
 Relatorios: `evals/runs/1.5.12-lexical-pipeline.json` e
 `evals/runs/1.5.12-hybrid-real.json` (o JSON de hybrid carrega
 `"embedder": "http"`).
+## AUD-W2-03 — `open` do FileStorage nao le mais os payloads (1.7.1)
 
+`FileStorage` mantinha `map: key -> Vec<u8>` e o `open` fazia `fs::read` do log
+inteiro. Agora o indice vive num side-file `<path>.idx` (footer + entradas +
+CRC) e `open` le **so o indice** mais a cauda escrita depois do checkpoint;
+`get`/`scan` leem o record no offset. Formato de record inalterado.
+
+Medido (`cargo test --release --lib w203_bench_open -- --ignored --nocapture`,
+100k docs de 96 B, indice novo):
+
+| grandeza | valor |
+|---|---|
+| log | 12.000.000 B |
+| `.idx` | 2.800.028 B |
+| bytes lidos no `open` | 2.800.028 B (antes: 12.000.000 B, o log inteiro) |
+| `open` | 32 ms |
+
+4,3x menos bytes lidos no `open` e nenhum payload residente; o `.idx` custa
+28 B/doc (16 B fixos + 8 B de chave + CRC do indice). O primeiro `open` de um
+DB antigo (sem `.idx`) ainda faz uma varredura completa — e grava o indice,
+entao paga uma vez. Com 5,7 KB/doc (256-dim) a razao bytes-lidos no open cai
+para ~1/200 do log.
+
+## AUD-W2-06 — glob de trigger: DP substitui a recursao exponencial (1.7.1)
+
+`glob_match` (`src/trigger.rs`) tentava todos os pontos de corte em cada `*`/`**`
+sem memoizar. Medido com um probe release (`*a`×N contra 40 chars, cadeia de
+`a`): a versao recursiva **nao terminava** o caso N=10 dentro do orcamento de
+5 min do probe. A DP de duas linhas (uma por token do padrao, memoria
+`O(|texto|)`, sem recursao) faz:
+
+| caso | antes | depois |
+|---|---|---|
+| 10 `*a` × 40 chars (casa) | > 5 min (abortado) | 17,2 µs (1ª chamada) |
+| 14/18/20 `*a` × 40 chars | nao termina | 1,3-1,6 µs |
+| 10/16/20 `*a`+`b` × 40 chars (nao casa) | nao termina | 0,8-1,3 µs |
+
+Passos contados pela DP: **3.120** celulas para 24 `*a` × 64 chars (o teste
+`glob_adversarial_pattern_is_polynomial` exige `< 100.000`). Semantica
+preservada — `glob_semantics_matrix_unchanged`, 28 casos.
+
+## AUD-W2-06 — ART recursiva: medido, NAO consertado (1.7.1)
+
+A metade ART do item ficou **negada**. Medicao (probe com `ArtIndex::insert` de
+uma cadeia adversarial: chaves de 4.096 B que divergem a cada byte):
+
+| stack da thread | profundidade que estoura |
+|---|---|
+| 256 KB | ~60 niveis |
+| 8 MiB | ~2.000 niveis |
+
+`MAX_KLEN` = 4.096 permite cadeia mais funda, entao o risco e real. A causa e o
+frame do `insert_rec`: `match *node` move os arrays `[Option<Box<Node>>; 256]`
+para a stack em TODOS os bracos (~6 KB por nivel). O conserto (insert iterativo
+com pilha explicita, ou filhos boxados) e um rewrite do indice quente e nao
+entrou nesta release — fica registrado como divida medida, nao como "feito".

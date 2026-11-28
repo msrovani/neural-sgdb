@@ -69,6 +69,7 @@ macro_rules! sgdb_log {
 
 pub mod art;
 pub mod arbitration;
+pub mod attention;
 pub mod audit;
 pub mod bq;
 pub mod ann;
@@ -104,6 +105,7 @@ pub mod crdt;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod lifecycle;
 
+mod counter;
 mod engine;
 mod fingerprint;
 mod math;
@@ -124,6 +126,10 @@ pub use bq::{
     BqFlatIndex, MihIndex,
 };
 pub use conflict::{generate_conflict_id, ConflictRecord, ConflictStatus};
+pub use attention::{
+    AttentionClass, AttentionCounts, AttentionItem, AttentionPage, AttentionRecord,
+    AttentionState,
+};
 pub use doctrine::{DOCTRINE, DOCTRINE_ENTITIES, DOCTRINE_KEY, DOCTRINE_SCOPE};
 pub use embedder::{demo_embed, DemoEmbedder, Embedder, DEMO_EMBED_DIM, DEMO_EMBED_NOTE};
 pub use era::{estimate_era_migration, EraEstimate, EraReport};

@@ -60,7 +60,10 @@ const SCORE_TIE_MARGIN: u32 = 50;
 /// Quantos `open` este PROCESSO já fez (v1.1.21, ADR-0009 §4, dor #2 — hosts
 /// que reabrem a DB por chat/reload). Contador de processo, NÃO durável: o
 /// histórico entre restarts é do HOST (o ADR atribui `opens_per_hour` a ele).
-static OPEN_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+///
+/// AUD-W2-09: `Counter` portátil — `AtomicU64` não existe em todo alvo
+/// 32-bit (`thumbv7em-none-eabihf`).
+static OPEN_COUNT: crate::counter::Counter = crate::counter::Counter::new(0);
 
 /// Mede `f` em milissegundos (v1.1.21, ADR-0009 §4).
 ///
@@ -655,11 +658,45 @@ pub struct ChangeEntry {
 
 /// Pagina do feed incremental. `next_cursor` e o valor a passar de volta em
 /// `changes_since` para continuar; `more` avisa que ficou coisa para tras.
+/// Uma resolucao no feed incremental (v1.7.0, opt-in por
+/// `include_resolution`). `key` e a storage key da memoria resolvida quando a
+/// meta ainda existe (`""` quando nao ha meta — o `memory_id` identifica).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolutionChange {
+    pub key: String,
+    pub memory_id: String,
+    pub tick: u64,
+    pub latest_tick: u64,
+    pub winner_version_id: String,
+    pub lost_votes: u64,
+    pub reason: String,
+}
+
+/// Item interno do stream unico (docs e resolucoes ordenados pelo MESMO tick).
+enum FeedItem {
+    Change(ChangeEntry),
+    Resolution(ResolutionChange),
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ChangePage {
     pub changes: Vec<ChangeEntry>,
+    /// Vazio quando `include_resolution=false` (default) — compat 1.6.x.
+    pub resolutions: Vec<ResolutionChange>,
     pub next_cursor: u64,
     pub more: bool,
+}
+
+/// Marcador de esquecimento (AUD-W1-07) devolvido por [`Sgdb::forgotten`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ForgottenMarker {
+    pub memory_id: String,
+    /// Storage key canônica (`md/Lx/...`) que foi apagada.
+    pub storage_key: String,
+    /// Tick local do esquecimento (relógio do nó).
+    pub tick: u64,
+    /// Seq do elo `AUDIT_OP_FORGET` na cadeia de auditoria.
+    pub audit_seq: u64,
 }
 
 /// Resultado de [`Sgdb::remember_text_if_match`] (v1.5.9).
@@ -772,7 +809,21 @@ pub struct AuditReport {
     pub digest_matches_last: bool,
     /// Último seq do ledger (`None` = vazio).
     pub last_seq: Option<u64>,
+    /// AUD-W3-03: a marca `sys/audit/head` aponta para um elo que NÃO está no
+    /// ledger — sinal de TRUNCAMENTO de cauda (alguém apagou elos do fim).
+    /// Requer que os elos tenham sido escritos por esta versão (a marca nasce
+    /// com o elo); chain legada sem marca → `false` (não observável).
+    pub tail_truncated: bool,
+    /// AUD-W3-03: âncora externa publicada pelo host. `None` = nenhuma
+    /// fornecida; `Some(false)` = o head atual difere da âncora (reescrita
+    /// completa da chain, que a marca interna não detecta).
+    pub anchor_ok: Option<bool>,
 }
+
+/// AUD-W3-03: marca de cauda da audit chain (`seq` + hash do último elo,
+/// 16 bytes LE). Vive FORA do range `sys/audit/<seq:016x>`, então o scan dos
+/// elos não a confunde com um elo.
+const AUDIT_HEAD_KEY: &str = "sys/audit/head";
 
 /// Problema de integridade encontrado por [`Sgdb::validate`] (P2-3).
 /// Agregado: um erro não impede os demais checks — `validate()` retorna
@@ -920,6 +971,13 @@ pub struct Sgdb {
     /// 8.1): `None` = default `SCORE_TIE_MARGIN` (50 ≈ 0.005 de cosseno).
     /// POR INSTÂNCIA — dois bancos no mesmo processo calibram sem interferir.
     tie_margin: Option<u32>,
+    /// AUD-W2-08: limiar de auto-compactação em bytes (`None` = desligado, o
+    /// default). Disparado no `put`, sob o mesmo `&mut` — sem thread.
+    auto_compact_threshold: Option<u64>,
+    /// Uso do backend na última compactação: o gatilho mede o CRESCIMENTO
+    /// desde ele (`used >= base + threshold`), senão um DB 100% vivo
+    /// recompactaria a cada write sem liberar byte nenhum.
+    auto_compact_base: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -952,7 +1010,52 @@ impl Sgdb {
     /// `gc` remove docs, mas não reescreve o arquivo — só `compact` encolhe
     /// o `.db`. Exposta como `curate op=compact` (v1.6.0).
     pub fn compact(&mut self) -> Result<(), SgdbError> {
-        self.engine.storage_compact()
+        let before = self.engine.storage_used();
+        self.engine.storage_compact()?;
+        // AUD-W2-08: só conta o que REALMENTE reescreveu o live set.
+        if self.engine.storage_supports_compact() {
+            self.metrics.compactions += 1;
+            if let (Some(b), Some(a)) = (before, self.engine.storage_used()) {
+                self.metrics.compacted_bytes += b.saturating_sub(a);
+            }
+        }
+        Ok(())
+    }
+
+    /// AUD-W2-08: liga a política de compactação automática (default OFF).
+    ///
+    /// `Some(threshold)` reescreve o live set quando o log passa de
+    /// `threshold` bytes — checado DEPOIS de cada `put` (o mesmo ponto em que
+    /// o log cresce), síncrono e sob o `&mut` do chamador. `Some(0)` =
+    /// compactar a cada write (só faz sentido em teste); `None` desliga.
+    /// Backends que não compactam de verdade (`InMemory`) não disparam nada.
+    pub fn set_auto_compact(&mut self, threshold_bytes: Option<u64>) {
+        self.auto_compact_threshold = threshold_bytes;
+        self.auto_compact_base = self.engine.storage_used().unwrap_or(0);
+    }
+
+    fn maybe_auto_compact(&mut self) -> Result<(), SgdbError> {
+        let Some(threshold) = self.auto_compact_threshold else {
+            return Ok(());
+        };
+        if !self.engine.storage_supports_compact() {
+            return Ok(());
+        }
+        match self.engine.storage_used() {
+            Some(used) if used >= self.auto_compact_base.saturating_add(threshold) => {
+                self.compact()?;
+                self.auto_compact_base = self.engine.storage_used().unwrap_or(0);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `true` sse o backend aberto compacta DE VERDADE (reescreve o live set).
+    /// Backends RAM/append-only puro devolvem `false` e `compact()` é no-op —
+    /// o `curate op=compact` reporta `compacted:false` em vez de fingir.
+    pub fn supports_compact(&self) -> bool {
+        self.engine.storage_supports_compact()
     }
 
     /// Opens with a storage backend (`InMemory` for tests, `FileStorage`
@@ -982,7 +1085,10 @@ impl Sgdb {
             index_rebuilds: 1,
             open_rebuild_ms_last: rebuild_ms,
             open_rebuild_ms_max: rebuild_ms,
-            opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+            opens: OPEN_COUNT.next() + 1,
+            storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+            storage_recovered_records: engine.storage_recovery_recovered_records(),
+            recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
             ..crate::metrics::Metrics::default()
         };
         Ok(Sgdb {
@@ -990,6 +1096,8 @@ impl Sgdb {
             metrics,
             default_scope: None,
             tie_margin: None,
+            auto_compact_threshold: None,
+            auto_compact_base: 0,
         })
     }
 
@@ -1465,27 +1573,19 @@ impl Sgdb {
         };
         let memory_id = meta.memory_id.clone();
         
-        // Read all ResolutionRecords from sys/resolution/<memory_id>
-        let resolution_sk = format!("sys/resolution/{}", memory_id);
+        // v1.7.0: os records vivem na SIDE-TABLE (`sys/resolution/<id>/<tick>`,
+        // nunca na ART — a varredura antiga pela ART devolvia vazio). A storage
+        // e a fonte; a ordem das keys hex e a ordem cronologica.
+        let resolution_sk = alloc::format!("sys/resolution/{memory_id}/");
+        let rows = self.engine.scan_prefix_storage(resolution_sk.as_bytes())?;
         let mut records = Vec::new();
-        let mut latest_tick: u64 = 0;
-        
-        // Scan the ART for resolution records with this prefix
-        for (res_sk, _) in self.engine.art.scan_prefix(&resolution_sk) {
-            if let Ok(Some(bytes)) = self.engine.storage_get(res_sk.as_bytes()) {
-                // Clone to extend lifetime for decode
-                let bytes_clone = bytes.to_vec();
-                if let Ok(res_record) = ResolutionRecord::decode(&bytes_clone) {
-                    records.push(res_record.clone());
-                    if res_record.tick > latest_tick {
-                        latest_tick = res_record.tick;
-                    }
-                }
+        for (_, bytes) in rows {
+            if let Ok(res_record) = ResolutionRecord::decode(&bytes) {
+                records.push(res_record);
             }
         }
-
-        // Sort by tick (oldest first) for chronological history
         records.sort_by_key(|r| r.tick);
+        let latest_tick: u64 = records.iter().map(|r| r.tick).max().unwrap_or(0);
 
         Ok((latest_tick, records))
     }
@@ -2828,18 +2928,48 @@ impl Sgdb {
                 audit_seq: None,
             });
         }
+        // AUD-W1-07: o marcador `sys/forgotten/<memory_id>` é escrito ANTES
+        // do delete físico. Tombstone lógico de estado não basta — ele morre
+        // com o doc, e um peer com a versão antiga reintroduzia a memória.
+        let memory_id = self.engine.ensure_meta(&sk)?.memory_id;
+        let tick = self.engine.own_counter();
+        self.engine
+            .write_forgotten(&memory_id, &sk, tick, 0)?;
         // 1. tombstone lógico (o estado viaja nos records de replicação)
         self.engine.set_state(&sk, MemoryState::Superseded)?;
         // 2. delete físico (tombstone de storage + side-tables + índices)
         let deleted = self.delete(&sk)?;
         // 3. elo de auditoria (a evidência sobrevive ao delete)
-        let audit_seq = self.audit_forget(&sk, self.engine.own_counter(), reason)?;
+        let audit_seq = self.audit_forget(&sk, tick, reason)?;
+        // 4. marcador completo (tick + seq do elo) — a rota `forgotten`
+        //    devolve os dois para reconciliação do host.
+        self.engine
+            .write_forgotten(&memory_id, &sk, tick, audit_seq)?;
         Ok(ForgetOutcome {
             existed: true,
             tombstoned: true,
             deleted,
             audit_seq: Some(audit_seq),
         })
+    }
+
+    /// AUD-W1-07: consulta o marcador de esquecimento de `memory_id`
+    /// (`sys/forgotten/`). `None` = nunca esquecida neste nó. O marcador
+    /// carrega o `storage_key` apagado, o tick local e o seq do elo
+    /// `AUDIT_OP_FORGET` na cadeia — insumo para reconciliação do host.
+    pub fn forgotten(
+        &mut self,
+        memory_id: &str,
+    ) -> Result<Option<ForgottenMarker>, SgdbError> {
+        let Some((tick, audit_seq, storage_key)) = self.engine.read_forgotten(memory_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(ForgottenMarker {
+            memory_id: String::from(memory_id),
+            storage_key,
+            tick,
+            audit_seq,
+        }))
     }
 
     /// Explicação estruturada (roadmap Phase 17): por que a memória está no
@@ -3065,13 +3195,18 @@ impl Sgdb {
     /// fingerprint interno e cai para o full rebuild em qualquer inconsistência
     /// (storage = fonte da verdade, ADR-0009 §1).
     ///
-    /// **Semântica honesta do V1** (documentada no `try_mount_index_snapshot`):
-    /// o snapshot não carrega bitvecs (ler os docs para eles é o rebuild),
-    /// então o pool semântico (BQ) fica VAZIO até o próximo `rebuild_indices`
-    /// ou reinforce — lexical/entities/scan funcionam completos. O host que
-    /// usa esta API deve rodar `rebuild_indices()` quando precisar do pool
-    /// semântico (ou aguardar o V2, que pareia key→bitvec lendo só os docs
-    /// L4/L5 com bitvec). O default `open()` NÃO muda comportamento.
+    /// **O que viaja no snapshot** (`Engine::try_mount_index_snapshot` é a
+    /// implementação; ADR-0009 §3): keys do ART, entidades, era, counts,
+    /// postings lexicais, doc-lens, `clock_index` E os bitvecs do BQ — o pool
+    /// semântico responde completo no mount, sem ler os docs. O que NÃO
+    /// viaja: as somas f64 do corpus (recomputadas do storage, porque adição
+    /// de f64 não é associativa), ids (contador de processo) e órfãos do BQ.
+    /// Qualquer divergência (`bq_live`, fingerprint, decode) cai no rebuild.
+    ///
+    /// O host que quer o caminho completo só por opt-in continua com `open()`
+    /// (rebuild integral); esta API é para abrir RÁPIDO um DB já montado. O
+    /// custo residual medido de ainda recomputar `corpus_sums` a partir do
+    /// storage está em `BENCHMARKS.md`.
     ///
     /// Métricas: `open_rebuild_ms_last` mede o MOUNT (o custo que o host vê);
     /// `index_rebuilds` NÃO incrementa (não houve rebuild).
@@ -3088,7 +3223,10 @@ impl Sgdb {
                     index_rebuilds: 0,
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
-                    opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+                    opens: OPEN_COUNT.next() + 1,
+                    storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    storage_recovered_records: engine.storage_recovery_recovered_records(),
+                    recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
             }
@@ -3104,7 +3242,10 @@ impl Sgdb {
                     index_rebuilds: 1,
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
-                    opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+                    opens: OPEN_COUNT.next() + 1,
+                    storage_skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    storage_recovered_records: engine.storage_recovery_recovered_records(),
+                    recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
             }
@@ -3114,6 +3255,8 @@ impl Sgdb {
             metrics,
             default_scope: None,
             tie_margin: None,
+            auto_compact_threshold: None,
+            auto_compact_base: 0,
         })
     }
 
@@ -3460,8 +3603,11 @@ impl Sgdb {
     /// * `Ok(Vec<Hit>)` - The recalled hits
     /// * `Err(SgdbError)` - If the query fails
     pub fn recall_adaptive_default(&mut self, query: &[f32], k: usize) -> Result<Vec<Hit>, SgdbError> {
-        // Adaptive recall: start at 1× oversample, escalate via RecallProbe
-        self.recall_adaptive_impl(query, k, 1, false, None).map(|ar| ar.hits)
+        // v1.7.0: `max_oversample = 1` degradava para o recall plano (nunca
+        // escalava) — o helper nao fazia o que o nome promete. Teto 8 como o
+        // exposto no MCP; `recall` default continua intocado.
+        self.recall_adaptive_impl(query, k, 8, true, None)
+            .map(|ar| ar.hits)
     }
 
     /// Recall que INCLUI memórias inativas (superseded/archived/decayed/
@@ -4336,7 +4482,7 @@ impl Sgdb {
             digest,
             snapshot,
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4375,7 +4521,7 @@ impl Sgdb {
                 },
             ]),
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4417,7 +4563,7 @@ impl Sgdb {
                 },
             ]),
         };
-        self.engine.storage_put(&crate::audit::audit_key(seq), &e.encode())?;
+        self.write_audit_elo(&e)?;
         Ok(seq)
     }
 
@@ -4474,6 +4620,26 @@ impl Sgdb {
     /// escrita (ou rollback) após o último checkpoint — estado legítimo, mas
     /// o consumidor sabe que o snapshot está defasado.
     pub fn audit_verify(&mut self) -> Result<AuditReport, SgdbError> {
+        self.audit_verify_anchored(None)
+    }
+
+    /// AUD-W3-03: `audit_verify` com ÂNCORA EXTERNA. `expected_head` = hash do
+    /// último elo que o host publicou fora do DB (log, release notes, ticket).
+    /// Sem âncora, uma reescrita COMPLETA da chain (recalculada com o mesmo
+    /// algoritmo) é indistinguível de uma chain legítima — a marca interna
+    /// `sys/audit/head` anda junto com a reescrita. Com ela, o host detecta.
+    ///
+    /// Detecções (todas no `AuditReport`):
+    /// - elo quebrado/trocado (`chain_intact`);
+    /// - TRUNCAMENTO de cauda (`tail_truncated`, marca interna);
+    /// - head divergente da âncora (`anchor_ok`).
+    ///
+    /// Honesto (ADR-0006): isto é tamper-EVIDENCE, não autenticidade. Sem
+    /// chave, quem reescreve a chain E a âncora publicada não é detectado.
+    pub fn audit_verify_anchored(
+        &mut self,
+        expected_head: Option<u64>,
+    ) -> Result<AuditReport, SgdbError> {
         let rows = self.engine.scan_prefix_storage(b"sys/audit/")?;
         let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
         for (k, b) in rows {
@@ -4508,12 +4674,56 @@ impl Sgdb {
             Some(d) => d == current,
             None => false,
         };
+        // AUD-W3-03: marca de cauda + âncora. A marca é gravada junto de cada
+        // elo (`write_audit_elo`); se ela aponta para um seq que não existe no
+        // ledger, elos do FIM foram apagados.
+        let head = match self.engine.storage_get(AUDIT_HEAD_KEY.as_bytes())? {
+            Some(b) if b.len() == 16 => {
+                let mut seq_b = [0u8; 8];
+                let mut h_b = [0u8; 8];
+                seq_b.copy_from_slice(&b[0..8]);
+                h_b.copy_from_slice(&b[8..16]);
+                Some((u64::from_le_bytes(seq_b), u64::from_le_bytes(h_b)))
+            }
+            _ => None,
+        };
+        let max_seq = entries.last().map(|(s, _)| *s);
+        let tail_truncated = match (head, max_seq) {
+            (Some((hs, _)), Some(ms)) => hs > ms,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let anchor_ok = expected_head.map(|want| match (head, max_seq) {
+            (Some((_, hh)), _) => hh == want,
+            (None, Some(ms)) => entries
+                .iter()
+                .find(|(s, _)| *s == ms)
+                .map(|(_, b)| crate::audit::audit_hash(b) == want)
+                .unwrap_or(false),
+            (None, None) => false,
+        });
         Ok(AuditReport {
             entries: entries.len(),
             chain_intact,
             digest_matches_last,
-            last_seq: entries.last().map(|(s, _)| *s),
+            last_seq: max_seq,
+            tail_truncated,
+            anchor_ok,
         })
+    }
+
+    /// AUD-W3-03: grava um elo da chain + a marca `sys/audit/head`. A marca é
+    /// o que torna o TRUNCAMENTO DE CAUDA observável (sem ela, apagar o último
+    /// elo é invisível: a chain restante continua encadeando).
+    fn write_audit_elo(&mut self, e: &crate::audit::AuditEntry) -> Result<(), SgdbError> {
+        let bytes = e.encode();
+        self.engine
+            .storage_put(&crate::audit::audit_key(e.seq), &bytes)?;
+        let mut head = alloc::vec::Vec::with_capacity(16);
+        head.extend_from_slice(&e.seq.to_le_bytes());
+        head.extend_from_slice(&crate::audit::audit_hash(&bytes).to_le_bytes());
+        self.engine.storage_put(AUDIT_HEAD_KEY.as_bytes(), &head)?;
+        Ok(())
     }
 
     /// Rollback COGNITIVO (v1.1.10 item 5, MemTxn-style): restaura as
@@ -4594,8 +4804,7 @@ impl Sgdb {
             digest,
             snapshot: Vec::new(),
         };
-        self.engine
-            .storage_put(&crate::audit::audit_key(marker.seq), &marker.encode())?;
+        self.write_audit_elo(&marker)?;
         Ok(restored)
     }
 
@@ -4604,7 +4813,15 @@ impl Sgdb {
     /// FORA (o ledger não pode assinar a si mesmo). Detector de drift/tamper.
     fn state_digest(&mut self) -> Result<u64, SgdbError> {
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for prefix in [&b"md/"[..], &b"sys/meta/"[..], &b"sys/state/"[..], &b"sys/validity/"[..]] {
+        // AUD-W1-07: `sys/forgotten/` entra no digest — apagar um marcador
+        // fora do core muda o checkpoint e fica auditável.
+        for prefix in [
+            &b"md/"[..],
+            &b"sys/meta/"[..],
+            &b"sys/state/"[..],
+            &b"sys/validity/"[..],
+            &b"sys/forgotten/"[..],
+        ] {
             let rows = self.engine.scan_prefix_storage(prefix)?;
             pairs.extend(rows);
         }
@@ -4704,6 +4921,153 @@ impl Sgdb {
             ));
         }
         self.engine.set_ttl(&sk, expires_at)
+    }
+
+    // ── Foco/atencao (v1.7.0, EXPERIMENTAL) ────────────────────────────────
+    // Side-table `sys/attention/<storage_key>` (ATN1). O core ARMAZENA e
+    // REPORTA; nao ordena recall nem executa nada — a doutrina ja diz que
+    // atencao pertence a camada superior (Doc 02).
+
+    /// Marca foco/atencao numa memoria viva. `due_at = 0` = sem prazo (so
+    /// `ack` fecha). `reason` <= 512 bytes.
+    pub fn set_attention(
+        &mut self,
+        key: &str,
+        class: crate::attention::AttentionClass,
+        due_at: u64,
+        reason: &str,
+    ) -> Result<crate::attention::AttentionRecord, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
+            return Err(SgdbError::Invalid(
+                "no memory at key (use the full canonical storage key, e.g. md/L4/<key>)",
+            ));
+        };
+        if matches!(
+            doc.layer,
+            crate::memory_doc::MemoryLayer::L0Sensory
+                | crate::memory_doc::MemoryLayer::L1Working
+        ) {
+            return Err(SgdbError::Invalid(
+                "attention requires a persisted layer (L2..L7)",
+            ));
+        }
+        let rec = crate::attention::AttentionRecord::new(
+            class,
+            self.engine.own_counter(),
+            due_at,
+            reason,
+        )
+        .map_err(SgdbError::Invalid)?;
+        let bytes = rec.encode().map_err(SgdbError::Invalid)?;
+        self.engine
+            .write_side_bytes(&crate::attention::storage_key(&sk), &bytes)?;
+        Ok(rec)
+    }
+
+    /// Fecha a pendencia (check de feito). Idempotente: devolve o `ack_tick`
+    /// existente se ja foi fechada.
+    pub fn ack_attention(
+        &mut self,
+        key: &str,
+        now: u64,
+    ) -> Result<crate::attention::AttentionRecord, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        let side = crate::attention::storage_key(&sk);
+        let Some(bytes) = self.engine.read_side_bytes(&side)? else {
+            return Err(SgdbError::Invalid(
+                "no attention record for key (use curate op=set_attention first)",
+            ));
+        };
+        let mut rec = crate::attention::AttentionRecord::decode(&bytes)
+            .map_err(SgdbError::Invalid)?;
+        if rec.ack_tick == 0 {
+            rec.ack_tick = now;
+            let blob = rec.encode().map_err(SgdbError::Invalid)?;
+            self.engine.write_side_bytes(&side, &blob)?;
+        }
+        Ok(rec)
+    }
+
+    /// Registro de atencao da memoria (None = sem marcacao).
+    pub fn attention_of(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<crate::attention::AttentionRecord>, SgdbError> {
+        let sk = self.resolve_known_key(key);
+        match self
+            .engine
+            .read_side_bytes(&crate::attention::storage_key(&sk))?
+        {
+            Some(bytes) => Ok(crate::attention::AttentionRecord::decode(&bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Lista ordenada (classe desc, prazo asc, key asc). `limit = 0` devolve
+    /// so as contagens (usado pelo `health`).
+    pub fn list_attention(
+        &mut self,
+        now: u64,
+        class: Option<crate::attention::AttentionClass>,
+        include_acknowledged: bool,
+        limit: usize,
+    ) -> Result<crate::attention::AttentionPage, SgdbError> {
+        use crate::attention::AttentionState;
+        let rows = self
+            .engine
+            .scan_prefix_storage(crate::attention::KEY_PREFIX.as_bytes())?;
+        let mut counts = crate::attention::AttentionCounts::default();
+        let mut items: Vec<crate::attention::AttentionItem> = Vec::new();
+        for (stored, bytes) in rows {
+            let Ok(rec) = crate::attention::AttentionRecord::decode(&bytes) else {
+                continue;
+            };
+            let key = String::from_utf8_lossy(
+                &stored[crate::attention::KEY_PREFIX.len()..],
+            )
+            .into_owned();
+            let state = rec.state_at(now);
+            if state != AttentionState::Acknowledged {
+                match rec.class {
+                    crate::attention::AttentionClass::Critical => counts.critical += 1,
+                    crate::attention::AttentionClass::Urgent => counts.urgent += 1,
+                    crate::attention::AttentionClass::Verify => counts.verify += 1,
+                    crate::attention::AttentionClass::Watch => counts.watch += 1,
+                }
+                if state == AttentionState::Overdue {
+                    counts.overdue += 1;
+                }
+            }
+            if let Some(want) = class {
+                if rec.class != want {
+                    continue;
+                }
+            }
+            if state == AttentionState::Acknowledged && !include_acknowledged {
+                continue;
+            }
+            items.push(crate::attention::AttentionItem { key, record: rec });
+        }
+        items.sort_by(|a, b| {
+            b.record
+                .class
+                .rank()
+                .cmp(&a.record.class.rank())
+                .then_with(|| match (a.record.due_at, b.record.due_at) {
+                    (0, 0) => core::cmp::Ordering::Equal,
+                    (0, _) => core::cmp::Ordering::Greater,
+                    (_, 0) => core::cmp::Ordering::Less,
+                    (x, y) => x.cmp(&y),
+                })
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        if limit == 0 {
+            items.clear();
+        } else {
+            items.truncate(limit.min(200));
+        }
+        Ok(crate::attention::AttentionPage { now, counts, items })
     }
 
     /// Lê o TTL (`None` = sem TTL).
@@ -5253,8 +5617,27 @@ impl Sgdb {
     /// feed e local ao NO: escritas recebidas por replicacao entram com o
     /// counter do no de origem.
     pub fn changes_since(&mut self, since: u64, limit: usize) -> Result<ChangePage, SgdbError> {
+        self.changes_since_with(since, limit, false)
+    }
+
+    /// Feed com a cadeia de resolucao (v1.7.0): `include_resolution=true`
+    /// junta os records de `sys/resolution/` ao MESMO stream por tick. O
+    /// cursor e o tick, entao paginar as duas listas separadamente repetiria
+    /// ou perderia itens; `ChangePage.changes` continua identico com `false`.
+    pub fn changes_since_with(
+        &mut self,
+        since: u64,
+        limit: usize,
+        include_resolution: bool,
+    ) -> Result<ChangePage, SgdbError> {
         let node = self.engine.node_id;
-        let rows = self.engine.changes_since_clock(node, since);
+        let cap = limit.max(1);
+        // AUD-W2-01: a página é o RANGE do clock (tick ascendente), não o
+        // corpus ordenado. Coleta `cap+1` (sentinela de `more`).
+        let rows = self
+            .engine
+            .changes_since_clock_limited(node, since, cap.saturating_add(1));
+        let mut scanned = rows.len();
         let mut items: Vec<(u64, String, ChangeEntry)> = Vec::new();
         for (t, sk) in rows {
             if let Some(m) = self.engine.meta(&sk)? {
@@ -5267,39 +5650,92 @@ impl Sgdb {
                 }));
             }
         }
-        for (t, sk, mid, vid) in self.engine.delete_tombstones_since(since)? {
-            items.push((t, sk.clone(), ChangeEntry {
-                key: sk,
-                tick: t,
-                memory_id: mid,
-                version_id: vid,
-                deleted: true,
-            }));
+        let mut merged: Vec<(u64, u8, String, FeedItem)> = items
+            .into_iter()
+            .map(|(t, k, e)| (t, 0, k, FeedItem::Change(e)))
+            .collect();
+        if include_resolution {
+            // Resoluções: índice por tick (`sys/restick/`), mesma página.
+            let (recs, res_scanned) = self
+                .engine
+                .resolution_records_since(since, cap.saturating_add(1))?;
+            scanned += res_scanned;
+            for (r, key) in recs {
+                // head GLOBAL da cadeia (não o maior tick da página)
+                let latest_tick = self
+                    .engine
+                    .resolution_latest_tick(&r.winner_memory_id)?
+                    .unwrap_or(r.tick)
+                    .max(r.tick);
+                let sort_key = alloc::format!("{}/{:016x}", r.winner_memory_id, r.tick);
+                merged.push((
+                    r.tick,
+                    1u8,
+                    sort_key,
+                    FeedItem::Resolution(ResolutionChange {
+                        key,
+                        memory_id: r.winner_memory_id,
+                        tick: r.tick,
+                        latest_tick,
+                        winner_version_id: r.winner_version_id,
+                        lost_votes: r.lost_votes,
+                        reason: r.reason,
+                    }),
+                ));
+            }
         }
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Tombstones: varredura própria (a side-table é por storage key, sem
+        // índice de tick). Só entram os que caem na JANELA desta página —
+        // os demais ficam para a próxima, então não há salto de cursor.
+        let window_max = merged.iter().map(|m| m.0).max();
+        for (t, sk, mid, vid) in self.engine.delete_tombstones_since(since)? {
+            scanned += 1;
+            if let Some(max) = window_max {
+                if t > max {
+                    continue;
+                }
+            }
+            merged.push((
+                t,
+                0u8,
+                sk.clone(),
+                FeedItem::Change(ChangeEntry {
+                    key: sk,
+                    tick: t,
+                    memory_id: mid,
+                    version_id: vid,
+                    deleted: true,
+                }),
+            ));
+        }
+        self.metrics.feed_scanned = self.metrics.feed_scanned.saturating_add(scanned as u64);
+        merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let cap = limit.max(1);
         let mut changes: Vec<ChangeEntry> = Vec::new();
+        let mut resolutions: Vec<ResolutionChange> = Vec::new();
         let mut next_cursor = since;
         let mut more = false;
         let mut i = 0;
-        while i < items.len() {
-            let tick = items[i].0;
+        while i < merged.len() {
+            let tick = merged[i].0;
             let mut j = i;
-            while j < items.len() && items[j].0 == tick { j += 1; }
+            while j < merged.len() && merged[j].0 == tick { j += 1; }
             let group_len = j - i;
+            let delivered = changes.len() + resolutions.len();
             // O grupo INTEIRO de um tick entra ou nao: o cursor e o tick, e
             // parar no meio dele perderia as mudancas restantes para sempre.
-            if !changes.is_empty() && changes.len() + group_len > cap { more = true; break; }
-            if changes.is_empty() && group_len > cap { more = j < items.len(); }
-            for (_, _, e) in &items[i..j] {
-                changes.push(e.clone());
+            if delivered > 0 && delivered + group_len > cap { more = true; break; }
+            for (_, _, _, item) in &merged[i..j] {
+                match item {
+                    FeedItem::Change(c) => changes.push(c.clone()),
+                    FeedItem::Resolution(r) => resolutions.push(r.clone()),
+                }
             }
             next_cursor = tick;
             i = j;
-            if !more && changes.len() >= cap && i < items.len() { more = true; break; }
-            if more { break; }
+            if delivered + group_len >= cap && i < merged.len() { more = true; break; }
         }
-        Ok(ChangePage { changes, next_cursor, more })
+        Ok(ChangePage { changes, resolutions, next_cursor, more })
     }
 
     /// Identidade de FUSAO de um hit (v1.5.10): a MEMORIA, nao a storage key.
@@ -6130,6 +6566,7 @@ impl Sgdb {
         let v = self.engine.put(doc)?;
         self.metrics.memory_writes += 1;
         self.metrics.clock_changes += 1;
+        self.maybe_auto_compact()?;
         Ok(v)
     }
 
@@ -6286,6 +6723,15 @@ impl Sgdb {
         Ok(out)
     }
 
+    /// Storage keys com `clock.counter_of(node) > since`, na ordem do
+    /// `clock_index` (AUD-W2-05: base do cursor de página do `export_delta`).
+    ///
+    /// Leitura derivada: os mesmos keys que `export_delta` percorre, sem
+    /// materializar os records — é o que permite paginar sem varrer o DB.
+    pub fn keys_since_clock(&self, node: u8, since: u64) -> Vec<String> {
+        self.engine.keys_since_clock(node, since)
+    }
+
     /// Storage keys cujo relógio tem `counter_of(node) == counter` — o
     /// vínculo versão CRDT ↔ docs (anti-entropy, P0-7). Base do pull
     /// DIRECIONADO por versões faltantes; derivado e reconstruível.
@@ -6321,9 +6767,67 @@ impl Sgdb {
     /// O CRDT detecta/preserva; a camada cognitiva interpreta/decide
     /// (item 20/21 — nenhuma decisão semântica aqui).
     /// s410f: core no_std — disponível sem a feature p2p (o kernel usa).
+    /// AUD-W1-03: record SEM procedencia nao entra. A API antiga aplicava
+    /// qualquer MDR1 vindo de qualquer lugar — inclusive `authority = 255`
+    /// (HITL) — entao um peer podia forjar aprovacao humana. Este default
+    /// recusa com `Invalid` acionavel; use `merge_remote_verified` (envelope
+    /// assinado + signer do transporte) ou `merge_remote_trusted` (o proprio
+    /// host, replicacao interna/restauracao).
     pub fn merge_remote(&mut self, rec: MemoryRecord) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        let _ = rec;
+        self.metrics.replication_rejected += 1;
+        Err(SgdbError::Invalid(
+            "remote record requires a verified SignedEnvelope (merge_remote_verified) or an explicit merge_remote_trusted call",
+        ))
+    }
+
+    /// Import admitido pela confianca do HOST (replicacao interna, restore).
+    /// Ainda sanitiza bounds/key/wire; `authority` fica livre porque
+    /// `set_authority` local usa o byte inteiro.
+    pub fn merge_remote_trusted(
+        &mut self,
+        rec: MemoryRecord,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        self.merge_remote_admitted(rec, crate::trust::Trust::Host)
+    }
+
+    /// Fronteira de transporte: verifica o `SignedEnvelope` com o signer do
+    /// host ANTES de decodificar o MDR1. Assinatura invalida ou payload que
+    /// nao e um record valido e rejeitado (metricas + `Invalid`).
+    pub fn merge_remote_verified(
+        &mut self,
+        env: &crate::crdt::SignedEnvelope,
+        verifier: &dyn crate::trust::Signer,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        if !verifier.verify(&env.payload, &env.auth) {
+            self.metrics.replication_rejected += 1;
+            return Err(SgdbError::Invalid("remote envelope signature rejected"));
+        }
+        let rec = MemoryRecord::decode(&env.payload).map_err(|_| {
+            SgdbError::Invalid("remote envelope payload is not a valid MDR1 record")
+        })?;
+        self.merge_remote_admitted(rec, crate::trust::Trust::VerifiedPeer)
+    }
+
+    fn merge_remote_admitted(
+        &mut self,
+        mut rec: MemoryRecord,
+        trust: crate::trust::Trust,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
         use crate::crdt::{MergePolicy, MergeVerdict};
         self.metrics.replication_received += 1;
+        if let Err(e) = sanitize_remote_record(&mut rec, trust) {
+            self.metrics.replication_rejected += 1;
+            return Err(e);
+        }
+        // AUD-W1-07: anti-ressurreição — o marcador sobrevive ao delete, a
+        // versão antiga do peer não. Rejeita antes de qualquer adoção.
+        if let Some(mid) = rec.doc.meta.as_ref().map(|m| m.memory_id.clone()) {
+            if self.engine.is_forgotten(&mid)? {
+                self.metrics.replication_rejected += 1;
+                return Ok(MergeVerdict::Rejected);
+            }
+        }
         let policy = MergePolicy::for_layer(rec.doc.layer);
         if !policy.accepts_remote() {
             self.metrics.replication_rejected += 1;
@@ -6553,6 +7057,8 @@ impl Sgdb {
         let meta = self.engine.meta(&sk)?;
         let existed = self.engine.delete(&sk)?;
         if existed {
+            // v1.7.0: atencao e side-table — morre com a memoria (sem orfa).
+            let _ = self.engine.delete_side_key(b"sys/attention/", &sk);
             let tick = self.engine.bump_local_tick();
             let (mid, vid) = meta.map(|m| (m.memory_id, m.version_id)).unwrap_or_default();
             self.engine.put_delete_tombstone(&sk, tick, &mid, &vid)?;
@@ -6569,7 +7075,10 @@ impl Sgdb {
     /// Só age quando os órfãos ≥ `threshold` (`0` = sempre). Retorna quantos
     /// removeu. Idempotente; `Sgdb::delete` chama com o default.
     pub fn reclaim_bq_orphans(&mut self, threshold: usize) -> usize {
-        self.engine.reclaim_bq_orphans(threshold)
+        let n = self.engine.reclaim_bq_orphans(threshold);
+        // AUD-W2-08: só conta o reclaim EFETIVO (0 = abaixo do limiar).
+        self.metrics.bq_orphans_reclaimed += n as u64;
+        n
     }
 
     // ── L6 associative memory (v0.8, roadmap Phase 12) ────────────────────
@@ -6810,6 +7319,7 @@ impl Sgdb {
                         SgdbError::Corrupt => "storage corrupt",
                         SgdbError::Storage(m) => m,
                         SgdbError::Invalid(m) => m,
+                        SgdbError::AlreadyLocked => "database locked by another process",
                     },
                 });
                 return issues;
@@ -6848,7 +7358,11 @@ impl Sgdb {
                 Err(_) => false, // já flaggado em 1 — não conta
             }
         }).count();
-        if self.engine.bq_len() != bq_doc_count {
+        // AUD-W1-08: `bq_len()` inclui ids mortos (orfaos de delete/overwrite
+        // ate a recompacção) — comparar o total com os docs vivos acusava
+        // drift para sempre, em ambos os sentidos. O invariante honesto e
+        // "ids que apontam para um doc vivo == docs que carregam vetor".
+        if self.engine.bq_live_count() != bq_doc_count {
             issues.push(ValidateIssue {
                 key: "md/L4/L5/".into(),
                 message: "BQ index count != L4+L5 embedding doc count",
@@ -6863,6 +7377,7 @@ impl Sgdb {
             "sys/validity/",
             "sys/meta/",
             "sys/ttl/",
+            "sys/attention/",
             "sys/event/",
         ] {
             if let Ok(rows) = self.engine.scan_prefix_storage(prefix.as_bytes()) {
@@ -6963,8 +7478,14 @@ impl Sgdb {
         issues
     }
 
+    /// Entradas TOTAIS do BQ (inclui ids mortos ate `reclaim_bq_orphans`).
     pub fn bq_len(&self) -> usize {
         self.engine.bq_len()
+    }
+
+    /// Ids do BQ mapeados a um doc vivo (a contagem que `validate` usa).
+    pub fn bq_live_count(&self) -> usize {
+        self.engine.bq_live_count()
     }
 
     /// Acesso somente-leitura ao índice BQ (para `MihIndex::build`, estudo ou
@@ -7061,6 +7582,43 @@ pub struct HygieneReport {
     /// Grupos (≥2 keys) com MESMA assinatura de texto (tokens BM25) e
     /// mesmas entities — duplicatas de lote re-executado.
     pub duplicate_texts: Vec<Vec<String>>,
+}
+
+/// AUD-W1-03 — sanitiza um record remoto ANTES de qualquer escrita.
+///
+/// O caminho antigo aplicava o MDR1 como veio: `authority = 255` (HITL)
+/// forjada por um peer, payload/escopo/model_id gigantes, `parent_ids` sem
+/// teto e `key` com `#`/controle. Tudo isso agora falha com `Invalid`
+/// acionavel — o storage so recebe records que passaram pelos limites do
+/// proprio crate.
+fn sanitize_remote_record(
+    rec: &mut MemoryRecord,
+    trust: crate::trust::Trust,
+) -> Result<(), SgdbError> {
+    use crate::trust::Trust;
+    validate_written(&rec.doc.key)?;
+    if rec.doc.payload.len() > crate::limits::MAX_VLEN {
+        return Err(SgdbError::Invalid("remote payload above MAX_VLEN"));
+    }
+    if let Some(m) = &mut rec.doc.meta {
+        // Janela de ancestralidade do wire MDM1: um import nao pode reabrir a
+        // amplificacao O(turnos^2) nem falhar no `try_encode` logo depois.
+        crate::engine::trim_parent_ids(m);
+        m.try_encode().map_err(SgdbError::Invalid)?;
+        let hex32 =
+            |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex32(&m.memory_id) || !hex32(&m.version_id) {
+            return Err(SgdbError::Invalid("remote meta ids must be 32 hex"));
+        }
+        // Autoridade HITL (255) e decisao do HOST: um peer verificado nao
+        // promove a propria escrita para aprovada-por-humano.
+        if trust == Trust::VerifiedPeer && !matches!(m.authority, 0 | 1) {
+            return Err(SgdbError::Invalid(
+                "remote authority 255 requires host trust (merge_remote_trusted)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_written(s: &str) -> Result<(), SgdbError> {
@@ -9157,6 +9715,26 @@ mod tests {
         assert!(!db.delete("md/L3/ts/nao-existe").unwrap());
     }
 
+    /// AUD-W1-08 — mutacao que deve falhar: voltar a empilhar ids no
+    /// `index_doc` sem remover o anterior (o BQ fica com 5 ids para 1 doc e
+    /// `validate` acusa drift).
+    #[test]
+    fn validate_is_clean_after_overwrites() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        for i in 0..5u8 {
+            db.put(MemoryDoc::new(
+                MemoryLayer::L4Semantic,
+                "bq/ow/1",
+                vec![i, 1, 2, 3],
+            ))
+            .unwrap();
+        }
+        let issues = db.validate();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(db.bq_live_count(), 1, "um doc vivo = um id no BQ");
+        assert_eq!(db.bq_len(), 1, "overwrite nao deixa id morto");
+    }
+
     #[test]
     fn reclaim_bq_orphans_recompacts_after_delete() {
         // v1.1.3 S4: o BQ é append-only — delete físico deixa o id no flat
@@ -9235,6 +9813,56 @@ mod tests {
             let hits = db.recall(&[1.0, -1.0, 1.0, -1.0], 10).unwrap();
             assert!(hits.iter().all(|h| !h.key.contains("/k1")));
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn compact_through_engine_shrinks_file_storage() {
+        // Fix pós-1.6.0: `Engine` guarda `Box<dyn Storage>` e `Sgdb::compact()` chegava
+        // ao trait object, cujo impl de `Box` não encaminhava `compact` — caía
+        // no default no-op e `curate op=compact` não reescrevia nada. Prova
+        // observável: overwrites + deletes inflam o append-log, e o arquivo SÓ
+        // encolhe se a compactação chegar de fato ao FileStorage.
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sgdb_compact.db");
+        let _ = std::fs::remove_file(&path);
+        let emb = [1.0f32, -1.0, 1.0, -1.0];
+        {
+            let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
+            // overwrites: cada versão fica no log; a anterior vira morta
+            for _ in 0..8 {
+                db.remember_semantic("viva", "texto vivo", &emb).unwrap();
+            }
+            // deletes: tombstones também só saem na compactação
+            for i in 0..40 {
+                let morta = format!("morta{i:02}");
+                db.remember_semantic(&morta, &format!("texto morto {i}"), &emb)
+                    .unwrap();
+            }
+            for i in 0..40 {
+                assert!(db.delete(&format!("md/L4/morta{i:02}")).unwrap());
+            }
+            let before = std::fs::metadata(&path).unwrap().len();
+            db.compact().unwrap();
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                after < before,
+                "Sgdb::compact não chegou ao FileStorage: {before} -> {after}"
+            );
+            // pós-rename: índice e mapa continuam íntegros
+            let hits = db.recall(&emb, 10).unwrap();
+            assert_eq!(hits.len(), 1, "só a memória viva deveria sobrar: {hits:?}");
+            assert!(hits[0].key.ends_with("/viva"));
+        }
+        // reopen: o live set sobreviveu ao rewrite; nenhum tombstone ressuscitou
+        let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
+        assert!(db.get(MemoryLayer::L4Semantic, "viva").unwrap().is_some());
+        assert!(db.get(MemoryLayer::L4Semantic, "morta0").unwrap().is_none());
+        let hits = db.recall(&emb, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].key.ends_with("/viva"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -9825,24 +10453,24 @@ mod tests {
                 MemoryState::Active,
                 None,
             );
-            assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Rejected);
+            assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Rejected);
             assert!(db.get(layer, "k").unwrap().is_none(), "{layer:?} não deve importar");
         }
         // L4 sem local → Applied
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
         doc.clock.tick(1);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Applied);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         // duplicata (mesmo conteúdo causal + mesmo side-metadata) → Duplicate
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
         doc.clock.tick(1);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Duplicate);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Duplicate);
         // CONCORRENTE (outro nó) → Conflict, local preservado, nada sobrescrito
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![9, 9, 9, 9]);
         doc.clock.tick(2);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Conflict);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Conflict);
         let cur = db.get(MemoryLayer::L4Semantic, "k").unwrap().unwrap();
         assert_eq!(cur.payload, vec![1, 2, 3, 4], "conflito nunca sobrescreve o local");
         // Stale: remoto causalmente mais antigo (relógio vazio) → sem regressão
@@ -9851,14 +10479,14 @@ mod tests {
             MemoryState::Active,
             None,
         );
-        assert_eq!(db.merge_remote(stale).unwrap(), MergeVerdict::Stale);
+        assert_eq!(db.merge_remote_trusted(stale).unwrap(), MergeVerdict::Stale);
         // remoto causalmente DOMINANTE → Applied; identidade do slot preservada
         let id_before = db.memory_id("md/L4/k").unwrap().unwrap();
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![5, 5, 5, 5]);
         doc.clock.tick(1);
         doc.clock.tick(1); // (1,2) domina o local (1,1)
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Applied);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         assert_eq!(
             db.memory_id("md/L4/k").unwrap().unwrap(),
             id_before,
@@ -9875,7 +10503,7 @@ mod tests {
         doc.clock.tick(1); // (1,3) domina o (1,2) local
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
         assert_eq!(
-            db.merge_remote(rec).unwrap(),
+            db.merge_remote_trusted(rec).unwrap(),
             MergeVerdict::RejectedByAuthority,
             "decisão HITL não é antecipada por peer learned"
         );
@@ -10103,8 +10731,8 @@ mod tests {
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/theme").unwrap().unwrap();
         // A recebe B e B recebe A → AMBOS veem Conflict
-        let v_a = a.merge_remote(rec_b).unwrap();
-        let v_b = b.merge_remote(rec_a).unwrap();
+        let v_a = a.merge_remote_trusted(rec_b).unwrap();
+        let v_b = b.merge_remote_trusted(rec_a).unwrap();
         use crate::crdt::MergeVerdict;
         assert_eq!(v_a, MergeVerdict::Conflict);
         assert_eq!(v_b, MergeVerdict::Conflict);
@@ -10119,7 +10747,7 @@ mod tests {
         assert_eq!(b.conflicts().len(), 1, "B também preserva (id igual)");
         // re-entrega (duplicata causal) NÃO duplica o conflito
         let rec_b2 = b.export_record("md/L4/theme").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b2).unwrap();
+        let _ = a.merge_remote_trusted(rec_b2).unwrap();
         assert_eq!(a.conflicts().len(), 1);
         // nem o local nem o remoto foram sobrescritos silenciosamente
         assert_eq!(a.version_of("md/L4/theme").unwrap().unwrap(), a_vid);
@@ -10138,7 +10766,7 @@ mod tests {
         let a_vid = a.version_of("md/L4/theme").unwrap().unwrap();
         let b_vid = b.version_of("md/L4/theme").unwrap().unwrap();
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
-        assert_eq!(a.merge_remote(rec_b).unwrap(), crate::crdt::MergeVerdict::Conflict);
+        assert_eq!(a.merge_remote_trusted(rec_b).unwrap(), crate::crdt::MergeVerdict::Conflict);
         let cid = a.conflicts()[0].conflict_id.clone();
         // vencedor inválido → Err, nada muda (conflito ainda Open)
         assert!(a.resolve_conflict(&cid, "vid-inexistente").is_err());
@@ -10166,7 +10794,7 @@ mod tests {
         let mut b = Sgdb::open_with_node_id(2, InMemory::new()).unwrap();
         a.remember_semantic("k", "a", &[1.0, -1.0, 1.0, -1.0]).unwrap();
         b.remember_semantic("k", "b", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        let _ = a.merge_remote(b.export_record("md/L4/k").unwrap().unwrap()).unwrap();
+        let _ = a.merge_remote_trusted(b.export_record("md/L4/k").unwrap().unwrap()).unwrap();
         let cid = a.conflicts()[0].conflict_id.clone();
         a.dismiss_conflict(&cid).unwrap();
         assert!(a.conflicts().is_empty());
@@ -11109,8 +11737,8 @@ mod tests {
             .unwrap();
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/theme").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b).unwrap();
-        let _ = b.merge_remote(rec_a).unwrap();
+        let _ = a.merge_remote_trusted(rec_b).unwrap();
+        let _ = b.merge_remote_trusted(rec_a).unwrap();
         assert_eq!(a.health().open_conflicts, 1);
     }
 
@@ -12418,8 +13046,8 @@ mod tests {
     /// O ciclo completo: persist snapshot → open_with_snapshot monta SEM
     /// rebuild (`index_rebuilds == 0`) e o fingerprint do mount é IDÊNTICO ao
     /// da sessão que gravou (invariante que o snapshot tem de preservar).
-    /// Nota honesta V1: o BQ não carrega bitvecs — o pool semântico fica
-    /// vazio (assertion explícita abaixo).
+    /// O BQ CARREGA os bitvecs no snapshot (`bq_entries`) — as assertions
+    /// abaixo provam o pool semântico completo no mount, sem rebuild.
     #[cfg(feature = "file-storage")]
     #[test]
     fn idx1_fast_mount_rebuilds_fingerprint_and_falls_back() {
@@ -12480,6 +13108,7 @@ mod tests {
         // corpus_sums com vetores VAZIOS fazia o validate acusar drift
         // fantasma. Regressão: mount → validate sem issue de corpus_sums.
         db2.rebuild_indices().unwrap(); // garante pool semântico antes de medir
+        drop(db2); // AUD-W2-04: um writer por path
         let mut db3 =
             Sgdb::open_with_snapshot(1, crate::FileStorage::open(&path).unwrap()).unwrap();
         let issues = db3.validate();
@@ -13958,5 +14587,187 @@ mod changes_since_tests {
             1,
             "tombstone duplicado: {:?}", once.changes
         );
+    }
+
+    /// v1.7.0: a cadeia de resolucao cobre L4/L5 (medido: L3 custava >5%).
+    fn sem_write(db: &mut Sgdb, key: &str, text: &str) -> RememberOutcome {
+        let emb = crate::demo_embed(text);
+        db.remember_semantic_with(key, text, &emb, l3_opts()).unwrap()
+    }
+
+    fn l3_opts() -> RememberOptions<'static> {
+        RememberOptions {
+            scope: None,
+            entities: &[],
+            content_type: None,
+            scope_dims: None,
+            model_id: None,
+            index_key: false,
+        }
+    }
+
+    #[test]
+    fn v170_resolution_chain_appends_per_version() {
+        // Antes (<=1.6.x): storage_key sem tick + produtor "so se ausente" =
+        // no maximo UM record. Agora: um por overwrite real de L3-L5.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let first = sem_write(&mut db, "k", "v1");
+        let chain_key = first.storage_key.clone();
+        assert!(
+            db.resolution_chain(&chain_key).unwrap().1.is_empty(),
+            "1a escrita nao e resolucao"
+        );
+        let _second = sem_write(&mut db, "k", "v2");
+        let (latest, chain) = db.resolution_chain(&chain_key).unwrap();
+        assert_eq!(chain.len(), 1, "overwrite de L4 deve registrar 1 resolucao: {chain:?}");
+        assert_eq!(latest, chain[0].tick);
+        assert_eq!(chain[0].lost_votes, 1);
+        assert!(chain[0].reason.contains("supersedes"), "reason: {}", chain[0].reason);
+        // append-only: outra versao nao sobrescreve o record anterior
+        let _third = sem_write(&mut db, "k", "v3");
+        let (latest3, chain3) = db.resolution_chain(&chain_key).unwrap();
+        assert_eq!(chain3.len(), 2, "cadeia deve crescer: {chain3:?}");
+        assert!(latest3 > latest);
+        assert!(chain3[0].tick < chain3[1].tick);
+        // version_id inclui o tick: toda reescrita de L4/L5 e um evento de
+        // resolucao (a cadeia registra o overwrite, nao "conteudo diferente")
+        let _again = sem_write(&mut db, "k", "v3");
+        assert_eq!(db.resolution_chain(&chain_key).unwrap().1.len(), 3);
+        // L0-L3 ficam fora da cadeia (medido: >5% no write; ver BENCHMARKS)
+        db.remember_exchange("oi", "ola").unwrap();
+        let feed = db.changes_since_with(0, 10_000, true).unwrap();
+        assert!(
+            !feed.resolutions.iter().any(|r| r.key.contains("/L2/")),
+            "resolucao nao deve cobrir L0-L3"
+        );
+    }
+
+    #[test]
+    fn v170_changes_since_with_resolution_is_opt_in_and_shares_cursor() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let out = sem_write(&mut db, "k", "v1");
+        let mid = db.meta(&out.storage_key).unwrap().unwrap().memory_id.clone();
+        let _ = sem_write(&mut db, "k", "v2");
+
+        let plain = db.changes_since(0, 1000).unwrap();
+        assert!(plain.resolutions.is_empty(), "default nao pode trazer resolucoes");
+        let with = db.changes_since_with(0, 1000, true).unwrap();
+        assert_eq!(plain.changes, with.changes, "stream de docs deve ser identico");
+        assert_eq!(plain.next_cursor, with.next_cursor);
+        assert_eq!(with.resolutions.len(), 1, "{:?}", with.resolutions);
+        let r = &with.resolutions[0];
+        assert_eq!(r.memory_id, mid);
+        assert_eq!(r.key, out.storage_key, "key deve ser a storage key da memoria");
+        assert_eq!(r.latest_tick, r.tick);
+        assert_eq!(r.lost_votes, 1);
+
+        // retomar do cursor nao repete a resolucao
+        let again = db.changes_since_with(with.next_cursor, 1000, true).unwrap();
+        assert!(again.resolutions.is_empty(), "cursor repetiu resolucao: {:?}", again.resolutions);
+
+        // paginacao por tick: nenhum tick sai em duas paginas e o cursor cobre ambos
+        let mut cursor = 0u64;
+        // Um tick e' ATÔMICO: a pagina pode entregar o grupo inteiro mesmo com
+        // limit=1 (o cursor e' o tick). O invariante e' nao repetir ITEM.
+        let mut seen_ticks: Vec<(u64, String)> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = db.changes_since_with(cursor, 1, true).unwrap();
+            for c in &page.changes {
+                let item = (c.tick, c.key.clone());
+                if seen_ticks.contains(&item) {
+                    panic!("item repetido entre paginas: {item:?}");
+                }
+                seen_ticks.push(item);
+            }
+            for r in &page.resolutions {
+                assert!(r.tick > cursor, "resolucao antes do cursor: {r:?}");
+            }
+            pages += 1;
+            if !page.more {
+                break;
+            }
+            assert!(page.next_cursor > cursor, "cursor nao avancou");
+            cursor = page.next_cursor;
+            assert!(pages < 50, "paginacao nao termina");
+        }
+        let full = db.changes_since_with(0, 1000, true).unwrap();
+        assert_eq!(seen_ticks.len(), full.changes.len());
+    }
+
+    #[test]
+    fn v170_attention_lifecycle_and_validation() {
+        use crate::attention::{AttentionClass, AttentionState};
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let out = db.remember_text_with("k", "patch subiu?", l3_opts()).unwrap();
+        let key = out.storage_key.clone();
+
+        // sem registro = sem marcacao (nao inventa estado)
+        assert!(db.attention_of(&key).unwrap().is_none());
+
+        let rec = db.set_attention(&key, AttentionClass::Verify, 1_000, "checar deploy").unwrap();
+        assert_eq!(rec.due_at, 1_000);
+        assert!(rec.set_tick > 0);
+
+        let open = db.list_attention(500, None, false, 20).unwrap();
+        assert_eq!(open.counts.verify, 1);
+        assert_eq!(open.counts.overdue, 0);
+        assert_eq!(open.items.len(), 1);
+        assert_eq!(open.items[0].record.state_at(500), AttentionState::Open);
+
+        let overdue = db.list_attention(1_000, None, false, 20).unwrap();
+        assert_eq!(overdue.counts.overdue, 1);
+        assert_eq!(overdue.items[0].record.state_at(1_000), AttentionState::Overdue);
+        // filtro por classe
+        assert_eq!(db.list_attention(1_000, Some(AttentionClass::Urgent), false, 20).unwrap().items.len(), 0);
+
+        // ack fecha e e idempotente; a listagem default exclui fechadas
+        let acked = db.ack_attention(&key, 2_000).unwrap();
+        assert_eq!(acked.ack_tick, 2_000);
+        let again = db.ack_attention(&key, 3_000).unwrap();
+        assert_eq!(again.ack_tick, 2_000, "ack nao pode reescrever o tick");
+        assert_eq!(db.list_attention(9_999, None, false, 20).unwrap().items.len(), 0);
+        let with_ack = db.list_attention(9_999, None, true, 20).unwrap();
+        assert_eq!(with_ack.items.len(), 1);
+        assert_eq!(with_ack.items[0].record.state_at(9_999), AttentionState::Acknowledged);
+
+        // key inexistente e reason longa sao erro acionavel
+        assert!(db.set_attention("md/L3/nope", AttentionClass::Watch, 0, "").is_err());
+        assert!(db.set_attention(&key, AttentionClass::Watch, 0, &"x".repeat(513)).is_err());
+        assert!(db.ack_attention("md/L3/nope", 1).is_err());
+
+        // delete limpa a side-table (sem orfa)
+        assert!(db.delete(&key).unwrap());
+        assert!(db.attention_of(&key).unwrap().is_none());
+        assert_eq!(db.list_attention(1, None, true, 20).unwrap().items.len(), 0);
+        let issues = db.validate();
+        let attn: Vec<_> = issues
+            .iter()
+            .filter(|i| format!("{i:?}").contains("sys/attention/"))
+            .collect();
+        assert!(attn.is_empty(), "atencao orfa apos delete: {attn:?}");
+    }
+
+    #[test]
+    fn v170_attention_does_not_touch_recall() {
+        // Foco != relevancia: marcar atencao NAO muda a ordem nem o conjunto.
+        use crate::attention::AttentionClass;
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let a = db.remember_text_with("a", "gato dorme", l3_opts()).unwrap();
+        let _b = db.remember_text_with("b", "gato corre", l3_opts()).unwrap();
+        let before: Vec<String> = db
+            .recall_lexical("gato", 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        db.set_attention(&a.storage_key, AttentionClass::Critical, 0, "bloqueia").unwrap();
+        let after: Vec<String> = db
+            .recall_lexical("gato", 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        assert_eq!(before, after);
     }
 }

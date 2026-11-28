@@ -300,8 +300,8 @@ mod tests {
         let _vid_b = b.version_of("md/L4/k").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/k").unwrap().unwrap();
         let rec_b = b.export_record("md/L4/k").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b).unwrap();
-        let _ = b.merge_remote(rec_a).unwrap();
+        let _ = a.merge_remote_trusted(rec_b).unwrap();
+        let _ = b.merge_remote_trusted(rec_a).unwrap();
         let conflict = a.conflicts().remove(0);
         (a, b, conflict)
     }
@@ -330,8 +330,8 @@ mod tests {
         b.set_confidence("md/L4/k", 0.9).unwrap();
         let rec_a = a.export_record("md/L4/k").unwrap().unwrap();
         let rec_b = b.export_record("md/L4/k").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b).unwrap();
-        let _ = b.merge_remote(rec_a).unwrap();
+        let _ = a.merge_remote_trusted(rec_b).unwrap();
+        let _ = b.merge_remote_trusted(rec_a).unwrap();
         let conflict = a.conflicts().remove(0);
         let policy = HeuristicArbitration::default();
         let decision = policy.evaluate(&conflict, &mut a).unwrap();

@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.5.11 (agentic MCP contract 1.5.11, hot test 229/0):** Vocabulário ÚNICO
+**Shipped crate is 1.7.2 (agentic MCP contract 1.7.2):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **223/0**. Lib tests **457 / 473 / 387** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **505 / 521 / 422** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,42 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Release 1.7.2 — Onda 3 da auditoria: BM25 real, auditoria ancorada, ANN recusado (2026-11-28)
+
+Onda 3 de `docs/AUDIT-1.7.1.md` (W3-01…W3-07), sem bump de formato de wire.
+Contrato MCP **1.7.2** (superfície visível: `curate op=audit_verify` ganhou
+`expected_head` e devolve dois campos). Matriz: lib **505**, p2p **521**, no_std
+**422**, multi_agent **21**, hot test **236/0**.
+
+- **W3-01 — lexical virou Okapi BM25** (`src/lexical.rs`): `k1=1.2`, `b=0.75`,
+  IDF Lucene `ln(1+(N−df+0.5)/(df+0.5))`, `avgdl` incremental; `search` e
+  `search_fast` delegam ao MESMO `accumulate` (a regra duplicada divergia). É a
+  única mudança de RANKING da linha 1.7 e está no CHANGELOG: todo termo casado
+  pontua (sem stopwords) e doc longo perde prioridade. Golden de ranking
+  atualizado de propósito; Block-Max WAND não entrou.
+- **W3-02 — ANN com re-ranking: NEGADO com medição.** `examples/bench_ann_rerank.rs`
+  (10k×256, 50 queries, k=10): `recall_oversampled` satura em **40%** mesmo com
+  128× de orçamento, enquanto o mesmo pool montado à mão chega a 100% com 2,5× do
+  ADC-lite; RaBitQ+rerank 0% (estimador anti-correlacionado); IVF-Flat acerta a
+  1,4 s/query. O gargalo é o POOL, não o rerank — nada ligado por default.
+- **W3-03 — auditoria: verificação fechada, HMAC deferido.** `tail_truncated`/
+  `anchor_ok`, `sys/audit/head` (seq+hash do último elo, 16 B LE) gravado em todo
+  append, `audit_verify_anchored`; `tests/audit_chain.rs` 3/3 no release gate.
+  HMAC/chave do host e algoritmo por chain ficam para 1.8 (contrato novo).
+- **W3-05 — crash harness permanente**: `tests/fault_injection.rs` (`CrashStorage`
+  + 6 testes) no `release-gate.sh`.
+- **W3-06/W3-07 — prosa e dívida menor**: `open_with_snapshot` diz o que viaja
+  (o BQ **viaja**), `docs/MCP.md`/README apontam `FileStorage::open|compact` e o
+  lock `<db>.lock`; `collect_clock_range` único; `bq_live` deixa de ser
+  lido-e-descartado (mount valida e cai no rebuild); mojibake de
+  `mcp_server.rs`/`mcp_client.rs` corrigido.
+- **W3-04 — negado**: Miri/ASan/fuzz/coverage sem toolchain no host; step de CI
+  não executado é gate falso (v1.4.5). `cargo fmt --check` segue fora do gate
+  (árvore precisa de um commit isolado de `fmt`).
+- **Lição nova**: fixture de hot test com palavra do corpus não é "query vazia" —
+  `consulta-que-nao-existe-xyz-123` casava o `nao` de um doc semeado e só passava
+  por acidente de ordem. Fixture de vazio tem de usar token inexistente.
 
 ## Release 1.5.6 — o que o uso real apontou (2026-11-10)
 
@@ -1157,9 +1193,9 @@ Apache-2.0**. OS interop via byte-identical NMD1 and TKLV formats.
    rustdoc + goldens + wire_fuzz + target no_std + conectores + host crates +
    hot test, imprime o resumo de **todas** as quebras (não para na primeira) e
    sai != 0 se qualquer uma falhar. `SKIP_HOT=1` pula o hot test (o lento).
-   Matriz atual: **448** default, **464** `--features p2p`, **378**
+   Matriz atual: **478** default, **494** `--features p2p`, **406**
    `--no-default-features`, **21** integração, **4** goldens, hot test
-   **223/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
+   **230/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
    repo não é rustfmt-clean).
    *Por que um script e não "lembre-se de rodar": na 1.4.5, três gates do CI
    estavam vermelhos e nenhum tinha rodado (job `--shuffle` quebrado,
@@ -1202,7 +1238,7 @@ let facts = db.scan_prefix("md/L3/")?;                 // ART prefix scan
 ```bash
 cargo run --release --example bench        # benchmarks (ART/BQ/recall vs FP32)
 cargo run --release --example mcp_server   # MCP server for AI agents
-cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (223/0)
+cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (230/0)
 cargo run --release --example agent_protocol  # DECISION PROTOCOL (itens 2–6 + P1–P6): como o agente USA o DB
 cargo run --release --example two_ai_protocol # PROTOCOLO MÁQUINA→MÁQUINA (v1.1.6 itens 1–5): IA-A grava datum declarado, IA-B lê tipado
 cargo run --release --example memory_arena_eval # MEMORY-ARENA EVAL (P7): utilidade da memória em tarefas interdependentes
@@ -1227,9 +1263,9 @@ hash, not a semantic model). Restart opencode after changing the config.
 ## Running tests
 
 ```bash
-cargo test                                 # 448+2 tests (InMemory/FileStorage/TickvFile)
-cargo test --features p2p                  # 464 (includes CRDT sync + mesh harness)
-cargo test --no-default-features           # 378+2 (no_std core, host test harness)
+cargo test                                 # 478+2 tests (InMemory/FileStorage/TickvFile)
+cargo test --features p2p                  # 494 (includes CRDT sync + mesh harness)
+cargo test --no-default-features           # 396+2 (no_std core, host test harness)
 cargo check --no-default-features --target x86_64-unknown-none   # no_std gate
 cargo clippy --all-targets --all-features -- -D warnings          # lint gate (P0-5)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                   # doc gate (P0-6/P0-10)
@@ -1599,12 +1635,13 @@ contrato de storage ficou registrado como pendencia.
 - **Matriz e medicao, nao prosa.** `docs/generated/gate-matrix.json` registra
   crate/contrato e as contagens; `gate-all.sh check` falha se a medicao divergir.
 
-## Auditoria tríade 1.6.0 → 1.6.1 — lições da auditoria completa (2026-11-28)
+## Auditoria tríade — lições da auditoria completa (2026-11-28)
 
 Auditoria full-repo (arquitetura/bug hunt/simplificação, modo somente-leitura
-na fase 1, implementação em 3 ondas na fase 2). Sete achados críticos/altos
-consertados, cada um com teste que MORRE sem o fix (mutação rodada). O que a
-sessão ensinou de novo:
+na fase 1, implementação em 3 ondas na fase 2 — os fixes foram PORTADOS sobre
+a linha 1.7.x no merge com o remote, que implementou o mesmo plano
+independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
+(mutação rodada). O que a sessão ensinou de novo:
 
 - **`impl Storage for Box<dyn Storage>` exige forwarding de TODO método novo
   do trait.** `compact` (1.6.0) e `put_many` (MG4) não foram encaminhados: a
@@ -1662,3 +1699,93 @@ sessão ensinou de novo:
   bytes .NET, não via strings de console). `examples/mcp_client.rs` está
   double-encoded no disco — âncoras de edição devem usar os bytes como
   estão (e um cleanup de encoding é pendência estética).
+
+## Fix 1.6.1 — drift de numeros vivos no cabecalho (2026-11-27)
+
+O cabecalho deste arquivo ainda anunciava `Shipped crate is 1.5.11` (contrato
+1.5.11, hot test 229/0) e, na mesma regiao, `Hot test 223/0` + `Lib tests 457 /
+473 / 387` — tres numeros diferentes para o mesmo gate — enquanto `Cargo.toml`,
+`MCP_CONTRACT_VERSION`, `contract.json` e a matriz ja estavam em **1.6.1**
+(lib 467 / p2p 483 / no_std 396, hot test 230/0). A regra 7 (`Matriz e medicao,
+nao prosa`) e o `## Running tests` tambem carregavam a matriz antiga
+(448 / 464 / 378).
+
+- **Por que passou:** `scripts/docs-version-gate.sh` NAO cobre `AGENTS.md`
+  (lista README, `docs/api.md`, `implementation-status.md`,
+  `architecture/README.md`, `codemap.md`, `src/codemap.md`,
+  `examples/codemap.md`) e procura a versao ANTERIOR, nao contagens. Prosa com
+  numero nao e checada por gate nenhum; `gate-matrix.json` e medicao, o texto
+  ao redor nao.
+- **Regra ao fechar release:** alem do `grep` da versao anterior, `grep` pelos
+  NUMEROS antigos (lib/p2p/no_std, hot test, contagem de tools/aliases) e
+  comparar com `docs/generated/gate-matrix.json` + `Cargo.toml`. Numero vivo
+  que diverge da matriz e drift, mesmo quando a versao esta certa.
+- **Cuidado com o histórico:** as mesmas cifras aparecem em secoes de release
+  passadas (snapshot "Estado verificado nesta sessao", matrizes por release) e
+  DEVEM ficar. Julgar por contexto (cabecalho, regra de verification, bloco de
+  comandos = vivo; "## Release ..." / "## Sessao ..." = historico), nunca
+  substituir em massa.
+
+Nao muda codigo nem formato: so prosa. `docs-version-gate.sh` verde e
+`git diff --check` limpo depois da correcao.
+## Release 1.7.0 — resolucao real + foco/atencao EXPERIMENTAL + performance (2026-11-27)
+
+- Cadeia de resolucao: `sys/resolution/<memory_id>/<tick:016x>`, produtor no
+  `put_inner` para **L4/L5** (L0-L3 fora por medicao >5%; ver
+  `docs/BENCHMARKS.md`), `changes_since_with(since, limit, include_resolution)`,
+  `ChangePage.resolutions[]` (default vazio; `ChangeEntry` intacto).
+- Atencao **EXPERIMENTAL** (`src/attention.rs`, `ATN1`): `set/ack/attention_of/
+  list_attention`, `delete`/`forget_purge` limpam a side-table, `validate`
+  varre orfas, `explain` ecoa, `session.next_actions` sugere `op=attention`.
+  **`recall` NAO ordena por atencao** (teste pina). Contrato/rubrica:
+  `docs/attention-experimental.md`; instrumento: `examples/attention_eval.rs`.
+- Performance: `scan_prefix_visit` (P1), rebuild com um `entries()` (P2),
+  lexical com reverso (P3), BQ `top_k_pair` (P4). Bench:
+  `cargo run --release --example bench_hotpaths` (`BENCH_N=...`).
+- Gate da release: rodar `bash scripts/gen-mcp-surface.sh gen` e
+  `bash scripts/gate-all.sh gen|check`; a matriz em `docs/generated/` e' a
+  fonte dos numeros citados em prosa.
+
+## Release 1.6.2 — `compact` honesto no TickvFile + drift de docs (2026-11-27)
+
+Release de correcao que fecha a linha 1.6.x como estavel. Dois achados de
+codigo e um de prosa:
+
+- **`compact` no `TickvFile` era no-op pelo trait.** O `TickvFile::compact`
+  inerente existia (live set + TKCK + rename atomico), mas o
+  `impl Storage for TickvFile` nao declarava `compact` — o mesmo modo de falha
+  do 1.6.1, agora do lado do BACKEND e nao do `Box`. `Sgdb::compact()` /
+  `curate op=compact` caia no default no-op e o volume TKLV so crescia.
+  Regra: **implementar o metodo inerente nao basta; o `impl Storage` precisa
+  declara-lo**, e o teste tem de passar pelo dispatch do trait
+  (`tickvfile_compact_through_box_shrinks_volume`).
+- **Sucesso so onde ha rewrite.** Novo `Storage::supports_compact()` (default
+  `false`; `true` em `FileStorage`/`TickvFile`, com forward no
+  `Box<dyn Storage>`). `curate op=compact` passou a devolver
+  `structuredContent {compacted, supported, backend}`; backend RAM/append-only
+  puro responde `{compacted:false, supported:false}` — ausencia declarada, nao
+  erro. O default do trait e o que impede a prosa de mentir.
+- **Drift de versao nos docs vivos:** `ROADMAP.md` (cabecalho e bloco v1.6.0
+  `PLANNED`), `docs/PLAN.md` (release line e fase 6 `nsgdb-hook`, prometida
+  para 1.6.0 e nunca entregue), `docs/implementation-status.md` (snapshot
+  1.5.11, matriz 448/464/378/223 e `no_std 364+2`), `docs/architecture/README.md`
+  (v1.5.0) e `docs/api.md` (v1.5.0).
+
+Reconciliacao do bloco v1.6.0 do ROADMAP com o codigo: `ResolutionRecord`
+(TMB2), `Sgdb::resolution_chain` e a validacao de dims em `MemoryDoc::try_encode`
+estao ENTREGUES; seguem abertos a auto-resolution (`Engine::create_resolution_record_if_concurrent`
+existe mas e `#[allow(dead_code)]`, sem call site), `include_resolution` em
+`changes_since` (nao existe) e o adaptive default com `embedding=` (continua
+opt-in).
+
+Estado verificado: crate/contrato **1.6.2**; lib **468/0**, p2p **484/0**,
+no_std **396/0**, multi_agent **21/0**, hot test **230/0**; bare-metal, clippy,
+`gen-mcp-surface.sh check` e `docs-version-gate.sh` limpos; conectores 5/5.
+
+**Licao de EOL (corrige a nota anterior):** `AGENTS.md` e CRLF como o resto do
+repo (1628/1628 linhas), NAO LF; e o repo NAO e uniformemente CRLF — `src/tickv.rs`
+esta em LF enquanto `src/storage.rs` esta em CRLF. Script de edicao deve
+detectar por arquivo/ancora (tentar CRLF e LF, exigir `count == 1`) em vez de
+assumir; e nunca cortar a ancora no meio de uma linha (uma ancora que parava em
+`// Pareado com a realidade do modo` falhou porque a linha continua com
+`: buffered = ...`).

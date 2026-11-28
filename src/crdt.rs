@@ -1509,14 +1509,14 @@ mod tests {
             for c in (known + 1)..=v {
                 for sk in src.db.keys_for_clock(node, c) {
                     if let Ok(Some(rec)) = src.db.export_record(&sk) {
-                        if dst.db.merge_remote(rec)? == MergeVerdict::Applied {
+                        if dst.db.merge_remote_trusted(rec)? == MergeVerdict::Applied {
                             applied += 1;
                         }
                     }
                     let companion = crate::sgdb::companion_key(&sk);
                     if companion != sk {
                         if let Ok(Some(rec)) = src.db.export_record(&companion) {
-                            if dst.db.merge_remote(rec)? == MergeVerdict::Applied {
+                            if dst.db.merge_remote_trusted(rec)? == MergeVerdict::Applied {
                                 applied += 1;
                             }
                         }
@@ -1666,9 +1666,9 @@ mod tests {
         let bytes = a.export_record("md/L4/r1").unwrap().expect("record").encode();
         let mut b = Sgdb::open_with_node_id(2, InMemory::new()).unwrap();
         let rec = a.export_record("md/L4/r1").unwrap().expect("record");
-        assert_eq!(b.merge_remote(rec).unwrap(), MergeVerdict::Applied);
+        assert_eq!(b.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         let rec_again = a.export_record("md/L4/r1").unwrap().expect("record");
-        assert_eq!(b.merge_remote(rec_again).unwrap(), MergeVerdict::Duplicate);
+        assert_eq!(b.merge_remote_trusted(rec_again).unwrap(), MergeVerdict::Duplicate);
         assert_eq!(
             b.export_record("md/L4/r1").unwrap().expect("record").encode(),
             bytes,

@@ -1,4 +1,4 @@
-﻿//! MCP server (roadmap item 5) â€” exposes neural-sgdb to AI agents
+﻿//! MCP server (roadmap item 5) — exposes neural-sgdb to AI agents
 //! (Claude Code, Cursor, OpenCode) via the Model Context Protocol over stdio.
 //!
 //! Run with: `cargo run --release --example mcp_server` and point the MCP
@@ -9,13 +9,13 @@
 //! `NEURAL_SGDB_EMBEDDER=demo`. Pass `embedding=` for cosine / L4.
 //!
 //! Protocolo: JSON-RPC 2.0 sobre stdio, uma mensagem por linha (`\n`), stdout
-//! SÃ“ com mensagens MCP (logs â†’ stderr). Handshake legado `2025-11-25`
-//! (initialize â†’ initialized â†’ tools/list â†’ tools/call), ver spec em
+//! SÓ com mensagens MCP (logs → stderr). Handshake legado `2025-11-25`
+//! (initialize → initialized → tools/list → tools/call), ver spec em
 //! https://modelcontextprotocol.io/specification/2025-11-25/
 
 #![recursion_limit = "256"]
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 
 use neural_sgdb::{
     CommitFact, CommitRunPlan, CommitSupersede, ContentType, DemoEmbedder, Embedder,
@@ -31,11 +31,11 @@ use neural_sgdb::FileStorage;
 use neural_sgdb::InMemory;
 use serde_json::{json, Value};
 
-/// Contador monotÃ´nico para chaves de `remember` (fix #10: mesma chave ms
-/// colide â€” ms*1000 + seq garante unicidade no mesmo milissegundo).
+/// Contador monotônico para chaves de `remember` (fix #10: mesma chave ms
+/// colide — ms*1000 + seq garante unicidade no mesmo milissegundo).
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `NEURAL_SGDB_EMBEDDER=demo` â†’ trigram explÃ­cito (ADR-0008). Unset = nenhum
+/// `NEURAL_SGDB_EMBEDDER=demo` → trigram explícito (ADR-0008). Unset = nenhum
 /// embedder de host: remember sem `embedding=` vai para L3 lexical.
 fn load_embedder() -> Option<Box<dyn Embedder>> {
     match std::env::var("NEURAL_SGDB_EMBEDDER") {
@@ -45,7 +45,7 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
         }
         Ok(other) if !other.is_empty() => {
             eprintln!(
-                "[neural-sgdb] embedder '{other}' ainda nao plugado â€” sem host embedder \
+                "[neural-sgdb] embedder '{other}' ainda nao plugado — sem host embedder \
                  (passe embedding= ou NEURAL_SGDB_EMBEDDER=demo)"
             );
             None
@@ -113,8 +113,8 @@ const VECTOR_ROUTES: &str = "passe `embedding` no payload, ou configure um host 
      NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), examples/embedder_http, ou \
      crates/nsgdb-embed (modelo local, ADR-0008). Sem vetor o default e lexical (mesmas palavras).";
 
-/// ADR-0008: sem `mode` e sem `embedding=` â†’ lexical. semantic/hybrid exigem
-/// vetor do caller ou host embedder explÃ­cito.
+/// ADR-0008: sem `mode` e sem `embedding=` → lexical. semantic/hybrid exigem
+/// vetor do caller ou host embedder explícito.
 fn resolve_retrieval_mode(args: &Value, embedder_label: &str) -> Result<String, String> {
     let caller = has_caller_embedding(args);
     // `demo` conta como fonte de vetor para `mode` explicito (mesmo fraco);
@@ -141,7 +141,7 @@ fn resolve_retrieval_mode(args: &Value, embedder_label: &str) -> Result<String, 
 }
 
 /// Embedding para um texto: usa o fornecido pelo agente (payload) se
-/// presente/validÃ¡vel, senÃ£o o embedder ativo do server.
+/// presente/validável, senão o embedder ativo do server.
 /// Vetor do PROPRIO chamador (payload `embedding`): unico aceito na escrita
 /// operacional (a camada e declarada, entao o vetor tambem e). Parse unico —
 /// `embed_for` usa o mesmo, para o contrato de erro nao divergir entre "vetor
@@ -173,7 +173,7 @@ fn embed_for(host: Option<&dyn Embedder>, text: &str, payload: &Value) -> Result
     match host {
         Some(e) => e.embed(text).map_err(|e| format!("embedding falhou: {e}")),
         None => Err(
-            "ADR-0008: sem `embedding` e sem NEURAL_SGDB_EMBEDDER=demo â€” use mode=lexical \
+            "ADR-0008: sem `embedding` e sem NEURAL_SGDB_EMBEDDER=demo — use mode=lexical \
              ou passe o vetor."
                 .into(),
         ),
@@ -193,6 +193,46 @@ enum RememberOneResult {
 /// v1.2.0 (a): write de UMA memoria a partir de params JSON - a MESMA logica
 /// do handler single, fatorada para o batch (`memories[]`) reusar sem
 /// duplicacao. Devolve o `RememberOutput` + se o path foi semantico.
+/// Relogio do host em ms (o core nunca le o relogio do sistema).
+fn host_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// v1.7.0 (EXPERIMENTAL): aplica `attention*` aos params de `remember`. A
+/// classe vem da CONSEQUENCIA para a proxima acao (nao da importancia do
+/// tema); sem `attention` nao marca nada — e `ttl_ms`/`reason` sem classe sao
+/// erro, nao silencio (anunciado == servido).
+fn apply_attention_from_params(
+    db: &mut Sgdb,
+    params: &Value,
+    out: &neural_sgdb::RememberOutcome,
+) -> Result<(), String> {
+    let Some(class_s) = params["attention"].as_str() else {
+        if params["attention_ttl_ms"].is_number() || params["attention_reason"].is_string() {
+            return Err("attention_ttl_ms/attention_reason exigem attention=<classe>".into());
+        }
+        return Ok(());
+    };
+    let class = neural_sgdb::AttentionClass::from_label(class_s)
+        .ok_or_else(|| format!("attention invalido (critical|urgent|verify|watch): {class_s}"))?;
+    let now = host_now();
+    let due_at = match params["attention_ttl_ms"].as_u64() {
+        Some(0) => 0,
+        Some(t) => now.saturating_add(t),
+        None => match class.default_ttl_ms() {
+            0 => 0,
+            d => now.saturating_add(d),
+        },
+    };
+    let reason = params["attention_reason"].as_str().unwrap_or("");
+    db.set_attention(&out.storage_key, class, due_at, reason)
+        .map_err(mcp_actionable_error)?;
+    Ok(())
+}
+
 fn remember_one(
     db: &mut Sgdb,
     params: &Value,
@@ -309,6 +349,7 @@ fn remember_one(
         let out = db
             .remember_operational(layer, &key, text, emb.as_deref(), opts)
             .map_err(mcp_actionable_error)?;
+        apply_attention_from_params(db, params, &out)?;
         return Ok(RememberOneResult::Written { out: Box::new(out), semantic });
     }
     let semantic = has_caller_embedding(params) || host.is_some();
@@ -324,6 +365,7 @@ fn remember_one(
         }
         return match db.remember_text_if_match(&key, text, expect_version, create_only, opts) {
             Ok(neural_sgdb::ConditionalWrite::Written(out)) => {
+                apply_attention_from_params(db, params, &out)?;
                 Ok(RememberOneResult::Written { out, semantic: false })
             }
             Ok(neural_sgdb::ConditionalWrite::Conflict { current_version }) => {
@@ -338,12 +380,12 @@ fn remember_one(
     } else {
         db.remember_text_with(&key, text, opts)
     };
-    written
-        .map(|out| RememberOneResult::Written { out: Box::new(out), semantic })
-        .map_err(mcp_actionable_error)
+    let out = written.map_err(mcp_actionable_error)?;
+    apply_attention_from_params(db, params, &out)?;
+    Ok(RememberOneResult::Written { out: Box::new(out), semantic })
 }
 
-/// #8 â€” parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
+/// #8 — parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
 fn parse_resource_uri(uri: &str) -> Option<(neural_sgdb::MemoryLayer, String)> {
     let rest = uri.strip_prefix("memory://")?;
     let (layer, key) = rest.split_once('/')?;
@@ -361,9 +403,9 @@ fn parse_resource_uri(uri: &str) -> Option<(neural_sgdb::MemoryLayer, String)> {
     Some((layer, String::from(key)))
 }
 
-/// #8 â€” paginaÃ§Ã£o com cursor opaco (offset). Retorna (pÃ¡gina, nextCursor).
+/// #8 — paginação com cursor opaco (offset). Retorna (página, nextCursor).
 /// `size` vem do JSON-RPC (entrada externa hostil): clampar impede DoS por
-/// alocaÃ§Ã£o gigante; `saturating_add` impede overflow de `off + size`.
+/// alocação gigante; `saturating_add` impede overflow de `off + size`.
 fn paginate<T: Clone>(items: &[T], cursor: Option<&str>, size: usize) -> (Vec<T>, Option<String>) {
     const MAX_PAGE_SIZE: usize = 1000;
     let size = size.min(MAX_PAGE_SIZE);
@@ -374,21 +416,87 @@ fn paginate<T: Clone>(items: &[T], cursor: Option<&str>, size: usize) -> (Vec<T>
     (page, next)
 }
 
+thread_local! {
+    /// AUD-W2-05: pares (campo, valor efetivo) do pedido CORRENTE. `send`
+    /// injeta em `structuredContent` — o cliente vê que o pedido foi aparado.
+    /// Um único ponto de injeção cobre todo handler (inclusive os que montam o
+    /// resultado à mão) sem repetir a lógica 20 vezes.
+    static CLAMP_NOTES: std::cell::RefCell<Vec<(&'static str, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// AUD-W2-05: clampa, NO PEDIDO, os campos que viram tamanho de trabalho.
+///
+/// Reescrever `params.arguments` antes do dispatch significa que TODO handler
+/// (e o core) já vê o valor efetivo — não existe caminho que leia o valor cru.
+/// Devolve quantos campos foram aparados.
+fn clamp_request(msg: &mut Value) -> usize {
+    CLAMP_NOTES.with(|c| c.borrow_mut().clear());
+    let mut n = 0usize;
+    fn clamp_obj(obj: &mut serde_json::Map<String, Value>, n: &mut usize) {
+        for key in ["k", "limit", "pageSize", "max"] {
+            let Some(v) = obj.get_mut(key) else { continue };
+            let Some(x) = v.as_u64() else { continue };
+            if x > MCP_MAX_K as u64 {
+                *v = json!(MCP_MAX_K);
+                CLAMP_NOTES.with(|c| c.borrow_mut().push((key, MCP_MAX_K as u64)));
+                *n += 1;
+            }
+        }
+    }
+    if let Some(params) = msg.get_mut("params").and_then(|p| p.as_object_mut()) {
+        if let Some(args) = params.get_mut("arguments").and_then(|a| a.as_object_mut()) {
+            clamp_obj(args, &mut n);
+        }
+        // `resources/list` pagina por `params.pageSize` (sem `arguments`).
+        clamp_obj(params, &mut n);
+    }
+    n
+}
+
 fn send(msg: &Value) {
+    // AUD-W2-05: o eco do clamp entra no `structuredContent` do resultado.
+    let echo = CLAMP_NOTES.with(|c| !c.borrow().is_empty());
+    let has_structured = msg
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .map(|s| s.is_object())
+        .unwrap_or(false);
+    let owned;
+    let msg = if echo && has_structured {
+        owned = {
+            let mut m = msg.clone();
+            let notes: Vec<(&'static str, u64)> = CLAMP_NOTES.with(|c| c.borrow().clone());
+            if let Some(sc) = m
+                .get_mut("result")
+                .and_then(|r| r.get_mut("structuredContent"))
+                .and_then(|s| s.as_object_mut())
+            {
+                sc.insert("clamped".to_string(), json!(true));
+                for (k, v) in notes {
+                    sc.insert(k.to_string(), json!(v));
+                }
+            }
+            m
+        };
+        &owned
+    } else {
+        msg
+    };
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{}", serde_json::to_string(msg).unwrap());
     let _ = out.flush();
 }
 
-/// ProjeÃ§Ã£o PROSA de um hit (v1.1.6) â€” o consumidor Ã© outra inteligÃªncia
-/// (mÃ¡quina), entÃ£o o sufixo Ã© parseÃ¡vel e TIPADO, nÃ£o sÃ³ prosa, no formato
+/// Projeção PROSA de um hit (v1.1.6) — o consumidor é outra inteligência
+/// (máquina), então o sufixo é parseável e TIPADO, não só prosa, no formato
 /// `- {key} | {text} (d=..) [state=.. imp=.. conf=.. src=.. path=.. type=..
 /// terms=.. rel=.. valid=..]`.
 /// Invariantes preservadas do formato anterior (hot test): prefixo `- {key} | `
-/// (a paginaÃ§Ã£o fatia `split(" | ").next()`) e sufixo que abre em ` [state=`
+/// (a paginação fatia `split(" | ").next()`) e sufixo que abre em ` [state=`
 /// (assert `txt.contains("[state=")`).
-/// Datum nÃ£o-prosa (Embedding/Binary): `text` vazio no core â€” o consumidor
-/// vÃª `type=Embedding(256)` e sabe que o datum Ã© o payload binÃ¡rio do doc,
+/// Datum não-prosa (Embedding/Binary): `text` vazio no core — o consumidor
+/// vê `type=Embedding(256)` e sabe que o datum é o payload binário do doc,
 /// nunca prosa lossy.
 fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     let mut tags = Vec::new();
@@ -434,8 +542,8 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     format!("- {} | {} (d={:.3}) [{}]", h.key, h.text, h.dist, tags.join(" "))
 }
 
-/// Strings ESTÃVEIS (machine-parseable) para o `format=json` â€” o consumidor
-/// casa por valor, nÃ£o por `Debug` (que pode mudar entre versÃµes).
+/// Strings ESTÁVEIS (machine-parseable) para o `format=json` — o consumidor
+/// casa por valor, não por `Debug` (que pode mudar entre versões).
 fn content_type_json(ct: ContentType) -> Value {
     match ct {
         ContentType::Text => json!({"type": "text"}),
@@ -446,10 +554,10 @@ fn content_type_json(ct: ContentType) -> Value {
     }
 }
 
-/// Hit estruturado (v1.1.6+) â€” o retorno primÃ¡rio para consumo mÃ¡quinaâ†’
-/// mÃ¡quina: o consumidor parseia JSON e vÃª o datum (`type`), o caminho
-/// (`path`), o grounding (`matched_terms`) e a proveniÃªncia, sem depender
-/// da projeÃ§Ã£o prosa.
+/// Hit estruturado (v1.1.6+) — o retorno primário para consumo máquina→
+/// máquina: o consumidor parseia JSON e vê o datum (`type`), o caminho
+/// (`path`), o grounding (`matched_terms`) e a proveniência, sem depender
+/// da projeção prosa.
 /// v1.4.4 (Lote D): projecao CAUSAL de um page de hits - `path=causal` +
 /// `ancestry` (a linha de versao que produziu o hit, via `Sgdb::lineage`).
 ///
@@ -532,7 +640,7 @@ fn hit_json(h: &neural_sgdb::Hit) -> Value {
     let ct = content_type_json(h.content_type);
     obj["type"] = ct["type"].clone();
     obj["dim"] = ct.get("dim").cloned().unwrap_or(Value::Null);
-    // item 3 â€” datum real do primÃ¡rio (Embedding(dim)) vs projeÃ§Ã£o (type)
+    // item 3 — datum real do primário (Embedding(dim)) vs projeção (type)
     let pct = content_type_json(h.payload_type);
     obj["payload_type"] = pct["type"].clone();
     obj["payload_dim"] = pct.get("dim").cloned().unwrap_or(Value::Null);
@@ -670,12 +778,26 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
     }
 }
 
-/// NÃºmero de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
+/// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.6.1";
+const MCP_CONTRACT_VERSION: &str = "1.7.2";
+/// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
+///
+/// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
+/// 1 GB derruba o servidor. A leitura passa a ser `read_until` com teto DURANTE
+/// a leitura; acima dele a linha é drenada ate o fim dela e descartada, com erro
+/// estruturado (`data.code = invalid_params`) e o servidor vivo.
+const MCP_MAX_LINE: usize = 8 * 1024 * 1024;
+/// AUD-W2-05: teto de `k`/`limit`/`pageSize`/`max`.
+///
+/// Acima de 1.000 o pedido não fica mais preciso — só mais caro: o core varre
+/// e aloca pelo valor que o cliente mandou (`k=1000000` num pool de 100 docs
+/// ainda paga a alocação). O pedido aparado é reportado no `structuredContent`
+/// (`clamped: true` + valor efetivo), nunca aplicado em silêncio.
+const MCP_MAX_K: usize = 1_000;
 const BUILD_GIT: &str = env!("NEURAL_SGDB_BUILD_GIT");
 
-/// Lista pÃºblica: 5 tools. Os 40 nomes antigos continuam vÃ¡lidos em `tools/call`.
+/// Lista pública: 5 tools. Os 40 nomes antigos continuam válidos em `tools/call`.
 /// As 5 tools LISTADAS no contrato `tools/list` (v1.4.5).
 const LISTED_TOOLS: &[&str] = &["remember", "recall", "health", "curate", "decide"];
 
@@ -983,7 +1105,10 @@ fn mcp_listed_tools() -> Value {
            "layer":{"type":"string","enum":["L0","L1","L2","L3","L4","L5","L6","L7"],"description":"v1.4.4: camada EXPLICITA, so com author=system (com author=agent e recusado - memoria cognitiva tem camada por tipo, ADR-0008). v1.5.0: L4/L5 exigem embedding= e gravam o texto no companion /L2/ (Hit.text/text_of)."},
            "expect_version":{"type":"string","description":"v1.5.9: escrita CONDICIONAL (CAS otimista) — grava so se a versao corrente da key for esta. Divergencia devolve written=false + conflict.current_version, sem escrever. Exclusivo com create_only; so no caminho textual (sem embedding)"},
            "create_only":{"type":"boolean","default":false,"description":"v1.5.9: grava so se a key NAO existe (nunca sobrescreve). Se existe, written=false + conflict.current_version. Exclusivo com expect_version; so no caminho textual (sem embedding)"},
-           "index_key":{"type":"boolean","default":false,"description":"v1.4.4 (ISSUE 12): indexa os tokens da KEY no lexical — busca pelo NOME da key acha o que o payload não contém. Default false = só payload."}
+           "index_key":{"type":"boolean","default":false,"description":"v1.4.4 (ISSUE 12): indexa os tokens da KEY no lexical — busca pelo NOME da key acha o que o payload não contém. Default false = só payload."},
+           "attention":{"type":"string","enum":["critical","urgent","verify","watch"],"description":"v1.7.0 EXPERIMENTAL (pode mudar ou sair em minor): marca FOCO nesta memoria. A classe vem da consequencia para a PROXIMA acao, nao da importancia do tema: critical=bloqueia/risco (sem prazo), urgent=agir nesta sessao (TTL 24h), verify=premissa a conferir antes de reutilizar (72h), watch=acompanhar (7d). Quem fecha e o host (curate op=ack_attention). Nao afeta recall."},
+           "attention_ttl_ms":{"type":"integer","minimum":0,"description":"v1.7.0 EXPERIMENTAL: prazo em ms a partir de agora (0 = sem prazo, so ack fecha). Exige attention=; default = TTL da classe."},
+           "attention_reason":{"type":"string","description":"v1.7.0 EXPERIMENTAL: por que isso precisa de foco (<=512 bytes). Exige attention=."}
          }},
          "annotations":{"destructiveHint":true,"idempotentHint":true}},
         {"name":"recall",
@@ -997,6 +1122,8 @@ fn mcp_listed_tools() -> Value {
            "max_payload_bytes":{"type":"integer","description":"v1.2.0: preview opt-in — corta o text de cada hit em N bytes (marca …). Default = full."},
            "embedding":{"type":"array","items":{"type":"number"}},
            "k":{"type":"integer","minimum":1,"maximum":20,"default":5},
+           "adaptive":{"type":"boolean","default":false,"description":"v1.7.0: recall ADAPTATIVO — escala o oversample (1->4->8->16) so quando a fronteira do top-k e ambigua. Exige embedding. Default off: o pool maior pode mudar a ORDEM dos hits. Echo em structuredContent.adaptive {oversample_used, escalations, boundary_decisive}."},
+           "adaptive_max_oversample":{"type":"integer","minimum":1,"default":8,"description":"v1.7.0: teto do degrau adaptativo (1 = desliga o escalonamento)"},
            "scope":{"type":"string"},
            "scope_user":{"type":"string"},
            "scope_agent":{"type":"string"},
@@ -1018,16 +1145,16 @@ fn mcp_listed_tools() -> Value {
         {"name":"health",
          "description":"Observabilidade. view=status (default): onboarding+doutrina+dims. view=validate: integridade. view=era: era_report ADR-0007. view=tensions: conflitos/superseded/unseen. view=staleness: TTL/Decay/contradicts/aging (read-only). view=index: index_fingerprint (orcaulo do estado derivado, ADR-0011) + custo de open (ADR-0009 §4) — opt-in, O(n log n). Chame cedo. Resource nsgdb://session.",
          "inputSchema":{"type":"object","properties":{
-           "view":{"type":"string","enum":["status","validate","era","tensions","staleness","index"],"default":"status"},
+           "view":{"type":"string","enum":["status","validate","era","tensions","staleness","index","attention"],"default":"status"},
            "now":{"type":"integer","description":"Relogio host p/ view=staleness (TTL/aging)"},
            "limit":{"type":"integer","description":"Max items em view=staleness"},
            "scope":{"type":"string","description":"Filtro de scope em view=staleness"}
          }},
          "annotations":{"readOnlyHint":true}},
         {"name":"curate",
-         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
+         "description":"Mutacao pontual / grafo L6 + metadado cognitivo. op= explain|reinforce|feedback|forget|forget_purge|expire_old|decay|consolidate|diary|profile|associate|related_to|contradicts|supersede|conflicts|resolve_conflict|merge_memories|audit_checkpoint|audit_verify|audit_resolve|audit_trail|rollback_to|set_ttl|expire_ttl|set_event|close_event|timeline|gc|compact|recall_ann|commit_run|deprecate_run|promote_run|export_delta|set_authority|hygiene. ADR-0010: commit_run/deprecate_run usam scope_run (+ facts/anti_patterns). promote_run: merge do sandbox run no escopo base (keys do run com prefixo <run>/; estrategias fail|ours|theirs via merge_strategy; base_dims via base_user/base_agent/base_app). v1.4.4: explain(full=true) junta a proveniencia completa (authority/clock/audit_refs); forget_purge = forget COMPURGADO (tombstone→delete→elo FORGET, nesta ordem); audit_resolve deixa a decisao HITL na chain; audit_trail LE a trilha (key?/since?/limit?); export_delta = pull direcionado do anti-entropy (node/since/max); set_authority marca a memoria como HITL (0..=255, MDM1 v8). hygiene = relatorio READ-ONLY de conteudo (superseded sem sucessora, key com md/ duplicado, entity orfa, texto duplicado) — REPORTA, nao decide. v1.5.0: set_trigger pattern+namespaces|forget_trigger pattern|triggers [path] = ativacao condicional por caminho. v1.5.11: changes_since(since?, limit?) = feed incremental (o que mudou desde o cursor, cada memoria UMA vez, next_cursor para retomar). v1.5.12: delecoes vem com deleted=true (tombstone); v1.6.0: op=compact reescreve o storage (o gc remove docs mas nao encolhe o .db); v1.6.2: op=compact nomeia o backend e so diz compacted=true quando ha compactacao real (backend sem suporte responde compacted=false, supported=false) (o host diz em que arquivo esta, o core devolve/ativa os namespaces). v1.7.0 EXPERIMENTAL (pode mudar ou sair em minor): set_attention(key,class,ttl_ms|due_at,reason) marca foco; ack_attention(key,now) fecha (idempotente); attention(now,class?,include_acknowledged?,limit?) lista por urgencia com counts. Foco != relevancia: o recall NAO ordena por atencao. Use uma storage key completa md/L4/.... Nao hoarde: so depois de evidencia.",
          "inputSchema":{"type":"object","properties":{
-           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since"]},
+           "op":{"type":"string","enum":["explain","reinforce","feedback","forget","forget_purge","expire_old","decay","consolidate","diary","profile","associate","related_to","contradicts","supersede","conflicts","resolve_conflict","merge_memories","audit_checkpoint","audit_verify","audit_resolve","audit_trail","rollback_to","set_ttl","expire_ttl","set_event","close_event","timeline","gc","compact","recall_ann","commit_run","deprecate_run","promote_run","export_delta","set_authority","hygiene","set_trigger","forget_trigger","triggers","changes_since","set_attention","ack_attention","attention"]},
            "key":{"type":"string"},
            "delta":{"type":"number"},
            "positive":{"type":"boolean"},
@@ -1036,6 +1163,11 @@ fn mcp_listed_tools() -> Value {
            "node_id":{"type":"integer"},
            "limit":{"type":"integer"},
            "open_only":{"type":"boolean","description":"v1.4.4 (op=conflicts): so conflitos ABERTOS (o host nao filtra mais em memoria)"},
+           "include_resolution":{"type":"boolean","default":false,"description":"v1.7.0 (op=changes_since): inclui `resolutions[]` (cadeia append-only: quem venceu o overwrite) no MESMO stream por tick. Default false = resposta 1.6.x identica."},
+           "class":{"type":"string","enum":["critical","urgent","verify","watch"],"description":"v1.7.0 EXPERIMENTAL: classe em op=set_attention / filtro em op=attention"},
+           "ttl_ms":{"type":"integer","minimum":0,"description":"v1.7.0 EXPERIMENTAL (op=set_attention): prazo relativo a now (0 = sem prazo). Sem ttl_ms/due_at vale o TTL default da classe."},
+           "due_at":{"type":"integer","description":"v1.7.0 EXPERIMENTAL (op=set_attention): prazo absoluto em ms (0 = sem prazo)"},
+           "include_acknowledged":{"type":"boolean","default":false,"description":"v1.7.0 EXPERIMENTAL (op=attention): inclui fechadas (state=acknowledged)"},
            "full":{"type":"boolean","description":"v1.4.4 (op=explain):proveniencia COMPLETA numa chamada (authority, clock, audit_refs, meta) p/ o consumidor justificar a resposta"},
            "reason":{"type":"string","description":"v1.4.4: motivo do forget_purge / audit_resolve (o digest do elo FORGET/RESOLVE e o hash deste texto)"},
            "since":{"type":"integer","description":"v1.4.4 (op=audit_trail|export_delta): cursor — elo/memoria a partir daqui. v1.5.11 (op=changes_since): tick do `next_cursor` da pagina anterior (0 = desde o inicio)"},
@@ -1229,7 +1361,7 @@ fn zero_hit_scope_hint(db: &mut neural_sgdb::Sgdb) -> Option<String> {
     ))
 }
 
-/// Erros acionÃ¡veis para o agente (S1/era guard, contrato de embedding).
+/// Erros acionáveis para o agente (S1/era guard, contrato de embedding).
 fn mcp_actionable_error(e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -1477,7 +1609,7 @@ fn health_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "binary_path": binary_path,
         "binary_mtime_unix": binary_mtime,
         "contract": "ADR-0008: default recall is lexical WITHOUT a vector; semantic if you pass embedding=; hybrid if a REAL host embedder (not demo) is set. demo trigram is NOT semantic.",
-        "http_embedder": "cargo run --release --example embedder_http â€” see docs/MCP.md",
+        "http_embedder": "cargo run --release --example embedder_http — see docs/MCP.md",
         "doctrine_scope": neural_sgdb::DOCTRINE_SCOPE,
         "doctrine_key": format!("md/L4/{}", neural_sgdb::DOCTRINE_KEY),
         "doctrine_entities": neural_sgdb::DOCTRINE_ENTITIES,
@@ -1698,6 +1830,22 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         .collect();
     // P1.2: `next_actions` da cold-start — o que fazer AGORA, dado o estado.
     let mut next_actions: Vec<Value> = Vec::new();
+    // v1.7.0 (EXPERIMENTAL): foco/atencao aberto e' a acao mais barata — 1
+    // chamada responde "o que olhar agora" em vez de N leituras ad-hoc.
+    let attn_now = host_now();
+    if let Ok(page) = db.list_attention(attn_now, None, false, 0) {
+        let open = page.counts.critical
+            + page.counts.urgent
+            + page.counts.verify
+            + page.counts.watch;
+        if open > 0 {
+            next_actions.push(json!({
+                "action": "curate",
+                "args": {"op": "attention", "now": attn_now},
+                "why": format!("{open} aberto(s), {} vencido(s)", page.counts.overdue)
+            }));
+        }
+    }
     if !scopes_to_probe.is_empty() {
         next_actions.push(json!({
             "action": "recall_scoped",
@@ -1777,7 +1925,7 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "scopes_to_probe_dims": scopes_to_probe_dims,
         "unseen_scopes": tensions.get("unseen_scopes").cloned().unwrap_or(json!([])),
         "unseen_scope_dims": tensions.get("unseen_scope_dims").cloned().unwrap_or(json!([])),
-        "single_writer": "Um processo mcp_server por ficheiro NEURAL_SGDB_DB; dois writers no mesmo FileStorage e risco. Partilha de ficheiro = memorias comuns, nao sync CRDT.",
+        "single_writer": "Um processo mcp_server por ficheiro NEURAL_SGDB_DB. Desde 1.7.1 o storage cria <db>.lock com o lock de ARQUIVO do SO (LockFileEx/flock): o segundo open recebe AlreadyLocked sem tocar no log, o Drop liberta e o SO libera o lock quando o dono morre (sem PID reciclado, sem lock orfao). Partilha de ficheiro = memorias comuns, nao sync CRDT.",
         "telepathy_when": "Dois ou mais Sgdb com DBs/nos distintos → cargo run --release --example p2p_telepathy --features p2p",
         "embedder_host": "Semantic/hybrid: embedding= nas tools, ou NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), ou examples/embedder_http / crates/nsgdb-embed (ADR-0008 — nunca no core)"
     });
@@ -1897,42 +2045,38 @@ fn main() {
         .unwrap_or(false);
 
     // Backend concreto por feature: `FileStorage` (persistente) ou `InMemory`
-    // (demo volÃ¡til) â€” `Sgdb::open(impl Storage)` aceita ambos sem boxing.
+    // (demo volatil) - `Sgdb::open(impl Storage)` aceita ambos sem boxing.
+    // O storage NAO e construido antes do match: abrir o DB toma o lock
+    // exclusivo (AUD-W2-04), entao dois handles no mesmo processo recusariam a
+    // si mesmos (achado do gate de release: snapshot=auto panicava com
+    // `AlreadyLocked` porque o `storage` do caminho comum ja segurava o lock).
     #[cfg(feature = "file-storage")]
-    let storage: Box<dyn neural_sgdb::Storage> = if db_path.ends_with(".tk") || db_path.ends_with(".tickv") {
-        if tickv_buffered {
-            Box::new(TickvFile::open_buffered(&db_path).expect("open tickv buffered"))
+    let open_storage = || -> Box<dyn neural_sgdb::Storage> {
+        if db_path.ends_with(".tk") || db_path.ends_with(".tickv") {
+            if tickv_buffered {
+                Box::new(TickvFile::open_buffered(&db_path).expect("open tickv buffered"))
+            } else {
+                Box::new(TickvFile::open(&db_path).expect("open tickv"))
+            }
         } else {
-            Box::new(TickvFile::open(&db_path).expect("open tickv"))
+            Box::new(FileStorage::open(&db_path).unwrap_or_else(|e| {
+                eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
+                std::process::exit(1);
+            }))
         }
-    } else {
-        Box::new(FileStorage::open(&db_path).unwrap_or_else(|e| {
-            eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
-            std::process::exit(1);
-        }))
-    };
-
-    #[cfg(not(feature = "file-storage"))]
-    let storage = {
-        eprintln!("[neural-sgdb] file-storage desativada â€” usando InMemory (volÃ¡til)");
-        InMemory::new()
     };
 
     let snapshot_policy = load_index_snapshot_policy();
     #[cfg(feature = "file-storage")]
     let mut db = match snapshot_policy {
-        // Fast-mount: monta do snapshot IDX1 se existir e validar; senão
-        // rebuild completo (mesma garantia, ADR-0009 §1).
+        // Fast-mount: monta do snapshot IDX1 se existir e validar; sem
+        // snapshot, rebuild completo (mesma garantia, ADR-0009 §1).
         IndexSnapshotPolicy::Auto | IndexSnapshotPolicy::Always => {
-            // v1.6.0-fix (auditoria): usa o backend JÁ ABERTO acima (o Box
-            // escolhido por extensão). Antes este ramo abria um SEGUNDO
-            // `FileStorage` no MESMO caminho — num db `.tk`/`.tickv` o
-            // recovery do append-log lia o header `TKLV` como klen absurdo e
-            // TRUNCAVA O ARQUIVO INTEIRO para zero (destruição do DB no boot);
-            // em `.db` ele duplicava o recovery + o mapa em RAM. O
-            // `Box<dyn Storage>` implementa `Storage` (forward impl), então o
-            // backend correto por extensão serve aos dois policies.
-            match Sgdb::open_with_snapshot(1, storage) {
+            let st = FileStorage::open(&db_path).unwrap_or_else(|e| {
+                eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
+                std::process::exit(1);
+            });
+            match Sgdb::open_with_snapshot(1, st) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("[neural-sgdb] erro ao iniciar Sgdb: {e}");
@@ -1940,7 +2084,7 @@ fn main() {
                 }
             }
         }
-        IndexSnapshotPolicy::Off => match Sgdb::open(storage) {
+        IndexSnapshotPolicy::Off => match Sgdb::open(open_storage()) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("[neural-sgdb] erro ao iniciar Sgdb: {e}");
@@ -1984,7 +2128,7 @@ fn main() {
     } else {
         "none".to_string()
     };
-    // Doutrina: seed L4 com DemoEmbedder interno (texto canÃ´nico, nÃ£o o default do produto).
+    // Doutrina: seed L4 com DemoEmbedder interno (texto canônico, não o default do produto).
     match DemoEmbedder.embed(DOCTRINE) {
         Ok(emb) => match db.ensure_doctrine(&emb) {
             Ok(true) => eprintln!("[neural-sgdb] doctrine seeded (scope={DOCTRINE_SCOPE})"),
@@ -2006,16 +2150,57 @@ fn main() {
     // o gatilho metrics-gated do ADR-0009 §5.
     let mut writes_since_idx_persist: u64 = 0;
     let open_ms_at_start = db.metrics().open_rebuild_ms_last;
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
+    // AUD-W2-05: leitura com TETO durante o stream (nao `lines()`, que aloca a
+    // linha inteira antes de qualquer validacao — 1 GB derrubava o servidor).
+    // Acima de `MCP_MAX_LINE` a linha e DRENADA ate o fim dela e descartada; o
+    // cliente recebe erro estruturado e o servidor segue atendendo.
+    let mut reader = BufReader::new(stdin.lock());
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    'linhas: loop {
+        buf.clear();
+        let mut oversized = false;
+        loop {
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        break 'linhas; // EOF
+                    }
+                    break; // ultima linha sem newline final
+                }
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        break;
+                    }
+                    if buf.len() > MCP_MAX_LINE {
+                        // descarta o prefixo ja lido; o resto da linha e lixo
+                        // do cliente, nao vale reter.
+                        oversized = true;
+                        buf.clear();
+                    }
+                }
+                Err(_) => break 'linhas,
+            }
+        }
+        if oversized || buf.len() > MCP_MAX_LINE {
+            send(&json!({"jsonrpc":"2.0","id":null,
+                "error":{"code":-32602,
+                    "message":format!("linha JSON-RPC acima de MCP_MAX_LINE ({MCP_MAX_LINE} bytes); linha descartada"),
+                    "data":{"code":"invalid_params","max_line_bytes":MCP_MAX_LINE}}}));
+            continue;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim_end_matches(['\r', '\n']),
+            Err(_) => {
+                send(&json!({"jsonrpc":"2.0","id":null,
+                    "error":{"code":-32700,"message":"Parse error",
+                        "data":{"code":"invalid_params"}}}));
+                continue;
+            }
         };
-        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue; // linhas vazias toleradas
         }
-        let msg: Value = match serde_json::from_str(line) {
+        let mut msg: Value = match serde_json::from_str(line) {
             Ok(m) => m,
             Err(_) => {
                 send(&json!({"jsonrpc":"2.0","id":null,
@@ -2023,12 +2208,15 @@ fn main() {
                 continue;
             }
         };
+        // AUD-W2-05: clamp ANTES do dispatch — o handler e o core so veem o
+        // valor efetivo; `send` ecoa `clamped` + valor no structuredContent.
+        let _ = clamp_request(&mut msg);
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
         match method {
             "initialize" => {
-                // Version negotiation: respondemos o legado estÃ¡vel 2025-11-25
+                // Version negotiation: respondemos o legado estável 2025-11-25
                 // (clients 2026 modernos fazem fallback ao ver -32601 em
                 // server/discover antes do initialize).
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -2045,7 +2233,7 @@ fn main() {
                 }}));
             }
             "notifications/initialized" | "notifications/cancelled" | "notifications/progress" => {
-                // fire-and-forget â€” sem resposta
+                // fire-and-forget — sem resposta
             }
             "ping" => {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
@@ -2054,8 +2242,8 @@ fn main() {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{"tools": mcp_listed_tools()}}));
             }
             "resources/list" => {
-                // #8: expÃµe as memÃ³rias como resources `memory://{layer}/{key}`
-                // com paginaÃ§Ã£o por cursor opaco (offset).
+                // #8: expõe as memórias como resources `memory://{layer}/{key}`
+                // com paginação por cursor opaco (offset).
                 let cursor = msg["params"]["cursor"].as_str();
                 let size = msg["params"]["pageSize"].as_u64().unwrap_or(20).max(1) as usize;
                 let mut all: Vec<Value> = Vec::new();
@@ -2637,22 +2825,22 @@ fn main() {
                                 }
                             }
                         };
-                        // v1.1.3 S5 â€” paginaÃ§Ã£o LAZY: computa sÃ³ o que a pÃ¡gina
+                        // v1.1.3 S5 — paginação LAZY: computa só o que a página
                         // pede. Antes buscava top-100 fixo e paginava sobre ele
-                        // (custo fixo + teto artificial de 100 hits). Top-k Ã©
-                        // determinÃ­stico (score, key) â€” top-(off+size) da busca
-                        // completa = os mesmos itens de top-100, entÃ£o a pÃ¡gina
+                        // (custo fixo + teto artificial de 100 hits). Top-k é
+                        // determinístico (score, key) — top-(off+size) da busca
+                        // completa = os mesmos itens de top-100, então a página
                         // fatia o prefixo correto sem custo extra.
                         let size = args["pageSize"].as_u64().unwrap_or(k as u64).max(1) as usize;
                         let off = args["cursor"]
                             .as_str()
                             .and_then(|c| c.parse::<usize>().ok())
                             .unwrap_or(0);
-                        // +1 = hit "sentinela" alÃ©m da pÃ¡gina: sem ele, uma
-                        // pÃ¡gina exatamente preenchida pareceria a Ãºltima
+                        // +1 = hit "sentinela" além da página: sem ele, uma
+                        // página exatamente preenchida pareceria a última
                         // (paginate usa items.len() como "conjunto inteiro").
                         let need = off.saturating_add(size).saturating_add(1);
-                        // v1.1.4 item 7 â€” scope: explÃ­cito ou default (env/core).
+                        // v1.1.4 item 7 — scope: explícito ou default (env/core).
                         let scope = db.resolve_scope_param(args["scope"].as_str());
                         // v1.1.26: as dims anunciadas no schema chegam aqui
                         // (o no-op silencioso era o bug).
@@ -2863,7 +3051,7 @@ fn main() {
                                     (text, hits, route)
                                 }),
                         };
-                        let (result_text, hits, route) = match out {
+                        let (mut result_text, mut hits, route) = match out {
                             Ok(v) => v,
                             Err(e) => {
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":
@@ -2871,13 +3059,63 @@ fn main() {
                                 continue;
                             }
                         };
+                        // v1.7.0: recall ADAPTATIVO exposto por flag (default
+                        // off — escalar o pool muda a ORDEM; ver AdaptiveRecall).
+                        let adaptive_echo: Option<Value> = if args["adaptive"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        {
+                            let max_ov = args["adaptive_max_oversample"]
+                                .as_u64()
+                                .unwrap_or(8)
+                                .max(1) as usize;
+                            let scoped = args["scope"]
+                                .as_str()
+                                .or(args["scope_user"].as_str())
+                                .filter(|s| !s.is_empty());
+                            let ar = match scoped {
+                                Some(s) => db.recall_adaptive_scoped(&emb, k, max_ov, s),
+                                None => db.recall_adaptive(&emb, k, max_ov),
+                            };
+                            match ar {
+                                Ok(ar) => {
+                                    result_text = if args["format"].as_str() == Some("json") {
+                                        hits_json(&ar.hits)
+                                    } else if ar.hits.is_empty() {
+                                        "nenhum contexto recuperado".to_string()
+                                    } else {
+                                        ar.hits.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
+                                    };
+                                    hits = ar.hits;
+                                    Some(json!({
+                                        "oversample_used": ar.oversample_used,
+                                        "escalations": ar.escalations,
+                                        "boundary_decisive": ar.boundary_decisive,
+                                    }))
+                                }
+                                Err(e) => {
+                                    send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                        mcp_core_error_result(&e)}));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let recall = recall_route(
                             &mode,
                             route,
                             hits.len(),
                             scope_filter_echo("", &filter),
                         );
-                        let structured = json!({"context": result_text, "recall": recall});
+                        let structured = match &adaptive_echo {
+                            Some(echo) => json!({
+                                "context": result_text,
+                                "recall": recall,
+                                "adaptive": echo
+                            }),
+                            None => json!({"context": result_text, "recall": recall}),
+                        };
                         send(&json!({"jsonrpc":"2.0","id":id,"result":
                             mcp_tool_result(&result_text, structured, false)}));
                     }
@@ -3223,6 +3461,21 @@ fn main() {
                                     obj.insert("clock".into(), clock);
                                     obj.insert("audit_refs".into(), json!(refs));
                                     obj.insert("meta".into(), meta_view);
+                                    // v1.7.0 EXPERIMENTAL: full=true ecoa a marcacao de
+                                    // foco (side-table ATN1) — "por que olhar isso agora".
+                                    if let Ok(Some(att)) = db.attention_of(key) {
+                                        let now = host_now();
+                                        obj.insert("attention".into(), json!({
+                                            "experimental": true,
+                                            "class": att.class.as_str(),
+                                            "state": att.state_at(now).as_str(),
+                                            "set_tick": att.set_tick,
+                                            "due_at": att.due_at,
+                                            "due_in_ms": att.due_in_ms(now),
+                                            "ack_tick": att.ack_tick,
+                                            "reason": att.reason,
+                                        }));
+                                    }
                                 }
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":serde_json::to_string_pretty(&doc).unwrap_or_default()}],
@@ -3376,17 +3629,33 @@ fn main() {
                     }
                     "audit_trail" => {
                         let key = args["key"].as_str().unwrap_or("");
-                        let since = args["since"].as_u64().unwrap_or(0);
-                        let limit = args["limit"].as_u64().unwrap_or(0) as usize;
+                        let mut since = args["since"].as_u64().unwrap_or(0);
+                        // AUD-W2-05: `cursor` retoma do proximo seq; `limit=0`
+                        // significava "TUDO" no core — agora e uma pagina com
+                        // teto (`MCP_MAX_K`) e `nextCursor`.
+                        if let Some(c) = args["cursor"].as_str() {
+                            if let Ok(v) = c.parse::<u64>() {
+                                since = v;
+                            }
+                        }
+                        let limit = match args["limit"].as_u64().unwrap_or(0) as usize {
+                            0 => MCP_MAX_K,
+                            l => l.min(MCP_MAX_K),
+                        };
                         let entries = if key.is_empty() {
                             db.audit_entries(since, limit)
                         } else {
                             // key CRUA: a memoria pode ja ter sido apagada (e
                             // e nesse caso que a trilha importa).
-                            db.audit_for_key(key)
+                            db.audit_for_key(key).map(|mut es| {
+                                es.retain(|e| e.seq >= since);
+                                es.truncate(limit);
+                                es
+                            })
                         };
                         match entries {
                             Ok(es) => {
+                                let next = es.last().map(|e| (e.seq + 1).to_string());
                                 let items: Vec<Value> = es.iter().map(|e| json!({
                                     "seq": e.seq, "op": e.op, "ts": e.ts,
                                     "prev_hash": e.prev_hash, "digest": e.digest,
@@ -3399,10 +3668,16 @@ fn main() {
                                     "states": e.snapshot.iter().map(|it| format!("{:?}", it.state)).collect::<Vec<_>>(),
                                 })).collect();
                                 let text = if es.is_empty() { "nenhum elo".to_string() }
-                                    else { es.iter().map(|e| format!("seq={} op={} ts={} digest={:016x} keys={}", e.seq, e.op, e.ts, e.digest, e.snapshot.len())).collect::<Vec<_>>().join("\n") };
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "content":[{"type":"text","text":text}], "isError":false,
-                                    "structuredContent": json!({"entries": items})}}));
+                                    else { es.iter().map(|e| format!("seq={} op={} ts={} digest={:016x} keys={}", e.seq, e.op, e.ts, e.digest, e.snapshot.len())).collect::<Vec<_>>().join("
+") };
+                                let mut result = mcp_tool_result(&text, json!({
+                                    "entries": items, "truncated": next.is_some(),
+                                    "nextCursor": next,
+                                }), false);
+                                if let Some(n) = next {
+                                    result["nextCursor"] = json!(n);
+                                }
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
@@ -3415,24 +3690,69 @@ fn main() {
                     // curate(op=merge_memories).
                     "export_delta" => {
                         let node = args["node"].as_u64().unwrap_or(1) as u8;
-                        let since = args["since"].as_u64().unwrap_or(0);
-                        let max = args["max"].as_u64().unwrap_or(0) as usize;
-                        match db.export_delta(node, since, max) {
-                            Ok(recs) => {
-                                let items: Vec<Value> = recs.iter().map(|r| json!({
-                                    "key": r.doc.key, "layer": r.doc.layer.as_str(),
-                                    "state": format!("{:?}", r.state),
-                                    "validity": r.validity,
-                                    "payload_len": r.doc.payload.len(),
-                                })).collect();
-                                let text = format!("delta(node={node},since={since},max={max}): {} record(s)", recs.len());
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "content":[{"type":"text","text":text}], "isError":false,
-                                    "structuredContent": json!({"node": node, "since": since, "records": items})}}));
+                        // AUD-W2-05: sem teto, `max=0` devolvia o DB INTEIRO
+                        // numa resposta so. `max` (legado) vira TAMANHO DE
+                        // PAGINA e o cursor opaco "<since>:<skip>" continua a
+                        // varredura deterministica do clock_index (BTreeMap).
+                        let mut since = args["since"].as_u64().unwrap_or(0);
+                        let mut skip = 0usize;
+                        if let Some(c) = args["cursor"].as_str() {
+                            let mut it = c.splitn(2, ':');
+                            if let (Some(s), Some(k)) = (it.next(), it.next()) {
+                                if let (Ok(s), Ok(k)) = (s.parse::<u64>(), k.parse::<usize>()) {
+                                    since = s;
+                                    skip = k;
+                                }
                             }
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
+                        let page_size = match args["max"].as_u64().unwrap_or(0) as usize {
+                            0 => MCP_MAX_K,
+                            m => m.min(MCP_MAX_K),
+                        };
+                        let keys = db.keys_since_clock(node, since);
+                        let total = keys.len();
+                        let mut recs = Vec::new();
+                        let mut failure: Option<neural_sgdb::SgdbError> = None;
+                        for sk in keys.iter().skip(skip).take(page_size) {
+                            match db.export_record(sk) {
+                                Ok(Some(r)) => recs.push(r),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    failure = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = failure {
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":mcp_actionable_error(e)}],
+                                "isError":true,"structuredContent":mcp_error_data(&e)}}));
+                            continue;
+                        }
+                        let next = if skip + page_size < total {
+                            Some(format!("{since}:{}", skip + page_size))
+                        } else {
+                            None
+                        };
+                        let items: Vec<Value> = recs.iter().map(|r| json!({
+                            "key": r.doc.key, "layer": r.doc.layer.as_str(),
+                            "state": format!("{:?}", r.state),
+                            "validity": r.validity,
+                            "payload_len": r.doc.payload.len(),
+                        })).collect();
+                        let text = format!(
+                            "delta(node={node},since={since},skip={skip},page={page_size}): {} record(s) de {total}",
+                            recs.len()
+                        );
+                        let mut result = mcp_tool_result(&text, json!({
+                            "node": node, "since": since, "records": items,
+                            "page_size": page_size, "truncated": next.is_some(),
+                            "nextCursor": next,
+                        }), false);
+                        if let Some(n) = next {
+                            result["nextCursor"] = json!(n);
+                        }
+                        send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
                     }
                     // v1.5.11: feed incremental — "o que mudou desde o meu
                     // cursor". Estado, nao log: cada memoria aparece UMA vez,
@@ -3441,7 +3761,9 @@ fn main() {
                     "changes_since" => {
                         let since = args["since"].as_u64().unwrap_or(0);
                         let limit = args["limit"].as_u64().unwrap_or(100) as usize;
-                        match db.changes_since(since, limit) {
+                        let include_resolution =
+                            args["include_resolution"].as_bool().unwrap_or(false);
+                        match db.changes_since_with(since, limit, include_resolution) {
                             Ok(page) => {
                                 let items: Vec<Value> = page.changes.iter().map(|c| json!({
                                     "key": c.key, "tick": c.tick,
@@ -3452,13 +3774,31 @@ fn main() {
                                     "changes_since(since={since}): {} mudanca(s), next_cursor={}",
                                     items.len(), page.next_cursor
                                 );
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "content":[{"type":"text","text":text}], "isError":false,
-                                    "structuredContent": json!({
+                                // v1.7.0: `false` = mapa 1.6.x byte-identico (sem
+                                // a chave `resolutions`); `true` junta a cadeia no
+                                // MESMO stream por tick (o cursor cobre ambos).
+                                let structured = if include_resolution {
+                                    let resolutions: Vec<Value> = page.resolutions.iter().map(|r| json!({
+                                        "key": r.key, "tick": r.tick, "latest_tick": r.latest_tick,
+                                        "winner_version_id": r.winner_version_id,
+                                        "lost_votes": r.lost_votes, "reason": r.reason,
+                                    })).collect();
+                                    json!({
+                                        "changes": items,
+                                        "resolutions": resolutions,
+                                        "next_cursor": page.next_cursor,
+                                        "more": page.more
+                                    })
+                                } else {
+                                    json!({
                                         "changes": items,
                                         "next_cursor": page.next_cursor,
                                         "more": page.more
-                                    })}}));
+                                    })
+                                };
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":text}], "isError":false,
+                                    "structuredContent": structured}}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
@@ -3572,20 +3912,47 @@ fn main() {
                         }
                     }
                     "conflicts" => {
-                        // v1.4.4 (ISSUE 11): filtro/paginação — o host filtrava
-                        // em memória (`filter(|c| c.open)`) e clonava TUDO.
+                        // v1.4.4 (ISSUE 11): filtro/paginacao — o host filtrava
+                        // em memoria (`filter(|c| c.open)`) e clonava TUDO.
+                        // AUD-W2-05: `limit=0` devolvia TODOS; agora a pagina
+                        // tem teto e `nextCursor` (offset opaco).
                         let open_only = args["open_only"].as_bool().unwrap_or(false);
-                        let limit = args["limit"].as_u64().unwrap_or(0) as usize;
+                        let page_size = match args["limit"].as_u64().unwrap_or(0) as usize {
+                            0 => MCP_MAX_K,
+                            l => l.min(MCP_MAX_K),
+                        };
+                        let skip: usize = args["cursor"]
+                            .as_str()
+                            .and_then(|c| c.parse().ok())
+                            .unwrap_or(0);
                         let cs_all = if open_only { db.conflicts_open() } else { db.conflicts() };
-                        let cs: Vec<_> = if limit == 0 { cs_all } else { cs_all.into_iter().take(limit).collect() };
+                        let total = cs_all.len();
+                        let cs: Vec<_> = cs_all.into_iter().skip(skip).take(page_size).collect();
+                        let next = if skip + cs.len() < total {
+                            Some((skip + cs.len()).to_string())
+                        } else {
+                            None
+                        };
                         let text = if cs.is_empty() { "nenhum conflito persistido".into() }
                             else { cs.iter().map(|c| format!(
                                 "{} [{:?}] {} :: candidatos={} nodos={:?} records={}",
                                 c.conflict_id, c.status, c.subject,
-                                c.candidates.join(","), c.nodes, c.records.len()))
-                                .collect::<Vec<_>>().join("\n") };
-                        send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                            "content":[{"type":"text","text":text}],"isError":false}}));
+                                c.candidates.join(", "), c.nodes, c.records.len()))
+                                .collect::<Vec<_>>().join("
+") };
+                        let items: Vec<Value> = cs.iter().map(|c| json!({
+                            "conflict_id": c.conflict_id, "subject": c.subject,
+                            "status": format!("{:?}", c.status),
+                            "candidates": c.candidates.len(), "nodes": c.nodes,
+                        })).collect();
+                        let mut result = mcp_tool_result(&text, json!({
+                            "conflicts": items, "total": total,
+                            "truncated": next.is_some(), "nextCursor": next,
+                        }), false);
+                        if let Some(n) = next {
+                            result["nextCursor"] = json!(n);
+                        }
+                        send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
                     }
                     "resolve_conflict" => {
                         let cid = args["conflict_id"].as_str().unwrap_or("");
@@ -3641,6 +4008,15 @@ fn main() {
                                 "open_rebuild_ms_last": h.open_rebuild_ms_last,
                                 "open_rebuild_ms_max": h.open_rebuild_ms_max,
                                 "opens": h.opens,
+                                // AUD-W2-08: recovery/compact observaveis —
+                                // o operador decide `curate op=compact` por
+                                // `compacted_bytes`, nao por achismo.
+                                "storage_skipped_bytes": db.metrics().storage_skipped_bytes,
+                                "storage_recovered_records": db.metrics().storage_recovered_records,
+                                "compactions": db.metrics().compactions,
+                                "compacted_bytes": db.metrics().compacted_bytes,
+                                "bq_orphans_reclaimed": db.metrics().bq_orphans_reclaimed,
+                                "feed_scanned": db.metrics().feed_scanned,
                             });
                             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
                             send(&json!({"jsonrpc":"2.0","id":id,"result":
@@ -3672,6 +4048,45 @@ fn main() {
                                             "recommendation": h.recommendation,
                                         })).collect::<Vec<_>>(),
                                         "note": "read-only — curate manual (expire_ttl/decay/forget/supersede); nao auto-forget"
+                                    });
+                                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                    send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                        mcp_tool_result(&text, payload, false)}));
+                                }
+                                Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                            }
+                        } else if view == "attention" {
+                            // v1.7.0 EXPERIMENTAL: so contagens (barato, sem items).
+                            let now = args["now"].as_u64().unwrap_or_else(host_now);
+                            match db.list_attention(now, None, false, 200) {
+                                Ok(page) => {
+                                    let mut oldest_key: Option<String> = None;
+                                    let mut oldest_ms: u64 = 0;
+                                    for it in &page.items {
+                                        if it.record.state_at(now)
+                                            == neural_sgdb::AttentionState::Overdue
+                                        {
+                                            let over = now.saturating_sub(it.record.due_at);
+                                            if oldest_key.is_none() || over > oldest_ms {
+                                                oldest_ms = over;
+                                                oldest_key = Some(it.key.clone());
+                                            }
+                                        }
+                                    }
+                                    let payload = json!({
+                                        "experimental": true,
+                                        "view": "attention",
+                                        "now": now,
+                                        "counts": {
+                                            "critical": page.counts.critical,
+                                            "urgent": page.counts.urgent,
+                                            "verify": page.counts.verify,
+                                            "watch": page.counts.watch,
+                                            "overdue": page.counts.overdue,
+                                        },
+                                        "oldest_overdue_key": oldest_key,
+                                        "oldest_overdue_ms": oldest_ms,
                                     });
                                     let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
                                     send(&json!({"jsonrpc":"2.0","id":id,"result":
@@ -3797,24 +4212,34 @@ fn main() {
                         }
                     }
                     "audit_verify" => {
-                        match db.audit_verify() {
+                        // AUD-W3-03: `expected_head` (opcional) = hash do ultimo
+                        // elo publicado pelo HOST fora do DB. Sem ele, uma
+                        // reescrita COMPLETA da chain e' indistinguivel de uma
+                        // chain legitima; com ele, a divergencia e' reportada.
+                        let expected_head = args["expected_head"].as_u64();
+                        match db.audit_verify_anchored(expected_head) {
                             Ok(r) => {
                                 let verdict = if !r.chain_intact {
                                     "CHAIN QUEBRADA (tamper ou corrupcao de elo)"
+                                } else if r.tail_truncated {
+                                    "chain TRUNCADA (elo do fim apagado: a marca de cauda aponta para um seq ausente)"
+                                } else if r.anchor_ok == Some(false) {
+                                    "chain encadeia, mas o HEAD diverge da ancora publicada (reescrita completa)"
                                 } else if !r.digest_matches_last {
                                     "chain intacta; estado diverge do ultimo checkpoint (escritas pos-checkpoint)"
                                 } else {
                                     "chain intacta; estado == ultimo checkpoint"
                                 };
                                 let text = format!(
-                                    "auditoria: {} elo(s), last_seq={:?} â€” {verdict}",
+                                    "auditoria: {} elo(s), last_seq={:?} — {verdict}",
                                     r.entries, r.last_seq
                                 );
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":text}],"isError":false,
                                     "structuredContent": json!({
                                         "entries": r.entries, "chain_intact": r.chain_intact,
-                                        "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq
+                                        "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq,
+                                        "tail_truncated": r.tail_truncated, "anchor_ok": r.anchor_ok
                                     })}}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -3835,6 +4260,127 @@ fn main() {
                                 "content":[{"type":"text","text":format!("rollback para seq={seq}: {n} metadados restaurados (payloads intocados — ADD-only)")}],"isError":false}})),
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                        }
+                    }
+                    // v1.7.0 EXPERIMENTAL: foco/atencao. Side-table ATN1; o
+                    // core ARMAZENA e REPORTA, nao reordena recall (foco !=
+                    // relevancia). Quem fecha e o host (ack).
+                    "set_attention" => {
+                        let key = args["key"].as_str().unwrap_or("");
+                        let class_s = args["class"].as_str().unwrap_or("");
+                        let Some(class) = neural_sgdb::AttentionClass::from_label(class_s) else {
+                            let e = format!(
+                                "class invalida (critical|urgent|verify|watch): {class_s}"
+                            );
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            continue;
+                        };
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        let due_at = match args["ttl_ms"].as_u64() {
+                            Some(0) => 0,
+                            Some(t) => now.saturating_add(t),
+                            None => match args["due_at"].as_u64() {
+                                Some(d) => d,
+                                None => match class.default_ttl_ms() {
+                                    0 => 0,
+                                    d => now.saturating_add(d),
+                                },
+                            },
+                        };
+                        let reason = args["reason"].as_str().unwrap_or("");
+                        match db.set_attention(key, class, due_at, reason) {
+                            Ok(rec) => {
+                                let payload = json!({
+                                    "experimental": true,
+                                    "key": key, "class": rec.class.as_str(),
+                                    "due_at": rec.due_at, "set_tick": rec.set_tick,
+                                    "reason": rec.reason,
+                                });
+                                let text = format!(
+                                    "attention {key} -> {} (due_at={})",
+                                    rec.class.as_str(), rec.due_at
+                                );
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
+                        }
+                    }
+                    "ack_attention" => {
+                        let key = args["key"].as_str().unwrap_or("");
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        match db.ack_attention(key, now) {
+                            Ok(rec) => {
+                                let payload = json!({
+                                    "experimental": true,
+                                    "key": key, "class": rec.class.as_str(),
+                                    "ack_tick": rec.ack_tick, "state": "acknowledged",
+                                });
+                                let text = format!("attention {key} fechada (ack_tick={})", rec.ack_tick);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
+                        }
+                    }
+                    "attention" => {
+                        let now = args["now"].as_u64().unwrap_or_else(host_now);
+                        let class = args["class"].as_str().and_then(neural_sgdb::AttentionClass::from_label);
+                        let include_acknowledged =
+                            args["include_acknowledged"].as_bool().unwrap_or(false);
+                        let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+                        match db.list_attention(now, class, include_acknowledged, limit) {
+                            Ok(page) => {
+                                let items: Vec<Value> = page.items.iter().map(|it| {
+                                    json!({
+                                        "key": it.key,
+                                        "class": it.record.class.as_str(),
+                                        "state": it.record.state_at(now).as_str(),
+                                        "set_tick": it.record.set_tick,
+                                        "due_at": it.record.due_at,
+                                        "due_in_ms": it.record.due_in_ms(now),
+                                        "ack_tick": it.record.ack_tick,
+                                        "reason": it.record.reason,
+                                    })
+                                }).collect();
+                                let payload = json!({
+                                    "experimental": true,
+                                    "now": now,
+                                    "counts": {
+                                        "critical": page.counts.critical,
+                                        "urgent": page.counts.urgent,
+                                        "verify": page.counts.verify,
+                                        "watch": page.counts.watch,
+                                        "overdue": page.counts.overdue,
+                                    },
+                                    "items": items,
+                                });
+                                let text = format!(
+                                    "attention: {} aberto(s), {} vencido(s) — critical>urgent>verify>watch, depois due_at",
+                                    page.counts.critical + page.counts.urgent + page.counts.verify + page.counts.watch,
+                                    page.counts.overdue
+                                );
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(&text, payload, false)}));
+                            }
+                            Err(e) => {
+                                let e = mcp_actionable_error(e);
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":e}],"isError":true,
+                                "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
+                            }
                         }
                     }
                     "set_ttl" => {
@@ -3900,16 +4446,29 @@ fn main() {
                     "compact" => {
                         // v1.6.0 (friccao #10): `gc` remove docs mas NAO
                         // reescreve o append-log; o arquivo so encolhe com
-                        // compact(). Antes nao havia rota MCP para isso.
-                        match db.compact() {
-                            Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                        // compact(). v1.6.2: o resultado nomeia o BACKEND e so
+                        // afirma `compacted:true` quando ele compacta de fato —
+                        // backend RAM/append-only puro responde
+                        // `{compacted:false, supported:false}` (nada a reescrever,
+                        // nao e falha).
+                        let backend = db.backend();
+                        if !db.supports_compact() {
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":
                                 mcp_tool_result(
-                                    "storage compactado (live set reescrito; espaco morto liberado)",
-                                    json!({"compacted": true}),
-                                    false)})),
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":mcp_actionable_error(e)}],
-                                "isError":true,"structuredContent":mcp_error_data(&e)}})),
+                                    &format!("storage `{backend}` sem compactacao (nada a reescrever)"),
+                                    json!({"compacted": false, "supported": false, "backend": backend}),
+                                    false)}))
+                        } else {
+                            match db.compact() {
+                                Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                                    mcp_tool_result(
+                                        &format!("storage `{backend}` compactado (live set reescrito; espaco morto liberado)"),
+                                        json!({"compacted": true, "supported": true, "backend": backend}),
+                                        false)})),
+                                Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":mcp_actionable_error(e)}],
+                                    "isError":true,"structuredContent":mcp_error_data(&e)}})),
+                            }
                         }
                     }
                     "gc" => {
@@ -4423,17 +4982,17 @@ fn main() {
                 }
             }
             "" => {
-                // notificaÃ§Ã£o sem method vÃ¡lido / malformada
+                // notificação sem method válido / malformada
                 send(&error_response(&id, -32600, "Invalid request"));
             }
             _ => {
-                // -32601 em server/discover â†’ client moderno faz fallback p/ initialize
+                // -32601 em server/discover → client moderno faz fallback p/ initialize
                 send(&error_response(&id, -32601, "Method not found"));
             }
         }
     }
     // EOF no stdin = shutdown
-    eprintln!("[neural-sgdb] stdin fechado â€” encerrando");
+    eprintln!("[neural-sgdb] stdin fechado — encerrando");
 }
 
 #[cfg(test)]
@@ -4461,8 +5020,8 @@ mod tests {
         assert_eq!(c2.as_deref(), Some("8"));
         let (p3, c3) = paginate(&items, c2.as_deref(), 4);
         assert_eq!(p3, vec![8, 9]);
-        assert_eq!(c3, None, "Ãºltima pÃ¡gina nÃ£o tem nextCursor");
-        // cursor invÃ¡lido â†’ volta ao inÃ­cio
+        assert_eq!(c3, None, "última página não tem nextCursor");
+        // cursor inválido → volta ao início
         let (p, _) = paginate(&items, Some("xyz"), 2);
         assert_eq!(p, vec![0, 1]);
     }
@@ -4470,16 +5029,16 @@ mod tests {
     #[test]
     fn paginate_hostile_size_does_not_panic() {
         let items: Vec<u32> = (0..10).collect();
-        // pageSize hostil (u64::MAX â†’ usize::MAX) com cursor â‰¥ 1 nÃ£o pode
-        // estourar `off + size` nem alocar alÃ©m dos itens (regressÃ£o P0-8).
+        // pageSize hostil (u64::MAX → usize::MAX) com cursor ≥ 1 não pode
+        // estourar `off + size` nem alocar além dos itens (regressão P0-8).
         let (p, next) = paginate(&items, Some("1"), usize::MAX);
-        assert_eq!(p.len(), items.len() - 1, "clamp: pÃ¡gina limitada aos itens");
-        assert_eq!(next, None, "cursor 1 + tudo â†’ nÃ£o hÃ¡ next");
+        assert_eq!(p.len(), items.len() - 1, "clamp: página limitada aos itens");
+        assert_eq!(next, None, "cursor 1 + tudo → não há next");
         // cursor no fim + size hostil
         let (p, next) = paginate(&items, Some("9"), usize::MAX);
         assert_eq!(p, vec![9]);
         assert_eq!(next, None);
-        // tamanho acima do clamp nÃ£o muda semÃ¢ntica legÃ­tima (page 0)
+        // tamanho acima do clamp não muda semântica legítima (page 0)
         let (p, next) = paginate(&items, None, 2000);
         assert_eq!(p, items);
         assert_eq!(next, None);
@@ -4487,10 +5046,10 @@ mod tests {
 
     #[test]
     fn lazy_recall_pages_match_full_topk() {
-        // v1.1.3 S5: a paginaÃ§Ã£o lazy busca `off+size` hits em vez de top-100
-        // fixo. O contrato Ã© que a pÃ¡gina do prefixo lazy == a pÃ¡gina do
-        // top-k completo (recall Ã© determinÃ­stico por (score, key) â€” top-(n+1)
-        // Ã© um prefixo de top-N). Pina o invariante contra regressÃ£o futura.
+        // v1.1.3 S5: a paginação lazy busca `off+size` hits em vez de top-100
+        // fixo. O contrato é que a página do prefixo lazy == a página do
+        // top-k completo (recall é determinístico por (score, key) — top-(n+1)
+        // é um prefixo de top-N). Pina o invariante contra regressão futura.
         let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
         let mut texts = Vec::new();
         for i in 0..12 {
@@ -4499,8 +5058,8 @@ mod tests {
             db.remember_semantic(&format!("k{:02}", i), &t, &[1.0, -1.0, 1.0, -1.0]).unwrap();
         }
         let q = [1.0, -1.0, 1.0, -1.0];
-        // "top-k completo" = o teto antigo (100); lazy = off+size+1 por pÃ¡gina
-        // (a sentinela +1 sÃ³ sonda a prÃ³xima pÃ¡gina â€” nÃ£o muda o conteÃºdo).
+        // "top-k completo" = o teto antigo (100); lazy = off+size+1 por página
+        // (a sentinela +1 só sonda a próxima página — não muda o conteúdo).
         let full = db.recall(&q, 100).unwrap();
         assert_eq!(full.len(), 12);
         let mut cursor: Option<String> = None;
@@ -4511,10 +5070,10 @@ mod tests {
             let need = off.saturating_add(size).saturating_add(1);
             let all = db.recall(&q, need).unwrap();
             let (page, next) = paginate(&all, cursor.as_deref(), size);
-            assert!(!page.is_empty(), "pÃ¡gina vazia antes do fim do conjunto");
-            // cada pÃ¡gina lazy == fatia do top-k completo (determinismo)
+            assert!(!page.is_empty(), "página vazia antes do fim do conjunto");
+            // cada página lazy == fatia do top-k completo (determinismo)
             for (i, h) in page.iter().enumerate() {
-                assert_eq!(h.key, full[off + i].key, "pÃ¡gina lazy divergiu do top-k");
+                assert_eq!(h.key, full[off + i].key, "página lazy divergiu do top-k");
             }
             collected.extend(page.into_iter().map(|h| h.key));
             cursor = next;
@@ -4524,9 +5083,9 @@ mod tests {
         }
         assert_eq!(cursor, None, "deve ter iterado o conjunto inteiro");
         assert_eq!(collected.len(), 12);
-        // sem duplicatas entre pÃ¡ginas
+        // sem duplicatas entre páginas
         let uniq: std::collections::HashSet<_> = collected.iter().collect();
-        assert_eq!(uniq.len(), 12, "paginaÃ§Ã£o repetiu hits");
+        assert_eq!(uniq.len(), 12, "paginação repetiu hits");
     }
 
     #[test]
@@ -4824,5 +5383,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(demo_host, "hybrid");
+    }
+
+    /// v1.7.0 — anunciado == servido: o schema e o `expand_tool` concordam com
+    /// o que o handler faz. Sem isto a feature existe na lib e e' invisivel
+    /// (ou pior: anunciada e nao servida).
+    #[test]
+    fn v170_surface_announces_attention_resolution_and_adaptive() {
+        let tools = mcp_listed_tools();
+        let by_name = |n: &str| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == n)
+                .unwrap_or_else(|| panic!("tool {n} ausente"))
+        };
+        let enum_of = |t: &serde_json::Value, path: &str| -> Vec<String> {
+            let mut v = t.clone();
+            for seg in path.split('.') {
+                v = v[seg].clone();
+            }
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect()
+        };
+        let curate = by_name("curate");
+        let ops = enum_of(&curate, "inputSchema.properties.op.enum");
+        for op in ["set_attention", "ack_attention", "attention"] {
+            assert!(ops.iter().any(|o| o == op), "curate nao anuncia {op}: {ops:?}");
+            // o dispatcher de `curate` casa pelo NOME da op (expand_tool ->
+            // arm); anunciar no enum e remapear para outra tool seria o bug.
+            assert_eq!(
+                expand_tool("curate", &serde_json::json!({"op": op})),
+                op,
+                "{op} anunciada mas nao roteada"
+            );
+        }
+        let props = &curate["inputSchema"]["properties"];
+        assert!(props["include_resolution"].is_object(), "include_resolution ausente");
+        assert!(props["class"].is_object());
+        assert!(props["include_acknowledged"].is_object());
+
+        let health_views = enum_of(by_name("health"), "inputSchema.properties.view.enum");
+        assert!(health_views.iter().any(|v| v == "attention"), "{health_views:?}");
+
+        let rem = &by_name("remember")["inputSchema"]["properties"];
+        assert!(rem["attention"].is_object());
+        assert!(rem["attention_ttl_ms"].is_object());
+        assert!(rem["attention_reason"].is_object());
+
+        let rcl = &by_name("recall")["inputSchema"]["properties"];
+        assert!(rcl["adaptive"].is_object());
+        assert!(rcl["adaptive_max_oversample"].is_object());
+
+        // servido de ponta a ponta no core (mesma semantica do handler)
+        use neural_sgdb::attention::AttentionClass;
+        let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
+        let out = db
+            .remember_text_with("att/a", "checar o patch", neural_sgdb::RememberOptions::default())
+            .unwrap();
+        db.set_attention(&out.storage_key, AttentionClass::Verify, 1_000, "teste")
+            .unwrap();
+        let page = db.list_attention(500, None, false, 10).unwrap();
+        assert_eq!(page.counts.verify, 1);
+        assert_eq!(page.items.len(), 1);
+        let acked = db.ack_attention(&out.storage_key, 600).unwrap();
+        assert_eq!(acked.ack_tick, 600);
+        assert_eq!(db.list_attention(600, None, false, 10).unwrap().items.len(), 0);
     }
 }

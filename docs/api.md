@@ -1,11 +1,37 @@
 # neural-sgdb — API Contract
 
 > Contract document for the extraction of the SGDB core from neural-os-core.
-> Status: **current public contract (crate v1.5.0)** —
+> Status: **current public contract (crate v1.7.2)** —
 > this document is the current public contract; roadmap items are explicitly
 > marked as such. The internal API lives in `crates/k_ai/src/sgdb/` of the
 > parent OS; this doc defines the public surface the community crate exposes
 > (and already ships).
+
+## v1.7.2 — BM25 real, auditoria ancorada e ANN recusado (Onda 3, aditivo com uma mudança de ranking)
+
+Três mudanças de superfície, todas de `docs/AUDIT-1.7.1.md` (W3-01/02/03):
+
+- **Lexical = Okapi BM25 de verdade** (`src/lexical.rs`): `score = IDF·tf·(k1+1) /
+  (tf + k1·(1 − b + b·dl/avgdl))`, `k1=1.2`, `b=0.75`, IDF no formato do Lucene
+  (`ln(1 + (N−df+0.5)/(df+0.5))`) e `avgdl` mantido incrementalmente. `search` e
+  `search_fast` compartilham UM scorer. **Única mudança de ranking da linha 1.7**:
+  docs longos perdem prioridade e qualquer termo casado pontua (não há stopword
+  list). `Hit.matched_terms` e a forma de `Hit` não mudaram.
+- **Auditoria ancorada** (`Sgdb::audit_verify_anchored(expected_head)`): `AuditReport`
+  ganhou `tail_truncated` e `anchor_ok`; a marca `sys/audit/head` (seq + hash do
+  último elo, 16 B LE) é gravada por todo append da chain. Sem âncora **externa**
+  (o head publicado pelo host), uma reescrita COMPLETA da chain continua
+  indistinguível de uma legítima — limite honesto do ADR-0006; HMAC e algoritmo
+  por chain ficam para 1.8.
+- **MCP (contrato 1.7.2, sem tool/alias novo)**: `curate op=audit_verify` aceita
+  `expected_head` e devolve `tail_truncated`/`anchor_ok` em `structuredContent`.
+  `contract.json`, `serverInfo.version`, `docs/MCP.md` e o conector Python no
+  mesmo commit.
+
+**Negado com medição (W3-02)**: o modo ANN com re-ranking não atinge `recall@10 ≥
+0,80` no core (o pool de candidatos satura em 40%; o rerank não é o gargalo).
+Nada foi ligado por default e `AnnMode` não existe. Ver
+`docs/negative-results.md`.
 
 ## v1.5.0 — ativação por contexto + trajetória (aditivo)
 
@@ -164,7 +190,7 @@ Qual rota de escrita usar — a tabela que só existia lendo `engine.rs`:
 | `Sgdb::put(doc)` | doc NMD1 cru de autoria local | sim (+watermark) | todos | estável por key |
 | `Sgdb::put_operational(doc)` | dado de SISTEMA próprio (`sys/`, `hw/`, config) | **não** | todos | estável por key |
 | `import_record(rec)` | memória ALHEIA replicada (P0-5) | não | todos | DO REMETENTE |
-| `merge_remote(...)` | decisão CRDT de merge (conflito → `Conflict`) | não | todos | vencedor do clock |
+| `merge_remote_trusted(rec)` / `merge_remote_verified(rec, signer)` | decisão CRDT de merge ATESTADA (conflito → `Conflict`); `merge_remote` puro recusa (AUD-W1-03) | não | todos | vencedor do clock |
 | `put_many_raw(items)` | NMD1 CRU em massa (replicação/checkpoint) | não | **nenhum** (reindexar depois) | a do blob |
 
 Regra: overwrite operacional repetido (`hw/cpu/avx2` a cada boot) usa
@@ -1012,9 +1038,10 @@ not one universal LWW rule):
 
 The policy is consulted at two levels: version sync
 (`apply_remote_version_with_policy`; local layers return `MergeVerdict::Rejected`)
-and record merge (`Sgdb::merge_remote` — Applied/Stale/Duplicate/Conflict/
-Rejected). **Concurrent same-key memories are never silently overwritten** —
-`merge_remote` returns `Conflict`, preserves the local value and leaves the
+and record merge (`Sgdb::merge_remote_trusted`/`merge_remote_verified` —
+Applied/Stale/Duplicate/Conflict/Rejected; o `merge_remote` sem atestação
+recusa, AUD-W1-03). **Concurrent same-key memories are never silently overwritten** —
+`merge_remote_trusted` returns `Conflict`, preserves the local value and leaves the
 resolution to the cognitive layer (roadmap Phase 14/15).
 
 ## Causal DAG (v0.7 — Phase 3)
@@ -1041,7 +1068,10 @@ resolution to the cognitive layer (roadmap Phase 14/15).
   record with its side-tables; import WITHOUT ticking the local clock (the
   receiver never becomes an author of someone else's memory). Pre-v0.6
   records get a deterministic identity derived from the clock's author.
-- **`Sgdb::merge_remote(record)`** — policy-aware import (see table above).
+- **`Sgdb::merge_remote(record)`** — recusa SEMPRE (AUD-W1-03): um MDR1 sem
+  procedência não pode forjar `authority`. A entrada é
+  `merge_remote_verified(record, signer)` (transporte assinado) ou
+  `merge_remote_trusted(record)` (o próprio host) — policy-aware (tabela acima).
 - **`MemoryDelta` / `MemorySnapshot`** — wire codecs (`MDLT`/`MSNP`) that
   carry `Vec<MemoryRecord>`, replacing the pre-v0.6 stubs (`docs: Vec<u8>`).
   **Wire-safety (P1-2)**: every wire type (`ConflictRecord`, `MemoryDelta`,
@@ -1139,7 +1169,7 @@ resolution to the cognitive layer (roadmap Phase 14/15).
   (MDR1-encoded `MemoryRecord` per candidate, parallel to `candidates`) —
   evidence is self-contained: resolving does not require re-fetching the
   remote node. Wire `CFL1 v1`, bounds-checked decode.
-- **`Sgdb::merge_remote`** — on CONCURRENT verdict, upserts a
+- **`Sgdb::merge_remote_trusted`/`_verified`** — on CONCURRENT verdict, upserts a
   `ConflictRecord` in `sys/conflict/<id>` with both candidates' evidence;
   re-delivery of the same concurrent pair upserts (never duplicates).
 - **`Sgdb::conflicts()` / `conflict(id)` / `dismiss_conflict(id)`** —

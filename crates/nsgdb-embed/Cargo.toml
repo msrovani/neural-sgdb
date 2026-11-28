@@ -10,11 +10,11 @@ repository = "https://github.com/msrovani/neural-sgdb"
 neural-sgdb = { path = "../.." }
 
 [dependencies.candle-core]
-version = "0.6"
+version = "0.11"
 optional = true
 
 [dependencies.candle-nn]
-version = "0.6"
+version = "0.11"
 optional = true
 
 [dependencies.tokenizers]

@@ -14,7 +14,7 @@ Replication unit: MemoryRecord (MDR1)
 
 Wire: MemoryDelta (MDLT) / MemorySnapshot (MSNP) / ConflictRecord (CFL1)
 Transport: Transport trait + UdpTransport (demo, unauthenticated)
-Sync: CrdtMemorySync — version sync + delta pull + merge_remote
+Sync: CrdtMemorySync — version sync + delta pull + merge_remote_trusted
 ```
 
 Memories travel with state, validity, provenance and lineage — not bare
@@ -30,7 +30,8 @@ payloads.
 | L5/L7 | controlled LWW | HITL expectation |
 | L6 | relations set-add | edges accumulate |
 
-`MergePolicy` table enforced in `merge_remote` — layer semantics matter.
+`MergePolicy` table enforced in `merge_remote_trusted`/`merge_remote_verified`
+(o `merge_remote` sem atestação recusa — AUD-W1-03) — layer semantics matter.
 
 ## 3. VectorClock and causal identity (implemented)
 
@@ -46,7 +47,7 @@ Each sync round:
 
 1. **Announce** full known clock per node.
 2. **Pull** missing causal range `known+1..=v` via `keys_for_clock`.
-3. **Merge** records through `merge_remote` (Conflict preserved, never blind LWW).
+3. **Merge** records through `merge_remote_trusted` (Conflict preserved, never blind LWW).
 
 Tested: triangle mesh, partition/rejoin, relay through intermediate node,
 durable `CrdtState` (`state()`/`restore()`).
@@ -78,8 +79,11 @@ is edge-directed per round (see ROADMAP.md).
   necessarily converge (content does).
 - **`ConflictRecord`** — local merge evidence; not a replicated MDR1 unit.
 - **Physical delete does NOT propagate** — `forget_purge`/`delete` remove the
-  doc and its side-tables locally, but `merge_remote` re-adopts a peer copy
-  on the next sync (missing local + live remote record = clean adoption).
+  doc and its side-tables locally. `forget_purge` deixa um marcador
+  `sys/forgotten/<memory_id>` (AUD-W1-07) que o boundary de import consulta:
+  a memória esquecida NÃO é re-adotada no próximo sync. `delete` puro (sem
+  marcador) segue re-adotando um peer copy (missing local + live remote
+  record = clean adoption).
   State/validity changes (invalidate-not-delete) DO travel via side-metadata;
   tombstones do not — there is no replicated tombstone set yet. Deleting
   shared memory requires out-of-band coordination (or per-node purge).

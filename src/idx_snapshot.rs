@@ -36,7 +36,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const IDX_MAGIC: &[u8; 4] = b"IDX1";
-pub const IDX_VERSION: u8 = 1;
+/// v2 (AUD-W1-04): o blob carrega `own_clock_watermark` + `clock_index`.
+/// Snapshot v1 (sem relogio) é recusado no decode → o `open` cai para o
+/// rebuild completo invece de montar com watermark 0 (colisão de versão).
+pub const IDX_VERSION: u8 = 2;
 
 /// Snapshot do índice derivado (um "TKCK para os índices").
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +72,13 @@ pub struct IndexSnapshot {
     /// são re-assinados no mount (contador de processo) — o fp resolve via
     /// id_to_sk, então a pareamento sk→words é o que preserva o fingerprint.
     pub bq_entries: Vec<(String, Vec<u64>)>,
+    /// v2 (AUD-W1-04): watermark do relógio PRÓPRIO no momento do snapshot.
+    /// Sem ele o fast-mount abria com 0 e o primeiro `put` reproduzia um
+    /// `version_id` histórico (colisão em `sys/version/` e `parent_ids`).
+    pub own_clock_watermark: u64,
+    /// v2: vínculos `(nó, contador) → storage keys` do `clock_index`, para o
+    /// mount restaurar `changes_since`/`keys_for_clock`/`export_delta`.
+    pub clock_index: Vec<(u8, u64, Vec<String>)>,
 }
 
 /// Entrada derivada: uma key do ART + os vetores vivos associados (o
@@ -151,6 +161,18 @@ impl IndexSnapshot {
             out.extend_from_slice(&(words.len() as u16).to_le_bytes());
             for w in words {
                 out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        // v2 (AUD-W1-04): relógio próprio + vínculos versão↔doc.
+        out.extend_from_slice(&self.own_clock_watermark.to_le_bytes());
+        out.extend_from_slice(&(self.clock_index.len() as u32).to_le_bytes());
+        for (node, counter, sks) in &self.clock_index {
+            out.push(*node);
+            out.extend_from_slice(&counter.to_le_bytes());
+            out.extend_from_slice(&(sks.len() as u32).to_le_bytes());
+            for sk in sks {
+                out.extend_from_slice(&(sk.len() as u16).to_le_bytes());
+                out.extend_from_slice(sk.as_bytes());
             }
         }
         out
@@ -327,6 +349,40 @@ impl IndexSnapshot {
             }
             bq_entries.push((sk, words));
         }
+        // v2 (AUD-W1-04): watermark + clock_index (append no fim do blob).
+        let own_clock_watermark = rd_u64(data, off).ok_or("trunc watermark")?;
+        off += 8;
+        let nclock = rd_u32(data, off).ok_or("trunc nclock")? as usize;
+        off += 4;
+        if nclock > (1 << 20) {
+            return Err("nclock over limit");
+        }
+        let mut clock_index = Vec::with_capacity(nclock.min(1 << 16));
+        for _ in 0..nclock {
+            let node = *data.get(off).ok_or("trunc clk_node")?;
+            off += 1;
+            let counter = rd_u64(data, off).ok_or("trunc clk_ctr")?;
+            off += 8;
+            let nsk = rd_u32(data, off).ok_or("trunc clk_nsk")? as usize;
+            off += 4;
+            if nsk > (1 << 16) {
+                return Err("clk nsk over limit");
+            }
+            let mut sks = Vec::with_capacity(nsk.min(1 << 12));
+            for _ in 0..nsk {
+                let sl = rd_u16(data, off).ok_or("trunc clk_slen")? as usize;
+                off += 2;
+                if sl > crate::limits::MAX_KLEN {
+                    return Err("clk slen over limit");
+                }
+                let sb = data
+                    .get(off..off.checked_add(sl).ok_or("clk slen overflow")?)
+                    .ok_or("trunc clk_sk")?;
+                off += sl;
+                sks.push(core::str::from_utf8(sb).map_err(|_| "utf8 clk_sk")?.into());
+            }
+            clock_index.push((node, counter, sks));
+        }
         // coerência de era: dims declaradas ⇔ counts (o fast-mount recusa um
         // snapshot onde os dois lados discordam — é corrupção, não política).
         if indexed_dims.len() != corpus_counts.len() {
@@ -354,6 +410,8 @@ impl IndexSnapshot {
             lexical_doc_len,
             lexical_n_docs,
             bq_entries,
+            own_clock_watermark,
+            clock_index,
         })
     }
 }
@@ -389,6 +447,11 @@ pub const IDX2_VERSION: u8 = 1;
 pub const IDX2_CHUNK_LEN: usize = 256 * 1024;
 /// Teto de partes: 64 KiB de keys reservadas bastam (16 MiB de snapshot).
 pub const IDX2_MAX_PARTS: usize = 64 * 1024;
+
+/// AUD-W1-13: teto do blob IDX1 reconstruído/montado. `total_len` é u32 e um
+/// header forjado de 256 MiB+ faria `Vec::with_capacity` abortar antes de
+/// qualquer validação de conteúdo.
+pub const IDX2_MAX_TOTAL: usize = 256 * 1024 * 1024;
 
 /// Chave de storage do chunk NN (formato fixo `p/%04x`).
 pub fn idx2_part_key(part: usize) -> String {
@@ -434,7 +497,11 @@ impl Idx2Header {
         let total = rd_u32(data, 21).ok_or(Idx2Error)?;
         let chunk = rd_u32(data, 25).ok_or(Idx2Error)?;
         let parts = rd_u32(data, 29).ok_or(Idx2Error)?;
-        if chunk == 0 || parts == 0 || parts as usize > IDX2_MAX_PARTS {
+        if chunk == 0
+            || parts == 0
+            || parts as usize > IDX2_MAX_PARTS
+            || total as usize > IDX2_MAX_TOTAL
+        {
             return Err(Idx2Error);
         }
         // coerência: n_parts cobre total_len com chunks de chunk_len
@@ -482,12 +549,19 @@ pub fn idx2_join(header: &Idx2Header, parts: &[Option<Vec<u8>>]) -> Result<Vec<u
     if parts.len() != header.n_parts as usize {
         return Err(Idx2Error);
     }
-    let mut out = Vec::with_capacity(header.total_len as usize);
+    // AUD-W1-13: cap ANTES do with_capacity; offsets derivados de u32 em
+    // checked_mul (usize de 32 bits fazzia wrap e a checagem de tamanho passar).
+    if header.total_len as usize > IDX2_MAX_TOTAL {
+        return Err(Idx2Error);
+    }
+    let chunk_len = header.chunk_len as usize;
+    let total_len = header.total_len as usize;
+    let mut out = Vec::with_capacity(total_len);
     for (i, p) in parts.iter().enumerate() {
         let bytes = p.as_ref().ok_or(Idx2Error)?;
         let expect = {
-            let start = i * header.chunk_len as usize;
-            (header.total_len as usize).saturating_sub(start).min(header.chunk_len as usize)
+            let start = i.checked_mul(chunk_len).ok_or(Idx2Error)?;
+            total_len.saturating_sub(start).min(chunk_len)
         };
         if bytes.len() != expect {
             return Err(Idx2Error);
@@ -530,6 +604,8 @@ mod tests {
             lexical_doc_len: vec![("md/L4/fp/0".into(), 5u32)],
             lexical_n_docs: 2,
             bq_entries: vec![("md/L4/fp/0".into(), vec![0b1010u64, 3u64])],
+            own_clock_watermark: 77,
+            clock_index: vec![(1, 42, vec!["md/L4/fp/0".into()])],
         };
         let enc = s.encode();
         assert_eq!(&enc[0..4], IDX_MAGIC);
@@ -552,6 +628,8 @@ mod tests {
             lexical_doc_len: vec![],
             lexical_n_docs: 0,
             bq_entries: vec![],
+            own_clock_watermark: 0,
+            clock_index: vec![],
         };
         let d = IndexSnapshot::decode(&s.encode()).unwrap();
         assert_eq!(d, s);
@@ -582,6 +660,8 @@ mod tests {
             lexical_doc_len: vec![("md/L4/k".into(), 4u32)],
             lexical_n_docs: 1,
             bq_entries: vec![("md/L4/k".into(), vec![7u64])],
+            own_clock_watermark: 9,
+            clock_index: vec![(0, 9, vec!["md/L4/k".into()])],
         };
         let enc = s.encode();
         for cut in 0..enc.len() {
@@ -627,6 +707,24 @@ mod tests {
             let _ = Idx2Header::decode(&enc[..cut]);
         }
         let _ = Idx2Header::decode(&b"XXXX                           "[..]);
+    }
+
+    /// AUD-W1-13 — mutação que deve falhar: `with_capacity(total_len)` antes
+    /// do cap (256 MiB+ alocados/abortados por header forjado).
+    #[test]
+    fn idx2_join_rejects_total_len_above_cap() {
+        let total = (IDX2_MAX_TOTAL + 1) as u32;
+        let h = Idx2Header {
+            fingerprint: 0,
+            written_at: 0,
+            total_len: total,
+            chunk_len: total,
+            n_parts: 1,
+        };
+        let parts: Vec<Option<Vec<u8>>> = vec![None];
+        assert!(idx2_join(&h, &parts).is_err());
+        // o header sozinho também é recusado no decode
+        assert!(Idx2Header::decode(&h.encode()).is_err());
     }
 
     #[test]
