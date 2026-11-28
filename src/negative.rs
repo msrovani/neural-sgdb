@@ -92,12 +92,12 @@ impl AbsenceEntry {
         let mut off = 25usize;
         let slen = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
         off += 2;
-        let scope_bytes = data.get(off..off + slen)?;
+        let scope_bytes = data.get(off..off.checked_add(slen)?)?;
         let scope = core::str::from_utf8(scope_bytes).ok()?.into();
         off += slen;
         let qlen = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
         off += 2;
-        let query_bytes = data.get(off..off + qlen)?;
+        let query_bytes = data.get(off..off.checked_add(qlen)?)?;
         let query = core::str::from_utf8(query_bytes).ok()?.into();
         off += qlen;
         Some((

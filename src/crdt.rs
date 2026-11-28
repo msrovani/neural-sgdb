@@ -400,7 +400,14 @@ pub struct CrdtMemorySync {
     pub node_versions: Vec<(u8, u64)>,
     /// Versões concorrentes preservadas (memória que LWW cego apagaria).
     /// Expostas para a camada superior resolver (multi-value, Doc 04 §2).
+    /// Teto `MAX_CONFLICTS` (v1.6.0-fix, auditoria): um transporte não
+    /// autenticado podia empurrar versões concorrentes novas sem parar e
+    /// crescer a lista sem limite (DoS de memória em nó embarcado) — acima do
+    /// teto, novas entradas NÃO entram e `conflicts_saturated` fica `true`
+    /// (o core reporta; nunca mente que preservou).
     pub conflicts: Vec<MemoryVersion>,
+    /// `true` quando o teto `MAX_CONFLICTS` descartou entrada nova.
+    pub conflicts_saturated: bool,
     /// #10: deltas locais ainda NÃO entregues (versões desde o último sync).
     /// Sync envia só o que cada peer ainda não viu (δ-CRDT).
     pending: Vec<u64>,
@@ -486,6 +493,15 @@ impl CrdtState {
     }
 }
 
+/// Teto de conflitos preservados por agente (v1.6.0-fix, auditoria — ver
+/// doc do campo `conflicts`). 4096 = ordem de grandeza acima de qualquer mesh
+/// legítima; sinalizado por `conflicts_saturated` quando estoura.
+pub const MAX_CONFLICTS: usize = 4096;
+
+/// Teto de pacotes drenados por `recv_crdt` (v1.6.0-fix, auditoria): o drain
+/// em loop até WouldBlock podia crescer sem limite sob flood UDP.
+pub const MAX_DRAIN_PER_SYNC: usize = 1024;
+
 impl CrdtMemorySync {
     pub const fn new(node_id: u8) -> Self {
         Self {
@@ -497,6 +513,7 @@ impl CrdtMemorySync {
             pending: Vec::new(),
             last_sync_at: None,
             active: false,
+            conflicts_saturated: false,
         }
     }
 
@@ -621,7 +638,15 @@ impl CrdtMemorySync {
         if has_other_state {
             // versão de peer não causada pelo nosso estado → concorrente
             if !self.conflicts.iter().any(|c| c.node_id == node && c.version == v) {
-                self.conflicts.push(MemoryVersion { node_id: node, version: v });
+                // v1.6.0-fix (auditoria): teto — sem ele, um flood de
+                // `(node, versão crescente)` num transporte não autenticado
+                // crescia `conflicts` sem limite (e o `.any` de dedupe tornava
+                // cada pacote O(len), O(N²) no total). Satura + reporta.
+                if self.conflicts.len() >= MAX_CONFLICTS {
+                    self.conflicts_saturated = true;
+                } else {
+                    self.conflicts.push(MemoryVersion { node_id: node, version: v });
+                }
             }
             MergeVerdict::Conflict
         } else {
@@ -793,6 +818,13 @@ impl Transport for UdpTransport {
                     vb.copy_from_slice(&self.buf[1..9]);
                     let v = u64::from_le_bytes(vb);
                     out.push((node, v));
+                    // v1.6.0-fix (auditoria): cap no drain — sem teto, um flood
+                    // UDP enche a RAM antes do WouldBlock. Anúncios perdidos
+                    // são recuperáveis por desenho: o watermark do peer não
+                    // avança e o próximo pull_delta puxa a faixa faltante.
+                    if out.len() >= MAX_DRAIN_PER_SYNC {
+                        break;
+                    }
                 }
                 Ok(_) => continue,
                 Err(_) => break, // WouldBlock / erro → drena o que veio
@@ -911,6 +943,27 @@ mod tests {
         assert_eq!(t2.delta_calls, 2, "peer fresco recebe todos os deltas");
         // após o sync, pendentes limpos
         assert_eq!(b.pending_deltas(), 0);
+    }
+
+    #[test]
+    fn conflicts_are_bounded_under_flood() {
+        // v1.6.0-fix (auditoria): flood de versões concorrentes (transporte
+        // não autenticado) crescia `conflicts` sem teto. Teto + sinal honesto
+        // de saturação. Morre sem o fix: len = MAX+100 e flag ausente.
+        let mut a = CrdtMemorySync::new(1);
+        a.record_change(); // own_writes > 0 → todo peer vira concorrente
+        for v in 1..=(MAX_CONFLICTS as u64 + 100) {
+            let verdict = a.apply_remote_version(2, v);
+            assert_eq!(verdict, MergeVerdict::Conflict);
+        }
+        assert_eq!(a.conflicts.len(), MAX_CONFLICTS, "teto de conflitos respeitado");
+        assert!(a.conflicts_saturated, "saturação reportada, nunca silêncio");
+        // mesh pequena real: nada satura, conflito único preservado
+        let mut b = CrdtMemorySync::new(1);
+        b.record_change();
+        assert_eq!(b.apply_remote_version(3, 1), MergeVerdict::Conflict);
+        assert_eq!(b.conflicts.len(), 1);
+        assert!(!b.conflicts_saturated);
     }
 
     #[test]

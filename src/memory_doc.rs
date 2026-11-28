@@ -1022,6 +1022,15 @@ impl MemoryMeta {
         } else {
             scope_dims
         };
+        // v1.6.0-fix (auditoria): os setters clampan e recusam não-finito, mas
+        // os BYTES no storage (`sys/meta/`) ou num record replicado podem ter
+        // NaN/Inf — e `reinforce`/`feedback` fazem `(meta + d).clamp(0,1)`,
+        // que PRESERVA NaN e o grava de volta (NaN se perpetua). O recall
+        // ponderado e o arbitration leem estes campos direto. Saneia no
+        // decode (choque único de leitura): não-finito → neutro 0.5; fora de
+        // [0,1] → clamp. Metas legítimas são bit-idênticas.
+        let confidence = sanitize_unit(confidence);
+        let importance = sanitize_unit(importance);
         Ok(MemoryMeta {
             memory_id,
             version_id,
@@ -1283,7 +1292,7 @@ impl MemoryDoc {
         // externos — helpers `rd_u32`/`rd_u64` retornam Option (bounds-checked)
         let klen = rd_u32(data, off).ok_or("trunc keylen")? as usize;
         off += 4;
-        if off + klen > data.len() {
+        if off.checked_add(klen).ok_or("keylen overflow")? > data.len() {
             return Err("trunc key");
         }
         let key = core::str::from_utf8(&data[off..off + klen])
@@ -1294,7 +1303,7 @@ impl MemoryDoc {
         off += n;
         let plen = rd_u32(data, off).ok_or("trunc plen")? as usize;
         off += 4;
-        if off + plen > data.len() {
+        if off.checked_add(plen).ok_or("plen overflow")? > data.len() {
             return Err("trunc payload");
         }
         let payload = data[off..off + plen].to_vec();
@@ -1307,7 +1316,10 @@ impl MemoryDoc {
         let bitvec = if has_bv == 1 {
             let n = rd_u32(data, off).ok_or("trunc bvlen")? as usize;
             off += 4;
-            if off + n * 8 > data.len() {
+            if off.checked_add(n.checked_mul(8).ok_or("bvlen overflow")?)
+                .ok_or("bvlen overflow")?
+                > data.len()
+            {
                 return Err("trunc bv");
             }
             let mut bv = Vec::with_capacity(n);
@@ -1397,11 +1409,11 @@ impl MemoryRecord {
         }
         let state = MemoryState::from_u8(data[4]).ok_or("bad record state")?;
         let vflag = data[5];
-        let mut off = 6;
+        let mut off: usize = 6;
         let validity = match vflag {
             0 => None,
             1 => {
-                if off + 16 > data.len() {
+                if off.checked_add(16).ok_or("validity overflow")? > data.len() {
                     return Err("trunc validity");
                 }
                 let from = u64::from_le_bytes(data[off..off + 8].try_into().map_err(|_| "v")?);
@@ -1421,7 +1433,7 @@ impl MemoryRecord {
                 off += 1;
                 let mlen = rd_u32(data, off).ok_or("trunc metalen")? as usize;
                 off += 4;
-                if off + mlen > data.len() {
+                if off.checked_add(mlen).ok_or("metalen overflow")? > data.len() {
                     return Err("trunc meta");
                 }
                 let m = MemoryMeta::decode(&data[off..off + mlen]).map_err(|_| "bad meta")?;
@@ -1457,6 +1469,18 @@ fn rd_u16(data: &[u8], off: usize) -> Option<u16> {
 fn rd_f32(data: &[u8], off: usize) -> Option<f32> {
     let b = data.get(off..off.checked_add(4)?)?;
     Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Saneia campo de unidade [0,1] lido de bytes externos (decode MDM1):
+/// não-finito (NaN/±Inf) → neutro 0.5; fora da faixa → clamp. Os setters
+/// (`set_importance`/`set_confidence`) já recusam não-finito na escrita —
+/// isto cobre o caminho que eles não controlam: bytes hostis no storage ou
+/// num record replicado (ver comentário no `MemoryMeta::decode`).
+fn sanitize_unit(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.5;
+    }
+    v.clamp(0.0, 1.0)
 }
 
 /// Lê u64 LE em `off` sem unwrap — `None` se fora dos limites.
@@ -1903,6 +1927,24 @@ mod tests {
             model_id: String::from("all-MiniLM-L6-v2-384"),
             authority: 0,
         }
+    }
+
+    #[test]
+    fn meta_decode_sanitizes_non_finite_and_out_of_range() {
+        // v1.6.0-fix (auditoria): bytes hostis no storage / num record
+        // replicado podiam carregar NaN/Inf em `confidence`/`importance` —
+        // e `(meta + d).clamp(0,1)` em `reinforce`/`feedback` PRESERVA NaN,
+        // gravando-o de volta. O decode saneia (não-finito → 0.5; fora de
+        // [0,1] → clamp). Morre sem o fix: decode devolvia NaN cru.
+        let mut m = sample_meta();
+        m.confidence = f32::NAN;
+        m.importance = 7.5; // fora de [0,1] — bit-existente no wire
+        let dec = MemoryMeta::decode(&m.encode()).unwrap();
+        assert_eq!(dec.confidence, 0.5, "NaN → neutro, nunca NaN persistido");
+        assert_eq!(dec.importance, 1.0, "fora de [0,1] → clamp");
+        // metas legítimas são bit-idênticas (nenhuma mudança de comportamento)
+        let ok = sample_meta();
+        assert_eq!(MemoryMeta::decode(&ok.encode()).unwrap(), ok);
     }
 
     #[test]

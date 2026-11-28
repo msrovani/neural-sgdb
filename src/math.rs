@@ -43,7 +43,9 @@
 ///
 /// Precisão: ~1e-7 relativo (teste `sqrt_matches_std`).
 pub(crate) fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
+    // NaN nunca entra (não satisfaz `x <= 0.0`) — contamina o ranking igual
+    // um `x` negativo contaminaria. Guarda explícita (v1.6.0-fix, auditoria).
+    if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }
     let mut y = x;
@@ -63,7 +65,9 @@ pub(crate) fn sqrt_f32(x: f32) -> f32 {
 /// `ln_worst_case_error_is_bounded`. Ver a nota do módulo: melhorar a série é
 /// mudança deliberada de scores, não refactor.
 pub(crate) fn ln_f32(x: f32) -> f32 {
-    if x <= 0.0 {
+    // NaN não satisfaz `x <= 0.0` e ia atravessar a série (devolvendo ~+89
+    // em vez do clamp) — guard explícita (v1.6.0-fix, auditoria).
+    if !x.is_finite() || x <= 0.0 {
         return -3.0; // clamp: log de 0/neg não usado no BM25
     }
     let bits = x.to_bits();

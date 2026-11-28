@@ -376,6 +376,24 @@ impl AiosDatabaseEngine {
         if doc.key.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(SgdbError::Invalid("key contains control"));
         }
+        // v1.6.0-fix (auditoria): embedding DECLARADO (bitvec) com payload
+        // não-finito envenena o recall — o rescore FP32 vira NaN e o cast
+        // `as u32` satura para 0 (score "perfeito" para todo query), e
+        // `corpus_add` rejeita o vetor (divergência BQ×corpus permanente no
+        // `validate`). A guarda existia só no `remember_semantic`
+        // (`check_embedding`); os caminhos crus (`put`/`put_operational`/
+        // `import_record`/`merge_remote`) desviavam dela — um peer hostil
+        // injetava memória que liderava todo recall. NOTA: de propósito NÃO
+        // valida a LARGURA do bitvec aqui — put cru com bitvec de outra
+        // largura + `rebuild_indices()` é o mecanismo DOCUMENTADO de
+        // migração de era (ADR-0007).
+        if doc.bitvec.is_some() && doc.layer.carries_embedding() {
+            if let Some(v) = Self::payload_floats(&doc.payload) {
+                if v.iter().any(|x| !x.is_finite()) {
+                    return Err(SgdbError::Invalid("embedding contains NaN/Inf"));
+                }
+            }
+        }
         if tick_local {
             doc.clock.tick(self.node_id);
             // Monotonia do contador próprio através de overwrites e restarts:
@@ -516,6 +534,14 @@ impl AiosDatabaseEngine {
                 }
             }
         };
+        // v1.6.0-fix (auditoria): a janela MAX_PARENT_IDS só era aplicada no
+        // ramo bump_version — os ramos de import/replicação empurravam
+        // parent_ids sem teto (a write-amplification O(N) que o fix do
+        // AI-user audit enterrou no caminho local podia voltar pela
+        // replicação). Trunca no lugar ÚNICO, cobrindo todos os ramos.
+        while m.parent_ids.len() > crate::limits::MAX_PARENT_IDS {
+            m.parent_ids.remove(0);
+        }
         // overflow do relógio dinâmico persiste com a meta (o NMD1 não guarda)
         m.clock_overflow = doc.clock.overflow.clone();
         // índice reverso: version_id → (chave + meta da PRÓPRIA versão)
@@ -1691,7 +1717,10 @@ fn create_resolution_record_if_concurrent(
     /// E o tick — sem ele o chamador nao consegue retomar de onde parou.
     pub fn changes_since_clock(&self, node: u8, since: u64) -> Vec<(u64, String)> {
         let mut out = Vec::new();
-        for ((n, c), keys) in self.clock_index.range((node, since + 1)..=(node, u64::MAX)) {
+        // saturating: `since = u64::MAX` (hostil/curioso) não pode estourar —
+        // em debug era panic, em release wrapava para 0 e devolvia o histórico
+        // INTEIRO (v1.6.0-fix, auditoria).
+        for ((n, c), keys) in self.clock_index.range((node, since.saturating_add(1))..=(node, u64::MAX)) {
             if *n == node {
                 for k in keys {
                     out.push((*c, k.clone()));
@@ -1703,7 +1732,8 @@ fn create_resolution_record_if_concurrent(
 
     pub fn keys_since_clock(&self, node: u8, since: u64) -> Vec<String> {
         let mut out = Vec::new();
-        for ((n, _c), keys) in self.clock_index.range((node, since + 1)..=(node, u64::MAX)) {
+        // saturating: idem `changes_since_clock` (v1.6.0-fix, auditoria).
+        for ((n, _c), keys) in self.clock_index.range((node, since.saturating_add(1))..=(node, u64::MAX)) {
             if *n == node {
                 out.extend(keys.iter().cloned());
             }
@@ -2206,6 +2236,25 @@ fn create_resolution_record_if_concurrent(
                 }
             }
         }
+        self.purge_slot(sk)?;
+        // v1.6.0-fix (auditoria): o companion `/L2/` é o MESMO datum em forma
+        // de texto — deixá-lo vivo mantinha o TEXTO da memória deletada
+        // recuperável por 4 rotas (recall lexical, `text_of`,
+        // `resources/read`, `changes_since`), contradizendo o contrato do
+        // `forget_purge` ("a memória some do recall; a evidência que sobrevive
+        // é o elo de auditoria"). Companion não é memória independente: morre
+        // com o primário. Idempotente — sem companion, purge é no-op.
+        if crate::ctype::key_carries_embedding(sk) {
+            self.purge_slot(&crate::sgdb::companion_key(sk))?;
+        }
+        Ok(existed)
+    }
+
+    /// Remove o slot INTEIRO de uma storage key (doc + side-tables + entradas
+    /// em TODOS os índices derivados). Corpo extraído do `delete` (v1.6.0-fix)
+    /// para a cascata do companion reusar o MESMO código — regra única, N sites
+    /// (a cópia divergiria no N-ésimo, lição v1.1.25).
+    fn purge_slot(&mut self, sk: &str) -> Result<(), SgdbError> {
         self.storage.delete(sk.as_bytes())?;
         self.ram_l0l1.remove(sk);
         // side-tables da memória morrem com ela (estado + validade + meta)
@@ -2250,7 +2299,7 @@ fn create_resolution_record_if_concurrent(
                 }
             }
         }
-        Ok(existed)
+        Ok(())
     }
 
     /// Exporta uma memória como UNIDADE de replicação (P0-5): doc NMD1 com

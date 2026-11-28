@@ -75,7 +75,7 @@ impl TriggerRule {
         }
         let plen = u16::from_le_bytes([*data.get(5)?, *data.get(6)?]) as usize;
         let mut off = 7usize;
-        let pat_bytes = data.get(off..off + plen)?;
+        let pat_bytes = data.get(off..off.checked_add(plen)?)?;
         let pattern = core::str::from_utf8(pat_bytes).ok()?.into();
         off += plen;
         let n = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
@@ -84,7 +84,7 @@ impl TriggerRule {
         for _ in 0..n {
             let elen = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
             off += 2;
-            let ns_bytes = data.get(off..off + elen)?;
+            let ns_bytes = data.get(off..off.checked_add(elen)?)?;
             // namespace vazio = regra sem efeito; recusa em vez de aceitar lixo
             if elen == 0 {
                 return None;

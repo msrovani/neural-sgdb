@@ -4526,12 +4526,27 @@ impl Sgdb {
         self.rebuild_indices()?;
         // 4) marcador de rollback no ledger (mantém a chain honesta)
         let digest = self.state_digest()?;
-        let prev_hash = match self.engine.storage_get(&key)? {
-            Some(b) => crate::audit::audit_hash(&b),
+        // v1.6.0-fix (auditoria): o marcador de rollback era gravado em
+        // `seq+1` SEM verificar colisão — um rollback para um checkpoint ANTIGO
+        // sobrescrevia elos posteriores (forget/resolve/checkpoint), destruindo
+        // evidência e quebrando a chain (`prev_hash` do seq+2 apontava para o
+        // conteúdo antigo). Ledger é APPEND-ONLY: o marcador vai no TIP
+        // (`last+1`), com `prev_hash` do elo atual — evidência preservada,
+        // chain íntegra, rollback auditável.
+        let last = self.engine.audit_last_seq()?;
+        let marker_seq = last.map(|l| l.saturating_add(1)).unwrap_or(0);
+        let prev_hash = match last {
+            Some(l) => match self
+                .engine
+                .storage_get(&crate::audit::audit_key(l))?
+            {
+                Some(b) => crate::audit::audit_hash(&b),
+                None => 0,
+            },
             None => 0,
         };
         let marker = crate::audit::AuditEntry {
-            seq: seq.saturating_add(1),
+            seq: marker_seq,
             prev_hash,
             ts: e.ts,
             op: crate::audit::AUDIT_OP_ROLLBACK,
@@ -5534,7 +5549,17 @@ impl Sgdb {
                         let nq: f32 = query_emb.iter().map(|a| a * a).sum::<f32>();
                         let nd: f32 = docv.iter().map(|b| b * b).sum::<f32>();
                         if nq > 0.0 && nd > 0.0 {
-                            Some((dot / (nq * nd)).max(0.0))
+                            // v1.6.0-fix (auditoria): o contrato do campo é
+                            // COSENO 0..1 ("1 = idêntico", doc de
+                            // `CandidateSignals.sim_vec`), mas faltava o
+                            // `sqrt`: `dot/(nq*nd)` serve `cos/(‖q‖·‖d‖)` —
+                            // 16–36x menor para embeddings reais (não
+                            // unitários), então qualquer limiar calibrado em
+                            // cosseno nunca disparava. Mesma fórmula do
+                            // rescore canônico (`fp32_dist_u32`, que usa
+                            // `sqrt_f32(nq*nd)`). `.max(0.0)` mantém o
+                            // contrato 0..1 (sinal de direção oposta é 0).
+                            Some((dot / sqrt_f32(nq * nd)).max(0.0))
                         } else {
                             None
                         }
@@ -7722,6 +7747,29 @@ mod tests {
     }
 
     #[test]
+    fn candidate_signals_sim_vec_is_real_cosine_for_non_unit_vectors() {
+        // v1.6.0-fix (auditoria): sem o `sqrt`, `dot/(nq*nd)` servia
+        // `cos/(norm_q*norm_d)` — para q=[1,0] e d=[2,0] dava 0.5 em vez de
+        // 1.0. O contrato do campo (`CandidateSignals.sim_vec`) é COSENO
+        // 0..1 ("1 = idêntico") para QUALQUER norma — embeddings reais
+        // (MiniLM, etc.) não são unitários. Morre sem o fix (0.5 ≠ 1.0).
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_semantic("doc", "deploy ring", &[2.0, 0.0]).unwrap();
+        let cands = db
+            .recall_candidates(&[1.0, 0.0], "deploy ring", &[], 5, 0)
+            .unwrap();
+        let c = cands
+            .iter()
+            .find(|c| c.key == "md/L4/doc")
+            .expect("candidato semântico no pool");
+        let got = c.sim_vec.expect("sim_vec decomposto");
+        assert!(
+            (got - 1.0).abs() < 1e-5,
+            "sim_vec deve ser cosseno (1.0 p/ vetores paralelos), got {got}"
+        );
+    }
+
+    #[test]
     fn recall_candidates_decomposes_signals() {
         // ADR-0017 Movimento 3 (Eq. 8/23 do Jev-Mem): o prefetch devolve os
         // sinais SEPARADOS — o controlador pondera, o core não decide.
@@ -8395,6 +8443,24 @@ mod tests {
     }
 
     #[test]
+    fn delete_cascades_to_companion_text() {
+        // v1.6.0-fix (auditoria): deletar o primário L4 deixava o companion
+        // `/L2/` VIVO — o TEXTO da memória "purgada" continuava recuperável
+        // por recall lexical / text_of / resources. Morre sem o fix (o
+        // companion sobrevive nas 3 rotas abaixo).
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_semantic("segredo", "texto do segredo apagado", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        assert!(db.delete("md/L4/segredo").unwrap());
+        assert!(db.scan_prefix("md/L2/").unwrap().is_empty(), "companion sobreviveu ao delete");
+        assert_eq!(db.text_of("md/L4/segredo").unwrap(), "");
+        assert!(
+            db.recall_lexical("texto do segredo apagado", 5).unwrap().is_empty(),
+            "texto de memória deletada ainda é recuperável pelo lexical"
+        );
+    }
+
+    #[test]
     fn recall_deterministic() {
         // Mesma DB + mesma query + mesmo k ⇒ mesmos resultados na mesma ordem
         let mut db = Sgdb::open(InMemory::new()).unwrap();
@@ -8411,6 +8477,31 @@ mod tests {
             assert_eq!(x.key, y.key, "ordem não determinística");
             assert_eq!(x.dist.to_bits(), y.dist.to_bits());
         }
+    }
+
+    #[test]
+    fn put_raw_rejects_nan_embedding_in_declared_bitvec() {
+        // v1.6.0-fix (auditoria): `Sgdb::put`/`put_operational`/
+        // `import_record`/`merge_remote` desviavam do `check_embedding` do
+        // `remember_semantic` — um record replicado com payload NaN virava
+        // score 0 no rescore (cast `as u32` saturante) e liderava TODO
+        // recall, além de partir a invariante BQ×corpus do `validate`. A
+        // guarda mora no choke `put_inner`; morre sem ela (Ok + veneno).
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let payload: Vec<u8> = [f32::NAN, 1.0, -1.0, f32::NAN]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let mut doc = crate::memory_doc::MemoryDoc::new(
+            crate::memory_doc::MemoryLayer::L4Semantic,
+            "hostil",
+            payload,
+        );
+        doc.bitvec = Some(crate::bq::quantize_f32(&[f32::NAN, 1.0, -1.0, f32::NAN]));
+        let err = db.put(doc).expect_err("NaN em bitvec declarado deve ser rejeitado");
+        assert_eq!(err.code(), crate::storage::ErrorCode::KeyRejected);
+        // nada vazou para o índice: a memória envenenada não existe
+        assert!(db.scan_prefix("md/L4/").unwrap().is_empty());
     }
 
     #[test]
@@ -11546,6 +11637,37 @@ mod tests {
     }
 
     #[test]
+    fn rollback_to_old_checkpoint_never_clobbers_later_ledger_entries() {
+        // v1.6.0-fix (auditoria): o marcador de rollback ia para `seq+1` SEM
+        // checar colisão — rollback para checkpoint ANTIGO sobrescrevia elos
+        // posteriores (checkpoint 1, forget), destruindo evidência e quebrando
+        // a chain. Ledger é APPEND-ONLY: marcador no TIP (`last+1`). Morre sem
+        // o fix: o checkpoint 1 some (3 elos) e a chain quebra.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_text_with("r1", "versao um", RememberOptions::default()).unwrap();
+        let c0 = db.audit_checkpoint(1000).unwrap();
+        db.remember_text_with("r1", "versao dois", RememberOptions::default()).unwrap();
+        let c1 = db.audit_checkpoint(2000).unwrap();
+        assert_eq!(c1, c0 + 1);
+        let forget_seq = db.audit_forget("md/L3/r1", 3000, "hitl:req").unwrap();
+        assert_eq!(forget_seq, c1 + 1);
+        // rollback para o checkpoint ANTIGO (não-tip)
+        db.rollback_to(c0).unwrap();
+        let rep = db.audit_verify().unwrap();
+        assert!(rep.chain_intact, "chain quebrada pelo marcador de rollback");
+        assert_eq!(rep.entries, 4, "ckpt0 + ckpt1 + forget + marcador (nada sobrescrito)");
+        // o elo de forget sobreviveu intacto (evidência do esquecimento)
+        let b = db
+            .engine
+            .storage_get(&crate::audit::audit_key(forget_seq))
+            .unwrap()
+            .unwrap();
+        let e = crate::audit::AuditEntry::decode(&b).unwrap();
+        assert_eq!(e.op, crate::audit::AUDIT_OP_FORGET);
+        assert_eq!(e.snapshot[0].sk, "md/L3/r1");
+    }
+
+    #[test]
     fn forget_purge_canonical_sequence_and_audit_resolve() {
         // ISSUE 5 (triagem s413): forget_purge = tombstone → delete → elo
         // FORGET numa chamada; a memória some do recall, a evidência fica.
@@ -13719,6 +13841,18 @@ mod changes_since_tests {
             "feed nao aponta para a versao corrente"
         );
         assert_ne!(p3.changes[0].version_id, v_before, "versao nao mudou na reescrita?");
+    }
+
+    #[test]
+    fn changes_since_max_since_is_empty_not_overflow() {
+        // v1.6.0-fix (auditoria): `since = u64::MAX` no range scan fazia
+        // `since + 1` — panic em debug (overflow), wrap para 0 em release
+        // (devolvia o histórico INTEIRO). Saturating: vazio, sem panic.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_text_with("c1", "primeiro", opts("s")).unwrap();
+        let page = db.changes_since(u64::MAX, 10).unwrap();
+        assert!(page.changes.is_empty() && !page.more);
+        assert!(db.export_delta(1, u64::MAX, 10).unwrap().is_empty());
     }
 
     #[test]
