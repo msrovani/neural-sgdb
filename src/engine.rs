@@ -31,6 +31,20 @@ fn state_key(sk: &str) -> Vec<u8> {
     k
 }
 
+/// AUD-W1-07 — marcador PERSISTENTE de esquecimento (`sys/forgotten/<memory_id>`
+/// → `tick:audit_seq:storage_key`). Sobrevive ao delete físico: o mesh não
+/// ressuscita a memória no próximo sync (`merge_remote` consulta antes de
+/// adotar) e o host audita o esquecimento. Formato texto para inspeção; não é
+/// contrato de bytes com o OS (side-table local, como `sys/state/`).
+pub(crate) const FORGOTTEN_PREFIX: &str = "sys/forgotten/";
+
+fn forgotten_key(memory_id: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(FORGOTTEN_PREFIX.len() + memory_id.len());
+    k.extend_from_slice(FORGOTTEN_PREFIX.as_bytes());
+    k.extend_from_slice(memory_id.as_bytes());
+    k
+}
+
 /// Namespace lateral de validade temporal (`sys/validity/<storage_key>` →
 /// 16B: `from u64le | until u64le`). #9 (padrão Zep/Graphiti): **invalidar-não-
 /// deletar** — o doc permanece (histórico/NMD1 intacto), só marca a janela.
@@ -121,12 +135,16 @@ fn conflict_key(id: &str) -> Vec<u8> {
     k
 }
 
-fn encode_version_entry(sk: &str, m: &MemoryMeta) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + sk.len() + m.encode().len());
+fn encode_version_entry(sk: &str, m: &MemoryMeta) -> Result<Vec<u8>, SgdbError> {
+    // AUD-W1-02: valida a meta ANTES de gravar. O `encode` antigo truncava
+    // cada comprimento em u16 e gravava os bytes inteiros — acima de 65.535 o
+    // header mentia e todos os campos seguintes deslocavam.
+    let meta = m.try_encode().map_err(SgdbError::Invalid)?;
+    let mut out = Vec::with_capacity(4 + sk.len() + meta.len());
     out.extend_from_slice(&(sk.len() as u16).to_le_bytes());
     out.extend_from_slice(sk.as_bytes());
-    out.extend_from_slice(&m.encode());
-    out
+    out.extend_from_slice(&meta);
+    Ok(out)
 }
 
 fn decode_version_entry(data: &[u8]) -> Option<(String, MemoryMeta)> {
@@ -136,6 +154,19 @@ fn decode_version_entry(data: &[u8]) -> Option<(String, MemoryMeta)> {
         .into();
     let m = MemoryMeta::decode(data.get(2usize.checked_add(sklen)?..)?).ok()?;
     Some((sk, m))
+}
+
+/// Mantem apenas os ancestrais MAIS RECENTES (janela `MAX_PARENT_IDS`).
+///
+/// AUD-W1-05: a regra mora em UM lugar. Antes o teto existia so no ramo
+/// `bump_version` de `persist_meta`; import/merge e `write_meta` empilhavam
+/// sem limite e reabriam a amplificacao O(turnos^2) do AI-user audit.
+pub(crate) fn trim_parent_ids(m: &mut MemoryMeta) {
+    let max = crate::limits::MAX_PARENT_IDS;
+    if m.parent_ids.len() > max {
+        let excess = m.parent_ids.len() - max;
+        m.parent_ids.drain(0..excess);
+    }
 }
 
 fn is_ram_layer(layer: MemoryLayer) -> bool {
@@ -281,6 +312,16 @@ impl AiosDatabaseEngine {
 
     /// O backend aberto tem compactação real? (`Storage::supports_compact`).
     /// O MCP consulta antes de afirmar `compacted:true` (v1.6.2).
+    /// AUD-W1-11: estatísticas do recovery do backend (0/false quando o
+    /// backend não varre log).
+    pub fn storage_recovery_skipped_bytes(&self) -> u64 {
+        self.storage.recovery_skipped_bytes()
+    }
+
+    pub fn storage_recovery_after_gap(&self) -> bool {
+        self.storage.recovery_after_gap()
+    }
+
     pub fn storage_supports_compact(&self) -> bool {
         self.storage.supports_compact()
     }
@@ -370,8 +411,20 @@ impl AiosDatabaseEngine {
     fn put_inner(&mut self, mut doc: MemoryDoc, tick_local: bool) -> Result<u64, SgdbError> {
         // 11→1: central choke (inverso custo) — valida toda escrita antes de storage/índice,
         // fecha `merge_memories target`/`import`/`remember_episodic` bypass da facade.
-        if doc.key.is_empty() || doc.key.len() > 4096 {
+        if doc.key.is_empty() || doc.key.len() > crate::limits::MAX_KLEN {
             return Err(SgdbError::Invalid("key length"));
+        }
+        if doc.payload.len() > crate::limits::MAX_VLEN {
+            return Err(SgdbError::Invalid("payload above MAX_VLEN"));
+        }
+        if doc.layer.carries_embedding() {
+            let dim = match &doc.bitvec {
+                Some(bv) => bv.len().saturating_mul(64),
+                None => doc.payload.len() / 4,
+            };
+            if dim > crate::limits::MAX_EMBEDDING_DIM {
+                return Err(SgdbError::Invalid("embedding above MAX_EMBEDDING_DIM"));
+            }
         }
         if doc.key.contains('#') || doc.key.contains('\0') {
             return Err(SgdbError::Invalid("key contains # or NUL"));
@@ -406,34 +459,47 @@ impl AiosDatabaseEngine {
                 "storage key is a prefix of an existing key (ART requires non-prefix keys)",
             ));
         }
+        // AUD-W1-02: valida a meta ANTES de gravar qualquer byte. Sem isto um
+        // `scope`/`reason` > u16::MAX era truncado no header e a meta ficava
+        // ilegivel para sempre (e o doc ja estava no storage).
+        if let Some(m) = &doc.meta {
+            m.try_encode().map_err(SgdbError::Invalid)?;
+        }
         let blob = doc.encode();
-        // Recriação da mesma key: um tombstone de deleção antigo não pode
-        // mascarar o retorno da memória no feed incremental.
-        let _ = self.clear_delete_tombstone(&sk);
 
-        // ADC-lite: overwrite de L4/L5 subtrai o vetor ANTIGO da média antes
-        // de somar o novo (sem isso o overwrite contaria 2x). Um get a mais
-        // no write (não-hot) mantém a média exata sem scan.
+        // ADC-lite (AUD-W1-06): le o vetor ANTIGO mas so o subtrai da media
+        // DEPOIS do write confirmado. Antes, um `put` que falhava por limite
+        // ja tinha tirado o vetor de `corpus_sums` — a media derivava e o
+        // estado nao voltava atras.
+        let mut old_vec: Option<Vec<f32>> = None;
         if doc.layer.carries_embedding() {
             if let Ok(Some(old)) = self.storage.get(sk.as_bytes()) {
                 if let Ok(old_doc) = MemoryDoc::decode(&old) {
-                    if let Some(v) = Self::payload_floats(&old_doc.payload) {
-                        self.unnote_vec(&v);
-                    }
+                    old_vec = Self::payload_floats(&old_doc.payload);
                 }
             }
         }
 
+        // ORDEM (AUD-W1-06): doc → meta → indice → resolucao → media →
+        // tombstone. Nenhum delta de media/tombstone antes do write do doc.
         if is_ram_layer(doc.layer) {
             self.ram_l0l1.insert(sk.clone(), blob);
             self.ram_puts = self.ram_puts.saturating_add(1);
         } else {
             self.storage.put(sk.as_bytes(), &blob)?;
         }
+        if let Some(v) = old_vec {
+            self.unnote_vec(&v);
+        }
 
         // `persist_meta` ja le a meta existente: devolve (prior, escrita) para
         // o produtor de resolucao NAO pagar leituras extras no caminho quente.
         let (prior_meta, new_meta) = self.persist_meta(&sk, &doc, tick_local)?;
+
+        // Indice ANTES das side-tables de resolucao: se a resolucao falhar, o
+        // doc continua visivel para `recall`/`validate` (sem
+        // missing_art_index_entry).
+        self.index_doc(id, &doc, &sk);
         // v1.7.0 (chain-of-truth): overwrite de CONHECIMENTO registra a
         // resolucao numa cadeia append-only.
         //
@@ -461,11 +527,15 @@ impl AiosDatabaseEngine {
                         &reason,
                     );
                     let rk = rec.storage_key(&new_meta.memory_id);
-                    self.storage.put(rk.as_bytes(), &rec.encode())?;
+                    let rec_bytes = rec.try_encode().map_err(SgdbError::Invalid)?;
+                    self.storage.put(rk.as_bytes(), &rec_bytes)?;
                 }
             }
         }
-        self.index_doc(id, &doc, &sk);
+        // Recriacao da mesma key: um tombstone de delecao antigo nao pode
+        // mascarar o retorno da memoria no feed incremental. So depois de
+        // doc/meta/indice/resolucao confirmados — e com erro propagado.
+        self.clear_delete_tombstone(&sk)?;
         self.puts += 1;
         Ok(id)
     }
@@ -505,11 +575,9 @@ impl AiosDatabaseEngine {
                         // Janela de ancestralidade (fix AI-user audit): a meta é
                         // re-encoda e re-grava A CADA put — sem teto, o custo
                         // cresce O(turns²) no caminho overwrite (last_user/
-                        // last_asst). Mantém os ancestrais MAIS RECENTES; o
-                        // histórico completo permanece em sys/version/.
-                        while mm.parent_ids.len() > crate::limits::MAX_PARENT_IDS {
-                            mm.parent_ids.remove(0);
-                        }
+                        // last_asst). `trim_parent_ids` aplica a janela nos tres
+                        // ramos (AUD-W1-05); o historico completo permanece em
+                        // sys/version/.
                     }
                     mm.version_id = new_vid;
                 }
@@ -558,13 +626,18 @@ impl AiosDatabaseEngine {
                 }
             }
         };
+        // AUD-W1-05: TODOS os ramos, nao so o bump_version.
+        trim_parent_ids(&mut m);
         // overflow do relógio dinâmico persiste com a meta (o NMD1 não guarda)
         m.clock_overflow = doc.clock.overflow.clone();
         // índice reverso: version_id → (chave + meta da PRÓPRIA versão)
         let vid = m.version_id.clone();
+        // Serializa (e valida) ANTES de qualquer write: um meta inválido não
+        // pode deixar half-state no storage (AUD-W1-02).
+        let meta_bytes = m.try_encode().map_err(SgdbError::Invalid)?;
         self.storage
-            .put(&version_key(&vid), &encode_version_entry(sk, &m))?;
-        self.storage.put(&meta_key(sk), &m.encode())?;
+            .put(&version_key(&vid), &encode_version_entry(sk, &m)?)?;
+        self.storage.put(&meta_key(sk), &meta_bytes)?;
         self.reindex_entities(sk, &m);
         Ok((prior_meta, m))
     }
@@ -622,7 +695,12 @@ impl AiosDatabaseEngine {
 
     pub fn write_meta(&mut self, sk: &str, m: &MemoryMeta) -> Result<(), SgdbError> {
         self.materialize_ram_doc(sk)?;
-        self.storage.put(&meta_key(sk), &m.encode())?;
+        // AUD-W1-05: `add_parents`/`set_scope`/... chegam por aqui; sem a
+        // janela, `try_encode` recusaria (ou o blob cresceria sem teto).
+        let mut bounded = m.clone();
+        trim_parent_ids(&mut bounded);
+        let meta_bytes = bounded.try_encode().map_err(SgdbError::Invalid)?;
+        self.storage.put(&meta_key(sk), &meta_bytes)?;
         self.reindex_entities(sk, m);
         Ok(())
     }
@@ -684,7 +762,7 @@ fn create_resolution_record_if_concurrent(
                         1, // lost_votes: 1 version lost
                         &reason,
                     );
-                    let blob = resolution.encode();
+                    let blob = resolution.try_encode().map_err(SgdbError::Invalid)?;
                     self.storage.put(resolution_sk.as_bytes(), &blob)?
                 }
             }
@@ -906,7 +984,7 @@ fn create_resolution_record_if_concurrent(
         };
         // índice reverso também é derivado na migração (DAG consultável)
         self.storage
-            .put(&version_key(&m.version_id), &encode_version_entry(sk, &m))?;
+            .put(&version_key(&m.version_id), &encode_version_entry(sk, &m)?)?;
         self.write_meta(sk, &m)?;
         Ok(m)
     }
@@ -933,8 +1011,19 @@ fn create_resolution_record_if_concurrent(
     }
 
     fn index_doc(&mut self, id: u64, doc: &MemoryDoc, sk: &str) {
+        // AUD-W1-08: um doc vivo = UM id no BQ. O overwrite (mesma key)
+        // insere um id novo; sem remover o antigo, o pool de recall crescia
+        // com o churn e `validate` acusava drift permanentemente.
+        if let Some(old_ids) = self.sk_ids.remove(sk) {
+            for old in &old_ids {
+                self.id_to_sk.remove(old);
+            }
+            if !old_ids.is_empty() {
+                self.bq.retain(|cand| !old_ids.contains(&cand));
+            }
+        }
         self.id_to_sk.insert(id, String::from(sk));
-        self.sk_ids.entry(String::from(sk)).or_default().push(id);
+        self.sk_ids.insert(String::from(sk), alloc::vec![id]);
         // vínculo versão CRDT ↔ doc: para cada (nó, contador) do relógio.
         // O REVERSO (sk → entries) é preenchido junto — delete O(1).
         let entries = doc.clock.entries();
@@ -1062,11 +1151,17 @@ fn create_resolution_record_if_concurrent(
                         self.own_clock_watermark = c;
                     }
                 }
+                // AUD-W1-09: o overflow da meta também entra no índice
+                // versão↔doc; sem isto, após restart, docs com contador
+                // além do 8º nó sumiam de `export_delta`/`keys_for_clock`.
+                let sk_meta = String::from_utf8_lossy(&mk[9..]).into_owned();
+                let overflow = m.clock_overflow.clone();
+                self.index_clock_entries(&sk_meta, &overflow);
                 // re-escrita idempotente do índice reverso (derivado da meta;
                 // reconstruível — storage = fonte da verdade)
                 let sk = String::from_utf8_lossy(&mk[9..]).into_owned(); // strip sys/meta/
                 self.storage
-                    .put(&version_key(&m.version_id), &encode_version_entry(&sk, &m))?;
+                    .put(&version_key(&m.version_id), &encode_version_entry(&sk, &m)?)?;
                 // índice de entidades (derivado, reconstruível)
                 self.reindex_entities(&sk, &m);
             }
@@ -1126,6 +1221,14 @@ fn create_resolution_record_if_concurrent(
             lexical_postings: self.lexical.snapshot_postings(),
             lexical_doc_len: self.lexical.snapshot_doc_len(),
             lexical_n_docs: self.lexical.len() as u32,
+            // v2 (AUD-W1-04): relógio próprio + vínculos versão↔doc viajam
+            // no snapshot; sem eles o mount abria com watermark 0.
+            own_clock_watermark: self.own_clock_watermark,
+            clock_index: self
+                .clock_index
+                .iter()
+                .map(|(&(n, c), sks)| (n, c, sks.clone()))
+                .collect(),
             bq_entries: {
                 let w = self.bq.words_per_vec;
                 self.bq
@@ -1280,6 +1383,25 @@ fn create_resolution_record_if_concurrent(
             self.lexical.restore_doc_len(doc.clone(), *l);
         }
         self.lexical.restore_n_docs(snap.lexical_n_docs);
+        // AUD-W1-04: watermark e vínculos de relógio vêm do snapshot v2. Sem
+        // isto o primeiro `put` local tickava 1 e reproduzia um `version_id`
+        // histórico, e `changes_since(0)` não enxergava o corpus montado.
+        self.own_clock_watermark = snap.own_clock_watermark;
+        for (node, counter, sks) in &snap.clock_index {
+            self.clock_index.insert((*node, *counter), sks.clone());
+            for sk in sks {
+                self.sk_clocks
+                    .entry(sk.clone())
+                    .or_default()
+                    .push((*node, *counter));
+            }
+        }
+        // `sk_ids` era limpo no mount e ficava vazio → `delete` não desligava
+        // o id do BQ (id vivo para doc morto). Reverso em memória do
+        // pareamento já montado, sem I/O.
+        for (id, sk) in &self.id_to_sk {
+            self.sk_ids.entry(sk.clone()).or_default().push(*id);
+        }
         // Fingerprint interno: o índice montado tem de bater com o snapshot
         // (o fp não cobre bitvecs dos docs, só keys/geometry/counts — ver
         // ADR-0011), então um mount consistente reproduz o fp gravado.
@@ -1731,6 +1853,23 @@ fn create_resolution_record_if_concurrent(
     /// vínculo versão CRDT ↔ docs (anti-entropy, P0-7): quando um peer pede
     /// a versão `counter` do nó `node`, estas são as memórias daquele write.
     /// Derivado do índice `clock_index` (reconstruível).
+    /// AUD-W1-09: registra pares `(nó, contador) → sk` no `clock_index` e no
+    /// reverso `sk_clocks`, com dedupe. Usado pelo rebuild e pelo import para
+    /// os contadores que vivem no `clock_overflow` da meta (o NMD1 só carrega
+    /// 8 nós; sem isto `export_delta`/`keys_for_clock` os perdiam no restart).
+    pub(crate) fn index_clock_entries(&mut self, sk: &str, entries: &[(u8, u64)]) {
+        for &(n, c) in entries {
+            let e = self.clock_index.entry((n, c)).or_default();
+            if !e.iter().any(|k| k == sk) {
+                e.push(String::from(sk));
+            }
+            let rev = self.sk_clocks.entry(String::from(sk)).or_default();
+            if !rev.contains(&(n, c)) {
+                rev.push((n, c));
+            }
+        }
+    }
+
     pub fn keys_for_clock(&self, node: u8, counter: u64) -> Vec<String> {
         self.clock_index
             .get(&(node, counter))
@@ -1749,8 +1888,17 @@ fn create_resolution_record_if_concurrent(
     /// `keys_since_clock` perde o tick (devolve so as keys), e o cursor do feed
     /// E o tick — sem ele o chamador nao consegue retomar de onde parou.
     pub fn changes_since_clock(&self, node: u8, since: u64) -> Vec<(u64, String)> {
+        // AUD-W1-09: `since + 1` estourava com `u64::MAX` (panic em debug,
+        // wrap para 0 em release → devolvia o corpus inteiro). Cursor no teto
+        // = nada depois dele.
+        if since == u64::MAX {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for ((n, c), keys) in self.clock_index.range((node, since + 1)..=(node, u64::MAX)) {
+        for ((n, c), keys) in self
+            .clock_index
+            .range((node, since.saturating_add(1))..=(node, u64::MAX))
+        {
             if *n == node {
                 for k in keys {
                     out.push((*c, k.clone()));
@@ -1761,8 +1909,14 @@ fn create_resolution_record_if_concurrent(
     }
 
     pub fn keys_since_clock(&self, node: u8, since: u64) -> Vec<String> {
+        if since == u64::MAX {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for ((n, _c), keys) in self.clock_index.range((node, since + 1)..=(node, u64::MAX)) {
+        for ((n, _c), keys) in self
+            .clock_index
+            .range((node, since.saturating_add(1))..=(node, u64::MAX))
+        {
             if *n == node {
                 out.extend(keys.iter().cloned());
             }
@@ -2062,8 +2216,20 @@ fn create_resolution_record_if_concurrent(
         &mut self.bq
     }
 
+    /// Entradas TOTAIS do BQ — inclui ids mortos (orfaos de delete ate o
+    /// `reclaim_bq_orphans`). Para a contagem que `validate` compara com os
+    /// docs vivos use `bq_live_count` (AUD-W1-08).
     pub fn bq_len(&self) -> usize {
         self.bq.len()
+    }
+
+    /// Ids do BQ que ainda apontam para um doc vivo (`id_to_sk`).
+    pub fn bq_live_count(&self) -> usize {
+        self.bq
+            .ids
+            .iter()
+            .filter(|id| self.id_to_sk.contains_key(id))
+            .count()
     }
 
     /// Estado lógico de um doc por storage key (default `Active`).
@@ -2084,6 +2250,48 @@ fn create_resolution_record_if_concurrent(
 
     /// Seta estado lógico (persiste em `sys/state/`). Estado é metadado de
     /// memória — a deleção FÍSICA continua sendo via `Storage::delete`.
+    /// AUD-W1-07: grava/atualiza o marcador de esquecimento de `memory_id`.
+    /// `audit_seq = 0` antes do elo existir; o `forget_purge` reescreve com o
+    /// seq real. Idempotente — reescrever o mesmo marcador é no-op lógico.
+    pub(crate) fn write_forgotten(
+        &mut self,
+        memory_id: &str,
+        sk: &str,
+        tick: u64,
+        audit_seq: u64,
+    ) -> Result<(), SgdbError> {
+        let val = alloc::format!("{tick}:{audit_seq}:{sk}");
+        self.storage.put(&forgotten_key(memory_id), val.as_bytes())
+    }
+
+    /// Lê o marcador: `(tick, audit_seq, storage_key)`.
+    pub(crate) fn read_forgotten(
+        &mut self,
+        memory_id: &str,
+    ) -> Result<Option<(u64, u64, String)>, SgdbError> {
+        let Some(bytes) = self.storage.get(&forgotten_key(memory_id))? else {
+            return Ok(None);
+        };
+        let text = core::str::from_utf8(&bytes)
+            .map_err(|_| SgdbError::Invalid("corrupt forgotten marker"))?;
+        let mut parts = text.splitn(3, ':');
+        let parse = |v: Option<&str>| -> Result<u64, SgdbError> {
+            v.and_then(|s| s.parse::<u64>().ok())
+                .ok_or(SgdbError::Invalid("corrupt forgotten marker"))
+        };
+        let tick = parse(parts.next())?;
+        let seq = parse(parts.next())?;
+        let sk = parts
+            .next()
+            .ok_or(SgdbError::Invalid("corrupt forgotten marker"))?;
+        Ok(Some((tick, seq, String::from(sk))))
+    }
+
+    /// O `memory_id` foi esquecido neste nó (marcador em `sys/forgotten/`)?
+    pub(crate) fn is_forgotten(&mut self, memory_id: &str) -> Result<bool, SgdbError> {
+        Ok(self.read_forgotten(memory_id)?.is_some())
+    }
+
     pub fn set_state(&mut self, sk: &str, st: MemoryState) -> Result<(), SgdbError> {
         // AUDIT (1.3): estado ≠ Active cria side-table `sys/state/` — recusa
         // chave fantasma ANTES de gravar, senão `validate()` flagga órfã
@@ -2335,7 +2543,21 @@ fn create_resolution_record_if_concurrent(
             rec.doc.meta = Some(meta_for_import(&rec.doc));
         }
         let sk = rec.doc.storage_key();
+        // AUD-W1-07: marcador de esquecimento e barreira DURA — nem import
+        // local nem sync de peer reintroduzem a memória apagada.
+        if let Some(mid) = rec.doc.meta.as_ref().map(|m| m.memory_id.clone()) {
+            if self.is_forgotten(&mid)? {
+                return Err(SgdbError::Invalid(
+                    "memory was forgotten (sys/forgotten marker blocks re-import)",
+                ));
+            }
+        }
         let id = self.put_inner(rec.doc, false)?;
+        // AUD-W1-09: contadores no overflow da meta viajam com o record mas
+        // não no NMD1 — entram no clock_index explicitamente.
+        if let Some(m) = self.meta(&sk)? {
+            self.index_clock_entries(&sk, &m.clock_overflow);
+        }
         // side-metadata viaja com o doc (P0-5)
         self.set_state(&sk, rec.state)?;
         match rec.validity {
@@ -2450,6 +2672,54 @@ pub fn remember_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta_with_parents(prefix: &str, n: usize) -> MemoryMeta {
+        MemoryMeta {
+            memory_id: String::from("aabbccddeeff00112233445566778899"),
+            version_id: String::from("00112233445566778899aabbccddeeff"),
+            source: 1,
+            confidence: 1.0,
+            importance: 0.5,
+            created_tick: 1,
+            parent_ids: (0..n).map(|i| alloc::format!("{prefix}{i}")).collect(),
+            clock_overflow: Vec::new(),
+            last_reinforced: 0,
+            scope: String::new(),
+            entities: Vec::new(),
+            content_type: None,
+            scope_dims: crate::memory_doc::ScopeDims::new(),
+            model_id: String::new(),
+            authority: 0,
+        }
+    }
+
+    /// AUD-W1-05 — mutacao que deve falhar: remover o `trim_parent_ids` do
+    /// pos-match de `persist_meta` (o blob passa de MAX_PARENT_IDS).
+    #[test]
+    fn parent_ids_window_applies_to_all_persist_branches() {
+        let mut e = AiosDatabaseEngine::new(1, Box::new(crate::storage::InMemory::new()));
+        let mut doc = MemoryDoc::new(MemoryLayer::L5Procedural, "md/L3/win/001", alloc::vec![1]);
+        doc.clock.tick(1);
+        doc.meta = Some(meta_with_parents("a", 100));
+        // ramo (None, Some(d)): primeira meta do slot
+        let (_prior, first) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
+        assert_eq!(first.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
+        assert_eq!(first.parent_ids.last().map(String::as_str), Some("a99"));
+        // ramo (Some(e), Some(d)): merge com a meta existente
+        let (_prior, second) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
+        assert_eq!(second.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
+
+        // `write_meta` (add_parents) aplica a mesma janela.
+        let mut d2 = MemoryDoc::new(MemoryLayer::L5Procedural, "md/L3/win/002", alloc::vec![2]);
+        d2.clock.tick(1);
+        let sk2 = d2.storage_key();
+        e.put(d2).unwrap();
+        let parents: Vec<String> = (0..100).map(|i| alloc::format!("b{i}")).collect();
+        e.add_parents(&sk2, &parents).unwrap();
+        let m = e.read_meta(&sk2).unwrap();
+        assert_eq!(m.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
+        assert_eq!(m.parent_ids.last().map(String::as_str), Some("b99"));
+    }
 
     /// O caso que MOTIVA a tolerância: somas f64 corretas mas acumuladas em
     /// ordens diferentes não são bit-idênticas (adição não é associativa).

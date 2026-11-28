@@ -684,6 +684,18 @@ pub struct ChangePage {
     pub more: bool,
 }
 
+/// Marcador de esquecimento (AUD-W1-07) devolvido por [`Sgdb::forgotten`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ForgottenMarker {
+    pub memory_id: String,
+    /// Storage key canônica (`md/Lx/...`) que foi apagada.
+    pub storage_key: String,
+    /// Tick local do esquecimento (relógio do nó).
+    pub tick: u64,
+    /// Seq do elo `AUDIT_OP_FORGET` na cadeia de auditoria.
+    pub audit_seq: u64,
+}
+
 /// Resultado de [`Sgdb::remember_text_if_match`] (v1.5.9).
 ///
 /// `Conflict` carrega a versao ATUAL: quem perdeu a corrida precisa dela para
@@ -986,6 +998,8 @@ impl Sgdb {
             open_rebuild_ms_last: rebuild_ms,
             open_rebuild_ms_max: rebuild_ms,
             opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+            skipped_bytes: engine.storage_recovery_skipped_bytes(),
+            recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
             ..crate::metrics::Metrics::default()
         };
         Ok(Sgdb {
@@ -2823,18 +2837,48 @@ impl Sgdb {
                 audit_seq: None,
             });
         }
+        // AUD-W1-07: o marcador `sys/forgotten/<memory_id>` é escrito ANTES
+        // do delete físico. Tombstone lógico de estado não basta — ele morre
+        // com o doc, e um peer com a versão antiga reintroduzia a memória.
+        let memory_id = self.engine.ensure_meta(&sk)?.memory_id;
+        let tick = self.engine.own_counter();
+        self.engine
+            .write_forgotten(&memory_id, &sk, tick, 0)?;
         // 1. tombstone lógico (o estado viaja nos records de replicação)
         self.engine.set_state(&sk, MemoryState::Superseded)?;
         // 2. delete físico (tombstone de storage + side-tables + índices)
         let deleted = self.delete(&sk)?;
         // 3. elo de auditoria (a evidência sobrevive ao delete)
-        let audit_seq = self.audit_forget(&sk, self.engine.own_counter(), reason)?;
+        let audit_seq = self.audit_forget(&sk, tick, reason)?;
+        // 4. marcador completo (tick + seq do elo) — a rota `forgotten`
+        //    devolve os dois para reconciliação do host.
+        self.engine
+            .write_forgotten(&memory_id, &sk, tick, audit_seq)?;
         Ok(ForgetOutcome {
             existed: true,
             tombstoned: true,
             deleted,
             audit_seq: Some(audit_seq),
         })
+    }
+
+    /// AUD-W1-07: consulta o marcador de esquecimento de `memory_id`
+    /// (`sys/forgotten/`). `None` = nunca esquecida neste nó. O marcador
+    /// carrega o `storage_key` apagado, o tick local e o seq do elo
+    /// `AUDIT_OP_FORGET` na cadeia — insumo para reconciliação do host.
+    pub fn forgotten(
+        &mut self,
+        memory_id: &str,
+    ) -> Result<Option<ForgottenMarker>, SgdbError> {
+        let Some((tick, audit_seq, storage_key)) = self.engine.read_forgotten(memory_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(ForgottenMarker {
+            memory_id: String::from(memory_id),
+            storage_key,
+            tick,
+            audit_seq,
+        }))
     }
 
     /// Explicação estruturada (roadmap Phase 17): por que a memória está no
@@ -3084,6 +3128,8 @@ impl Sgdb {
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
                     opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+                    skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
             }
@@ -3100,6 +3146,8 @@ impl Sgdb {
                     open_rebuild_ms_last: ms,
                     open_rebuild_ms_max: ms,
                     opens: OPEN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
+                    skipped_bytes: engine.storage_recovery_skipped_bytes(),
+                    recovered_after_gap: u64::from(engine.storage_recovery_after_gap()),
                     ..crate::metrics::Metrics::default()
                 }
             }
@@ -4572,7 +4620,15 @@ impl Sgdb {
     /// FORA (o ledger não pode assinar a si mesmo). Detector de drift/tamper.
     fn state_digest(&mut self) -> Result<u64, SgdbError> {
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for prefix in [&b"md/"[..], &b"sys/meta/"[..], &b"sys/state/"[..], &b"sys/validity/"[..]] {
+        // AUD-W1-07: `sys/forgotten/` entra no digest — apagar um marcador
+        // fora do core muda o checkpoint e fica auditável.
+        for prefix in [
+            &b"md/"[..],
+            &b"sys/meta/"[..],
+            &b"sys/state/"[..],
+            &b"sys/validity/"[..],
+            &b"sys/forgotten/"[..],
+        ] {
             let rows = self.engine.scan_prefix_storage(prefix)?;
             pairs.extend(rows);
         }
@@ -6507,9 +6563,67 @@ impl Sgdb {
     /// O CRDT detecta/preserva; a camada cognitiva interpreta/decide
     /// (item 20/21 — nenhuma decisão semântica aqui).
     /// s410f: core no_std — disponível sem a feature p2p (o kernel usa).
+    /// AUD-W1-03: record SEM procedencia nao entra. A API antiga aplicava
+    /// qualquer MDR1 vindo de qualquer lugar — inclusive `authority = 255`
+    /// (HITL) — entao um peer podia forjar aprovacao humana. Este default
+    /// recusa com `Invalid` acionavel; use `merge_remote_verified` (envelope
+    /// assinado + signer do transporte) ou `merge_remote_trusted` (o proprio
+    /// host, replicacao interna/restauracao).
     pub fn merge_remote(&mut self, rec: MemoryRecord) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        let _ = rec;
+        self.metrics.replication_rejected += 1;
+        Err(SgdbError::Invalid(
+            "remote record requires a verified SignedEnvelope (merge_remote_verified) or an explicit merge_remote_trusted call",
+        ))
+    }
+
+    /// Import admitido pela confianca do HOST (replicacao interna, restore).
+    /// Ainda sanitiza bounds/key/wire; `authority` fica livre porque
+    /// `set_authority` local usa o byte inteiro.
+    pub fn merge_remote_trusted(
+        &mut self,
+        rec: MemoryRecord,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        self.merge_remote_admitted(rec, crate::trust::Trust::Host)
+    }
+
+    /// Fronteira de transporte: verifica o `SignedEnvelope` com o signer do
+    /// host ANTES de decodificar o MDR1. Assinatura invalida ou payload que
+    /// nao e um record valido e rejeitado (metricas + `Invalid`).
+    pub fn merge_remote_verified(
+        &mut self,
+        env: &crate::crdt::SignedEnvelope,
+        verifier: &dyn crate::trust::Signer,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+        if !verifier.verify(&env.payload, &env.auth) {
+            self.metrics.replication_rejected += 1;
+            return Err(SgdbError::Invalid("remote envelope signature rejected"));
+        }
+        let rec = MemoryRecord::decode(&env.payload).map_err(|_| {
+            SgdbError::Invalid("remote envelope payload is not a valid MDR1 record")
+        })?;
+        self.merge_remote_admitted(rec, crate::trust::Trust::VerifiedPeer)
+    }
+
+    fn merge_remote_admitted(
+        &mut self,
+        mut rec: MemoryRecord,
+        trust: crate::trust::Trust,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
         use crate::crdt::{MergePolicy, MergeVerdict};
         self.metrics.replication_received += 1;
+        if let Err(e) = sanitize_remote_record(&mut rec, trust) {
+            self.metrics.replication_rejected += 1;
+            return Err(e);
+        }
+        // AUD-W1-07: anti-ressurreição — o marcador sobrevive ao delete, a
+        // versão antiga do peer não. Rejeita antes de qualquer adoção.
+        if let Some(mid) = rec.doc.meta.as_ref().map(|m| m.memory_id.clone()) {
+            if self.engine.is_forgotten(&mid)? {
+                self.metrics.replication_rejected += 1;
+                return Ok(MergeVerdict::Rejected);
+            }
+        }
         let policy = MergePolicy::for_layer(rec.doc.layer);
         if !policy.accepts_remote() {
             self.metrics.replication_rejected += 1;
@@ -7036,7 +7150,11 @@ impl Sgdb {
                 Err(_) => false, // já flaggado em 1 — não conta
             }
         }).count();
-        if self.engine.bq_len() != bq_doc_count {
+        // AUD-W1-08: `bq_len()` inclui ids mortos (orfaos de delete/overwrite
+        // ate a recompacção) — comparar o total com os docs vivos acusava
+        // drift para sempre, em ambos os sentidos. O invariante honesto e
+        // "ids que apontam para um doc vivo == docs que carregam vetor".
+        if self.engine.bq_live_count() != bq_doc_count {
             issues.push(ValidateIssue {
                 key: "md/L4/L5/".into(),
                 message: "BQ index count != L4+L5 embedding doc count",
@@ -7152,8 +7270,14 @@ impl Sgdb {
         issues
     }
 
+    /// Entradas TOTAIS do BQ (inclui ids mortos ate `reclaim_bq_orphans`).
     pub fn bq_len(&self) -> usize {
         self.engine.bq_len()
+    }
+
+    /// Ids do BQ mapeados a um doc vivo (a contagem que `validate` usa).
+    pub fn bq_live_count(&self) -> usize {
+        self.engine.bq_live_count()
     }
 
     /// Acesso somente-leitura ao índice BQ (para `MihIndex::build`, estudo ou
@@ -7250,6 +7374,43 @@ pub struct HygieneReport {
     /// Grupos (≥2 keys) com MESMA assinatura de texto (tokens BM25) e
     /// mesmas entities — duplicatas de lote re-executado.
     pub duplicate_texts: Vec<Vec<String>>,
+}
+
+/// AUD-W1-03 — sanitiza um record remoto ANTES de qualquer escrita.
+///
+/// O caminho antigo aplicava o MDR1 como veio: `authority = 255` (HITL)
+/// forjada por um peer, payload/escopo/model_id gigantes, `parent_ids` sem
+/// teto e `key` com `#`/controle. Tudo isso agora falha com `Invalid`
+/// acionavel — o storage so recebe records que passaram pelos limites do
+/// proprio crate.
+fn sanitize_remote_record(
+    rec: &mut MemoryRecord,
+    trust: crate::trust::Trust,
+) -> Result<(), SgdbError> {
+    use crate::trust::Trust;
+    validate_written(&rec.doc.key)?;
+    if rec.doc.payload.len() > crate::limits::MAX_VLEN {
+        return Err(SgdbError::Invalid("remote payload above MAX_VLEN"));
+    }
+    if let Some(m) = &mut rec.doc.meta {
+        // Janela de ancestralidade do wire MDM1: um import nao pode reabrir a
+        // amplificacao O(turnos^2) nem falhar no `try_encode` logo depois.
+        crate::engine::trim_parent_ids(m);
+        m.try_encode().map_err(SgdbError::Invalid)?;
+        let hex32 =
+            |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex32(&m.memory_id) || !hex32(&m.version_id) {
+            return Err(SgdbError::Invalid("remote meta ids must be 32 hex"));
+        }
+        // Autoridade HITL (255) e decisao do HOST: um peer verificado nao
+        // promove a propria escrita para aprovada-por-humano.
+        if trust == Trust::VerifiedPeer && !matches!(m.authority, 0 | 1) {
+            return Err(SgdbError::Invalid(
+                "remote authority 255 requires host trust (merge_remote_trusted)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_written(s: &str) -> Result<(), SgdbError> {
@@ -9280,6 +9441,26 @@ mod tests {
         assert!(!db.delete("md/L3/ts/nao-existe").unwrap());
     }
 
+    /// AUD-W1-08 — mutacao que deve falhar: voltar a empilhar ids no
+    /// `index_doc` sem remover o anterior (o BQ fica com 5 ids para 1 doc e
+    /// `validate` acusa drift).
+    #[test]
+    fn validate_is_clean_after_overwrites() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        for i in 0..5u8 {
+            db.put(MemoryDoc::new(
+                MemoryLayer::L4Semantic,
+                "bq/ow/1",
+                vec![i, 1, 2, 3],
+            ))
+            .unwrap();
+        }
+        let issues = db.validate();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(db.bq_live_count(), 1, "um doc vivo = um id no BQ");
+        assert_eq!(db.bq_len(), 1, "overwrite nao deixa id morto");
+    }
+
     #[test]
     fn reclaim_bq_orphans_recompacts_after_delete() {
         // v1.1.3 S4: o BQ é append-only — delete físico deixa o id no flat
@@ -9998,24 +10179,24 @@ mod tests {
                 MemoryState::Active,
                 None,
             );
-            assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Rejected);
+            assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Rejected);
             assert!(db.get(layer, "k").unwrap().is_none(), "{layer:?} não deve importar");
         }
         // L4 sem local → Applied
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
         doc.clock.tick(1);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Applied);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         // duplicata (mesmo conteúdo causal + mesmo side-metadata) → Duplicate
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
         doc.clock.tick(1);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Duplicate);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Duplicate);
         // CONCORRENTE (outro nó) → Conflict, local preservado, nada sobrescrito
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![9, 9, 9, 9]);
         doc.clock.tick(2);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Conflict);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Conflict);
         let cur = db.get(MemoryLayer::L4Semantic, "k").unwrap().unwrap();
         assert_eq!(cur.payload, vec![1, 2, 3, 4], "conflito nunca sobrescreve o local");
         // Stale: remoto causalmente mais antigo (relógio vazio) → sem regressão
@@ -10024,14 +10205,14 @@ mod tests {
             MemoryState::Active,
             None,
         );
-        assert_eq!(db.merge_remote(stale).unwrap(), MergeVerdict::Stale);
+        assert_eq!(db.merge_remote_trusted(stale).unwrap(), MergeVerdict::Stale);
         // remoto causalmente DOMINANTE → Applied; identidade do slot preservada
         let id_before = db.memory_id("md/L4/k").unwrap().unwrap();
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![5, 5, 5, 5]);
         doc.clock.tick(1);
         doc.clock.tick(1); // (1,2) domina o local (1,1)
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote(rec).unwrap(), MergeVerdict::Applied);
+        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         assert_eq!(
             db.memory_id("md/L4/k").unwrap().unwrap(),
             id_before,
@@ -10048,7 +10229,7 @@ mod tests {
         doc.clock.tick(1); // (1,3) domina o (1,2) local
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
         assert_eq!(
-            db.merge_remote(rec).unwrap(),
+            db.merge_remote_trusted(rec).unwrap(),
             MergeVerdict::RejectedByAuthority,
             "decisão HITL não é antecipada por peer learned"
         );
@@ -10276,8 +10457,8 @@ mod tests {
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/theme").unwrap().unwrap();
         // A recebe B e B recebe A → AMBOS veem Conflict
-        let v_a = a.merge_remote(rec_b).unwrap();
-        let v_b = b.merge_remote(rec_a).unwrap();
+        let v_a = a.merge_remote_trusted(rec_b).unwrap();
+        let v_b = b.merge_remote_trusted(rec_a).unwrap();
         use crate::crdt::MergeVerdict;
         assert_eq!(v_a, MergeVerdict::Conflict);
         assert_eq!(v_b, MergeVerdict::Conflict);
@@ -10292,7 +10473,7 @@ mod tests {
         assert_eq!(b.conflicts().len(), 1, "B também preserva (id igual)");
         // re-entrega (duplicata causal) NÃO duplica o conflito
         let rec_b2 = b.export_record("md/L4/theme").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b2).unwrap();
+        let _ = a.merge_remote_trusted(rec_b2).unwrap();
         assert_eq!(a.conflicts().len(), 1);
         // nem o local nem o remoto foram sobrescritos silenciosamente
         assert_eq!(a.version_of("md/L4/theme").unwrap().unwrap(), a_vid);
@@ -10311,7 +10492,7 @@ mod tests {
         let a_vid = a.version_of("md/L4/theme").unwrap().unwrap();
         let b_vid = b.version_of("md/L4/theme").unwrap().unwrap();
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
-        assert_eq!(a.merge_remote(rec_b).unwrap(), crate::crdt::MergeVerdict::Conflict);
+        assert_eq!(a.merge_remote_trusted(rec_b).unwrap(), crate::crdt::MergeVerdict::Conflict);
         let cid = a.conflicts()[0].conflict_id.clone();
         // vencedor inválido → Err, nada muda (conflito ainda Open)
         assert!(a.resolve_conflict(&cid, "vid-inexistente").is_err());
@@ -10339,7 +10520,7 @@ mod tests {
         let mut b = Sgdb::open_with_node_id(2, InMemory::new()).unwrap();
         a.remember_semantic("k", "a", &[1.0, -1.0, 1.0, -1.0]).unwrap();
         b.remember_semantic("k", "b", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        let _ = a.merge_remote(b.export_record("md/L4/k").unwrap().unwrap()).unwrap();
+        let _ = a.merge_remote_trusted(b.export_record("md/L4/k").unwrap().unwrap()).unwrap();
         let cid = a.conflicts()[0].conflict_id.clone();
         a.dismiss_conflict(&cid).unwrap();
         assert!(a.conflicts().is_empty());
@@ -11282,8 +11463,8 @@ mod tests {
             .unwrap();
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/theme").unwrap().unwrap();
-        let _ = a.merge_remote(rec_b).unwrap();
-        let _ = b.merge_remote(rec_a).unwrap();
+        let _ = a.merge_remote_trusted(rec_b).unwrap();
+        let _ = b.merge_remote_trusted(rec_a).unwrap();
         assert_eq!(a.health().open_conflicts, 1);
     }
 
