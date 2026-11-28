@@ -57,6 +57,14 @@ jobs:
       - name: MCP smoke (5 tools + structured health)
         run: bash scripts/mcp-smoke.sh
 
+      # AUD-W1-14: advisory de dependência bloqueia merge. Roda no lock do
+      # workspace E no lock do host crate (candle/zip vivem lá).
+      - name: cargo audit (RustSec, deny warnings)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings
+          (cd crates/nsgdb-embed && cargo audit --deny warnings)
+
       # v1.4.5: o conector host ficou no contrato de 4 tools desde o 1.4.3 e
       # `assert_contract` recusava o servidor PROPRIO — sem ninguem rodar os
       # testes dele, a divergencia ficou invisivel. Agora o gate existe.
