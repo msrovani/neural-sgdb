@@ -149,6 +149,12 @@ impl Storage for Box<dyn Storage> {
     fn used_bytes(&self) -> Option<u64> {
         (**self).used_bytes()
     }
+    fn recovery_skipped_bytes(&self) -> u64 {
+        (**self).recovery_skipped_bytes()
+    }
+    fn recovery_after_gap(&self) -> bool {
+        (**self).recovery_after_gap()
+    }
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         (**self).sync_durable()
     }
@@ -238,6 +244,17 @@ pub trait Storage: Send {
     /// Usado por `validate` §7 quando `capacity_bytes()` é `Some`.
     fn used_bytes(&self) -> Option<u64> {
         None
+    }
+
+    /// AUD-W1-11: bytes de lixo pulados pelo recovery (0 = nada pulado).
+    fn recovery_skipped_bytes(&self) -> u64 {
+        0
+    }
+
+    /// AUD-W1-11: o recovery pulou uma lacuna e ACHOU records válidos depois
+    /// (em vez de truncar e perder writes que retornaram `Ok`).
+    fn recovery_after_gap(&self) -> bool {
+        false
     }
 
     /// Batch put — default: loop de `put`; backends `Flushed` podem sobrescrever
@@ -467,10 +484,11 @@ pub(crate) fn crc32_parts(a: &[u8], b: &[u8]) -> u32 {
 /// Append-log em arquivo (feature `file-storage`): registros
 /// `[klen u32][vlen u32][crc u32][key][val]`, tombstone = vlen `u32::MAX`.
 /// Recovery determinístico: records válidos são aplicados em ordem (last-wins
-/// por key); uma cauda truncada OU corrompida (CRC falho, klen/vlen fora dos
-/// limites, header malformado) é **truncada** no open — registros anteriores
-/// intactos. NUNCA aceita corrupção no meio do stream: o primeiro record
-/// inválido encerra a leitura (e o arquivo é truncado aí).
+/// por key). Um record inválido (CRC falho, klen/vlen fora dos limites,
+/// header malformado, cauda cortada) NÃO encerra a leitura (AUD-W1-11): o
+/// parser procura o próximo record válido byte a byte e continua — writes que
+/// retornaram `Ok` depois de um write parcial continuam legíveis. Só a cauda
+/// sem nenhum record válido depois é truncada no open.
 #[cfg(feature = "file-storage")]
 pub struct FileStorage {
     path: std::path::PathBuf,
@@ -480,10 +498,25 @@ pub struct FileStorage {
     /// primeiro `append`; `None` antes do primeiro put e durante `compact()`
     /// (fechado antes do rename — não apontar para inode/objeto antigo).
     file: Option<std::fs::File>,
+    /// AUD-W1-11: bytes de lixo pulados no recovery + se houve retomada.
+    skipped_bytes: u64,
+    recovered_after_gap: bool,
+    /// Seam de teste: força erro de flush DEPOIS do write, exercitando o
+    /// rollback do `append` com bytes realmente gravados.
+    #[cfg(test)]
+    fail_next_flush: bool,
 }
+
+/// AUD-W1-10: chamadas de `sync_all` feitas pelo `compact` (tmp + diretório).
+#[cfg(all(test, feature = "file-storage"))]
+static SYNC_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "file-storage")]
 const TOMBSTONE: u32 = u32::MAX;
+
+/// Record aceito no recovery: (fim no buffer, chave se tombstone, valor).
+#[cfg(feature = "file-storage")]
+type RecoveredRecord<'a> = (usize, Option<&'a [u8]>, &'a [u8]);
 
 /// Limites de sanidade do parser (paridade com TKLV). Centralizados em
 /// `crate::limits` (P1-3).
@@ -513,72 +546,94 @@ impl FileStorage {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        // AUD-W1-10: tmp órfão de uma compactação interrompida (crash entre o
+        // create e o rename) não sobrevive ao open — o original é a verdade.
+        let _ = std::fs::remove_file(path.with_extension("compact.tmp"));
         let mut map = BTreeMap::new();
+        let mut skipped_bytes = 0u64;
+        let mut recovered_after_gap = false;
         if path.exists() {
             let data = std::fs::read(&path)?;
             let mut off = 0usize;
             let mut valid_end = 0usize;
-            // Recovery determinístico: para no PRIMEIRO record inválido.
-            // (cauda truncada, CRC falho, limites estourados ou header
-            // malformado = a partir daqui o stream é não-confiável)
+            // AUD-W1-11: record inválido no MEIO não trunca mais — procura o
+            // próximo record válido (header + CRC) byte a byte e continua.
+            let mut gap_from: Option<usize> = None;
             while off + 12 <= data.len() {
-                let (Some(klen), Some(vlen), Some(crc)) = (
+                // Um record só é aceito com header plausível, bounds
+                // checked e CRC válido; qualquer falha = candidato a lixo.
+                let mut record: Option<RecoveredRecord<'_>> = None;
+                if let (Some(klen), Some(vlen), Some(crc)) = (
                     le32(&data[off..off + 4]),
                     le32(&data[off + 4..off + 8]),
                     le32(&data[off + 8..off + 12]),
-                ) else {
-                    break; // header malformado (nunca deve ocorrer — guard acima)
-                };
-                let klen = klen as usize;
-                if klen > MAX_KLEN {
-                    break; // klen fora do limite — não confiar em lengths externos
-                }
-                // TOMBSTONE PRIMEIRO: vlen = u32::MAX é um delete válido, não um
-                // length absurdo — checar antes do bound de vlen (senão o
-                // tombstone é tratado como corrupção e a chave ressuscita)
-                if vlen == TOMBSTONE {
-                    // HIGH #1 (review P6): bounds ANTES do slice — um tombstone
-                    // truncado (klen prometido mas key cortada no crash) nunca
-                    // deve panicar; encerra a leitura como cauda corrompida.
-                    if off + 12 + klen > data.len() {
-                        break;
+                ) {
+                    let klen = klen as usize;
+                    if klen <= MAX_KLEN {
+                        // TOMBSTONE PRIMEIRO: vlen = u32::MAX é delete válido.
+                        if vlen == TOMBSTONE {
+                            if let Some(end) = off
+                                .checked_add(12)
+                                .and_then(|e| e.checked_add(klen))
+                            {
+                                if end <= data.len() {
+                                    let key = &data[off + 12..end];
+                                    // MED #3: tombstone também confere CRC.
+                                    if crc32(key) == crc {
+                                        record = Some((end, Some(key), &data[0..0]));
+                                    }
+                                }
+                            }
+                        } else if (vlen as usize) <= MAX_VLEN {
+                            if let Some(end) = off
+                                .checked_add(12)
+                                .and_then(|e| e.checked_add(klen))
+                                .and_then(|e| e.checked_add(vlen as usize))
+                            {
+                                if end <= data.len() {
+                                    let key = &data[off + 12..off + 12 + klen];
+                                    let val = &data[off + 12 + klen..end];
+                                    // CRC cobre key‖val, streaming sem concat.
+                                    if crc32_parts(key, val) == crc {
+                                        record = Some((end, None, val));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    // MED #3 (review P6): tombstone também é verificado por CRC
-                    // (key bit-rot não deve deletar a chave errada silenciosamente)
-                    let tomb_key = &data[off + 12..off + 12 + klen];
-                    if crc32(tomb_key) != crc {
-                        break;
+                }
+                match record {
+                    Some((end, tomb_key, val)) => {
+                        if let Some(g) = gap_from.take() {
+                            skipped_bytes += (off - g) as u64;
+                            recovered_after_gap = true;
+                        }
+                        match tomb_key {
+                            Some(k) => {
+                                map.remove(k);
+                            }
+                            None => {
+                                let klen = le32(&data[off..off + 4]).unwrap_or(0) as usize;
+                                let key = &data[off + 12..off + 12 + klen];
+                                map.insert(key.to_vec(), val.to_vec());
+                            }
+                        }
+                        off = end;
+                        valid_end = end;
                     }
-                    map.remove(tomb_key);
-                    let end = off + 12 + klen;
-                    off = end;
-                    valid_end = end;
-                    continue;
+                    None => {
+                        // Não é record válido aqui: avança UM byte e tenta de
+                        // novo. Avançar por 512 perderia writes reais (o
+                        // append é contíguo e não alinhado).
+                        if gap_from.is_none() {
+                            gap_from = Some(off);
+                        }
+                        off += 1;
+                    }
                 }
-                let vlen = vlen as usize;
-                if vlen > MAX_VLEN {
-                    break; // vlen fora do limite — cauda corrompida
-                }
-                let end = match off.checked_add(12).and_then(|e| e.checked_add(klen)) {
-                    Some(e) => match e.checked_add(vlen) {
-                        Some(e) => e,
-                        None => break, // overflow aritmético — cauda corrompida
-                    },
-                    None => break,
-                };
-                if end > data.len() {
-                    break; // cauda cortada (crash) — truncar aqui
-                }
-                let key = &data[off + 12..off + 12 + klen];
-                let val = &data[off + 12 + klen..end];
-                // CRC cobre key‖val (integridade do valor — bit rot não passa);
-                // streaming sem concat (evita 1 alocação por record no recovery)
-                if crc32_parts(key, val) != crc {
-                    break; // record corrompido no meio — encerra leitura
-                }
-                map.insert(key.to_vec(), val.to_vec());
-                off = end;
-                valid_end = end;
+            }
+            if let Some(g) = gap_from {
+                skipped_bytes += data.len().saturating_sub(g) as u64;
             }
             // Trunca cauda inválida (crash/corrupção) — determinístico
             if valid_end < data.len() {
@@ -593,7 +648,15 @@ impl FileStorage {
         // Handle de append é LAZY (abre no primeiro append): manter o open()
         // sem custo extra de syscall — open/close estressado não paga um
         // CreateFile que não usará (medido 404µs→585µs com open eager).
-        Ok(FileStorage { path, map, file: None })
+        Ok(FileStorage {
+            path,
+            map,
+            file: None,
+            skipped_bytes,
+            recovered_after_gap,
+            #[cfg(test)]
+            fail_next_flush: false,
+        })
     }
 
     /// MG4: batch append — escreve N records com um único `write_all` + `flush`.
@@ -630,9 +693,22 @@ impl FileStorage {
                     .map_err(|_| SgdbError::Storage("open append"))?,
             );
         }
-        let f = self.file.as_mut().unwrap();
-        f.write_all(&buf).map_err(|_| SgdbError::Storage("write"))?;
-        f.flush().map_err(|_| SgdbError::Storage("flush"))?;
+        // AUD-W1-11: lote é tudo-ou-nada por record — rollback do lote inteiro.
+        let start = self
+            .file
+            .as_mut()
+            .unwrap()
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if self.file.as_mut().unwrap().write_all(&buf).is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("write"));
+        }
+        if self.file.as_mut().unwrap().flush().is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("flush"));
+        }
         for (key, val) in items {
             if val.is_empty() {
                 self.map.remove(*key);
@@ -675,10 +751,48 @@ impl FileStorage {
                     .map_err(|_| SgdbError::Storage("open append"))?,
             );
         }
-        let f = self.file.as_mut().unwrap();
-        f.write_all(&buf)
-            .map_err(|_| SgdbError::Storage("write"))?;
-        f.flush().map_err(|_| SgdbError::Storage("flush"))
+        // AUD-W1-11: write parcial não pode deixar lixo no meio do stream —
+        // guarda o comprimento e volta ao estado anterior em qualquer erro.
+        let start = self
+            .file
+            .as_mut()
+            .unwrap()
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if self.file.as_mut().unwrap().write_all(&buf).is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("write"));
+        }
+        #[cfg(test)]
+        let flush_res: std::io::Result<()> = if self.fail_next_flush {
+            self.fail_next_flush = false;
+            Err(std::io::Error::other("injected flush failure"))
+        } else {
+            self.file.as_mut().unwrap().flush()
+        };
+        #[cfg(not(test))]
+        let flush_res = self.file.as_mut().unwrap().flush();
+        if flush_res.is_err() {
+            self.rollback_to(start);
+            return Err(SgdbError::Storage("flush"));
+        }
+        Ok(())
+    }
+
+    /// AUD-W1-11: volta o append-log ao comprimento `start` depois de um
+    /// write/flush que falhou. No Windows o handle aberto com `append` não
+    /// tem FILE_WRITE_DATA (SetEndOfFile → acesso negado), então cai num
+    /// handle próprio de escrita; no Unix o `set_len` do próprio handle basta.
+    fn rollback_to(&mut self, start: u64) {
+        if let Some(f) = self.file.as_mut() {
+            if f.set_len(start).is_ok() {
+                return;
+            }
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            let _ = f.set_len(start);
+        }
     }
 
     /// Compactação (maturation P4): reescreve o **live set** (map atual) como
@@ -709,7 +823,13 @@ impl FileStorage {
             f.write_all(&buf)
                 .map_err(|_| SgdbError::Storage("compact write"))?;
         }
-        f.flush().map_err(|_| SgdbError::Storage("compact flush"))?;
+        // AUD-W1-10: rename dá atomicidade de NAMESPACE, não durabilidade.
+        // Sem `sync_all` no tmp, um crash pode deixar o original trocado por
+        // conteúdo vazio/parcial (o tmp existia só no page cache).
+        f.sync_all()
+            .map_err(|_| SgdbError::Storage("compact sync"))?;
+        #[cfg(all(test, feature = "file-storage"))]
+        SYNC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         drop(f);
         // Fecha o handle persistente ANTES do rename: com um handle aberto,
         // escrever no inode/objeto antigo pós-rename seria perda de dados
@@ -718,7 +838,25 @@ impl FileStorage {
         self.file = None;
         // troca atômica: rename sobre o original (Windows: MoveFileEx replace)
         std::fs::rename(&tmp, &self.path)
-            .map_err(|_| SgdbError::Storage("compact rename"))
+            .map_err(|_| SgdbError::Storage("compact rename"))?;
+        // Durabilidade do rename: fsync do DIRETÓRIO (Unix). Windows não
+        // expõe fsync de diretório via std — o `sync_all` do tmp acima é o
+        // limite honesto lá (documentado no README/MCP).
+        #[cfg(unix)]
+        {
+            let dir = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Ok(d) = std::fs::File::open(dir) {
+                d.sync_all()
+                    .map_err(|_| SgdbError::Storage("compact dir sync"))?;
+                #[cfg(test)]
+                SYNC_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -745,6 +883,12 @@ impl Storage for FileStorage {
         // write + flush por append → sobrevive a crash de processo; NÃO
         // garante power loss (fsync é explícito via sync_durable)
         Durability::Flushed
+    }
+    fn recovery_skipped_bytes(&self) -> u64 {
+        self.skipped_bytes
+    }
+    fn recovery_after_gap(&self) -> bool {
+        self.recovered_after_gap
     }
     fn sync_durable(&mut self) -> Result<(), SgdbError> {
         // fsync/fdatasync real: força dados do page cache para o dispositivo.
@@ -1376,6 +1520,77 @@ mod tests {
         let mut s = FileStorage::open(&p).unwrap();
         assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert!(!tmp.exists()); // órfão substituído
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// AUD-W1-10 — mutação que deve falhar: remover o `sync_all` do tmp
+    /// (o contador não chega a 2 no Unix).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn compact_syncs_tmp_and_directory() {
+        use core::sync::atomic::Ordering;
+        SYNC_CALLS.store(0, Ordering::Relaxed);
+        let p = tmp_path("fz_compact_sync.db");
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            s.put(b"a", b"1").unwrap();
+            s.compact().unwrap();
+        }
+        let calls = SYNC_CALLS.load(Ordering::Relaxed);
+        // Unix: sync_all(tmp) + fsync(dir). Windows não expõe fsync de
+        // diretório via std — o limite honesto é o sync_all do tmp.
+        let min = if cfg!(unix) { 2 } else { 1 };
+        assert!(calls >= min, "syncs no compact: {calls} < {min}");
+        let mut s = FileStorage::open(&p).unwrap();
+        assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// AUD-W1-11 — mutação que deve falhar: remover o `set_len(start)` do
+    /// rollback (o record parcial fica no arquivo e o reopen perde v1).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn append_error_leaves_file_len_unchanged() {
+        let p = tmp_path("fz_append_rollback.db");
+        let mut s = FileStorage::open(&p).unwrap();
+        s.put(b"k", b"v1").unwrap();
+        let len_before = std::fs::metadata(&p).unwrap().len();
+        s.fail_next_flush = true;
+        assert!(s.put(b"k", b"v2").is_err());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().len(),
+            len_before,
+            "write que falhou não pode deixar lixo no append-log"
+        );
+        assert_eq!(s.get(b"k").unwrap(), Some(b"v1".to_vec()));
+        drop(s);
+        let mut s = FileStorage::open(&p).unwrap();
+        assert_eq!(s.get(b"k").unwrap(), Some(b"v1".to_vec()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// AUD-W1-11 — mutação que deve falhar: voltar a truncar no primeiro
+    /// record inválido (a key posterior some).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn recovery_skips_corrupt_record_and_keeps_later_writes() {
+        let p = tmp_path("fz_gap_recovery.db");
+        let mut data = rec(b"a", b"1");
+        let mut bad = rec(b"b", b"2");
+        bad[8] ^= 0xFF; // CRC do record b corrompido
+        data.extend_from_slice(&bad);
+        data.extend_from_slice(&rec(b"c", b"3"));
+        write_raw(&p, &data);
+        let mut s = FileStorage::open(&p).unwrap();
+        assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert!(s.get(b"b").unwrap().is_none(), "record com CRC falho não entra");
+        assert_eq!(
+            s.get(b"c").unwrap(),
+            Some(b"3".to_vec()),
+            "write posterior ao lixo foi descartado"
+        );
+        assert!(s.recovery_skipped_bytes() > 0);
+        assert!(s.recovery_after_gap());
         let _ = std::fs::remove_file(&p);
     }
 }

@@ -42,6 +42,13 @@ pub struct Metrics {
     /// Contador de processo, não durável — o histórico entre restarts é do
     /// HOST (`opens_per_hour` no ADR-0009 §4).
     pub opens: u64,
+    // recovery do append-log (AUD-W1-11)
+    /// Bytes de lixo pulados na varredura de recovery (records inválidos no
+    /// meio do stream). `0` = stream íntegro.
+    pub skipped_bytes: u64,
+    /// `1` = o recovery pulou uma lacuna e ACHOU records válidos depois (não
+    /// truncou writes que retornaram `Ok`). `0` = sem lacuna.
+    pub recovered_after_gap: u64,
 }
 
 impl Metrics {
@@ -64,6 +71,8 @@ impl Metrics {
             ("open_rebuild_ms_last", self.open_rebuild_ms_last),
             ("open_rebuild_ms_max", self.open_rebuild_ms_max),
             ("opens", self.opens),
+            ("skipped_bytes", self.skipped_bytes),
+            ("recovered_after_gap", self.recovered_after_gap),
         ]
     }
 

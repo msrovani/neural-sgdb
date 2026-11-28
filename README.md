@@ -85,7 +85,8 @@ agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
   `recall_entities` (1-hop), `rag_context_reranked` (ancoragem lexical,
   `anchors=N`)
 - **Storage**: `Storage` trait + `InMemory` + `FileStorage` (CRC32 append-log,
-  persistent lazy handle ~38x, durability levels, atomic compaction) +
+  persistent lazy handle ~38x, durability levels, durable atomic compaction —
+  fsync do tmp + diretório no Unix) +
   `TickvFile` (byte-exact TKLV **with TKCK checkpoint fast-mount + GC/compact**
   + in-place `TKL\0` invalidation)
 - **Memory semantics**: 8 layers L0–L7, `MemoryState` lifecycle (incl.
