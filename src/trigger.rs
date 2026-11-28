@@ -115,45 +115,68 @@ pub fn trigger_key(pattern: &str) -> String {
 /// `src/kernel/sub/mod.rs`; `src/kernel/**` casa tudo sob `src/kernel/`;
 /// `tests/*` casa `tests/a.rs` mas não `tests/a/b.rs`.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_rec(pattern.as_bytes(), text.as_bytes())
+    let mut steps = 0usize;
+    glob_dp(pattern.as_bytes(), text.as_bytes(), &mut steps)
 }
 
-fn glob_rec(pat: &[u8], txt: &[u8]) -> bool {
-    if pat.is_empty() {
-        return txt.is_empty();
-    }
-    if pat[0] == b'*' {
-        // colapsa a sequência de estrelas: ** é globstar, * é single-star
-        let mut star_len = 0;
-        while star_len < pat.len() && pat[star_len] == b'*' {
-            star_len += 1;
-        }
-        let rest = &pat[star_len..];
-        if star_len >= 2 {
-            // globstar: atravessa '/' — tenta o rest em toda posição
-            for skip in 0..=txt.len() {
-                if glob_rec(rest, &txt[skip..]) {
-                    return true;
-                }
+/// Matching em programação dinâmica — `O(tokens × |texto|)`, **sem recursão**
+/// (AUD-W2-06).
+///
+/// A versão anterior recursava em cada estrela tentando todos os pontos de
+/// corte e sem memoizar: `*a*a*a…` contra um caminho longo é exponencial — um
+/// `curate op=set_trigger` hostil travava o servidor (e o `set_trigger` é
+/// superfície MCP). Aqui a linha `i` da tabela é o resultado para o SUFIXO do
+/// padrão a partir do token `i`: só duas linhas vivas (a próxima e a atual),
+/// memória `O(|texto|)`, e nenhuma profundidade de stack proporcional à entrada.
+///
+/// `steps` conta células avaliadas (uma linha × um char de texto): é o que o
+/// teste de complexidade mede — o padrão adversarial de 24 `*a` gasta
+/// `~48 × |texto|` passos, não `2^n`.
+fn glob_dp(pat: &[u8], txt: &[u8], steps: &mut usize) -> bool {
+    let n = txt.len();
+    // `next[j]` = o SUFIXO do padrão já processado casa `txt[j..]`.
+    let mut next = alloc::vec![false; n + 1];
+    let mut cur = alloc::vec![false; n + 1];
+    next[n] = true; // padrão vazio casa texto vazio
+    let mut i = pat.len();
+    while i > 0 {
+        i -= 1;
+        let c = pat[i];
+        if c == b'*' {
+            // colapsa a run de estrelas olhando para a ESQUERDA: `**` é
+            // globstar, `*` é single-star (mesma semântica da versão recursiva)
+            let mut star_len = 1usize;
+            while i > 0 && pat[i - 1] == b'*' {
+                i -= 1;
+                star_len += 1;
             }
-            false
+            cur[n] = next[n];
+            for j in (0..n).rev() {
+                *steps += 1;
+                // estrela pode consumir zero chars (`next[j]`) ou estender o
+                // consumo a partir de `j+1` — single-star só se `txt[j] != '/'`
+                cur[j] = next[j]
+                    || if star_len >= 2 {
+                        cur[j + 1]
+                    } else {
+                        txt[j] != b'/' && cur[j + 1]
+                    };
+            }
         } else {
-            // single-star: NÃO atravessa '/' — para antes do primeiro segmento
-            for skip in 0..=txt.len() {
-                if glob_rec(rest, &txt[skip..]) {
-                    return true;
-                }
-                if skip < txt.len() && txt[skip] == b'/' {
-                    break;
-                }
+            cur[n] = false;
+            for j in (0..n).rev() {
+                *steps += 1;
+                let ok = if c == b'?' {
+                    txt[j] != b'/'
+                } else {
+                    txt[j] == c
+                };
+                cur[j] = ok && next[j + 1];
             }
-            false
         }
-    } else if pat[0] == b'?' {
-        !txt.is_empty() && txt[0] != b'/' && glob_rec(&pat[1..], &txt[1..])
-    } else {
-        !txt.is_empty() && txt[0] == pat[0] && glob_rec(&pat[1..], &txt[1..])
+        core::mem::swap(&mut next, &mut cur);
     }
+    next[0]
 }
 
 #[cfg(test)]
@@ -227,6 +250,73 @@ mod tests {
         assert!(glob_match("**", "qualquer/coisa"));
         // literal + globstar
         assert!(glob_match("src/**/test.rs", "src/a/b/test.rs"));
+    }
+
+    /// AUD-W2-06: padrão adversarial (24 `*a`) contra caminho longo tem de ser
+    /// polinomial. A versão recursiva não terminava (medido: 10 estrelas já
+    /// estouravam o orçamento do probe); a DP gasta `~48 × |texto|` células.
+    #[test]
+    fn glob_adversarial_pattern_is_polynomial() {
+        let pat = "*a".repeat(24);
+        let txt = "a".repeat(64);
+        let mut steps = 0usize;
+        assert!(glob_dp(pat.as_bytes(), txt.as_bytes(), &mut steps));
+        assert!(
+            steps < 100_000,
+            "DP avaliou {steps} células (esperado ~48*65); exponential regrediu"
+        );
+        // sem-match também é polinomial (o pior ramo da recursão antiga)
+        let mut pat_b = String::from(pat.as_str());
+        pat_b.push('b');
+        let mut steps_b = 0usize;
+        assert!(!glob_dp(pat_b.as_bytes(), txt.as_bytes(), &mut steps_b));
+        assert!(steps_b < 100_000, "passos={steps_b}");
+        // texto de MAX_KLEN não recursa: profundidade de stack é constante
+        let long = "a/".repeat(2048);
+        assert!(!glob_dp(b"*", long.as_bytes(), &mut 0usize));
+        assert!(glob_dp(b"**", long.as_bytes(), &mut 0usize));
+    }
+
+    /// AUD-W2-06: a matriz de semântica tem de sobreviver à troca do algoritmo
+    /// (glob é contrato de `curate op=set_trigger`/`recall(path=)`).
+    #[test]
+    fn glob_semantics_matrix_unchanged() {
+        // (padrão, texto, casa?) — o mesmo contrato documentado no módulo.
+        let cases: &[(&str, &str, bool)] = &[
+            ("", "", true),
+            ("", "x", false),
+            ("*", "", true),
+            ("*", "abc", true),
+            ("*", "a/b", false),
+            ("**", "a/b", true),
+            ("**", "", true),
+            ("***", "a/b/c", true),
+            ("*.rs", "main.rs", true),
+            ("*.rs", "src/main.rs", false),
+            ("src/*", "src/a.rs", true),
+            ("src/*", "src/a/b.rs", false),
+            ("src/**", "src/", true),
+            ("src/**", "src", false),
+            ("src/**/test.rs", "src/a/b/test.rs", true),
+            // `**` casa zero chars, mas a `/` seguinte é literal: `src/` + "" +
+            // "/test.rs" não existe em `src/test.rs` (semântica preservada)
+            ("src/**/test.rs", "src/test.rs", false),
+            ("**/*.rs", "src/a/b/c.rs", true),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("a?c", "a/c", false),
+            ("a?c", "aXc", true),
+            ("src/kernel/mod.rs", "src/kernel/mod.rs", true),
+            ("src/kernel/mod.rs", "src/kernel/mod2.rs", false),
+            ("a*b*c", "axxbyyc", true),
+            ("a*b*c", "axxbyycd", false),
+            ("a*b", "a/b", false),
+            ("a**b", "a/b", true),
+            ("*a*a", "aa", true),
+        ];
+        for (pat, txt, want) in cases {
+            assert_eq!(glob_match(pat, txt), *want, "glob_match({pat:?}, {txt:?})");
+        }
     }
 
     #[test]
