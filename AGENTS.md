@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.5 (agentic MCP contract 1.7.5):** Vocabulário ÚNICO
+**Shipped crate is 1.7.6 (agentic MCP contract 1.7.6):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -1701,6 +1701,17 @@ independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
   DECLARADO é vetor (`index_doc`, `recompute_corpus_sums`, `validate`,
   `era_report`, `embedding_dim_of` — os CINCO mudam JUNTOS, senão o `validate`
   diverge por construção); o pendente volta ao pool pelo `backfill_helper`.
+- **"Cosseno forjado pelo clamp" (1.7.6, campanha adversarial).** Magnitudes
+  extremas (`f32::MAX` legítimo — passa no `check_embedding`) fazem
+  `nq*nd` saturar f32 → `sqrt_f32(inf)` devolve 0.0 (o guard) →
+  `denom = 1e-8` → `cos = dot/1e-8 = ±inf` → clamp ±1: o cosseno REAL
+  (ex.: ~0.6) era forjado para ±1 e o ranking corrompia. Os DOIS testes de
+  extremos passavam POR TIE-BREAK (empate forjado resolvido por
+  `created_tick`) — pin "passando" não é prova quando o empate decide.
+  REGRA: o cosseno é INVARIANTE à escala — normalizar pelo max-abs antes do
+  dot (termos ≤1, somas ≤ n, f32-safe) corrige sem polyfill novo; e o pin
+  correto é contra ORÁCULO (cosseno real em f64 no teste), não contra
+  "passa hoje".
 - **`index_key=true` apagava o PAYLOAD do índice lexical (1.4.4→1.7.4).** O
   `finish_remember` fazia `lexical.add(&sk, &sk)` — e o `add` é UPSERT
   (`remove` antes): apagava os tokens do payload que o `index_doc` havia

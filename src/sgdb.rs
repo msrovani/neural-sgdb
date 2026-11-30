@@ -3558,13 +3558,41 @@ impl Sgdb {
             return None;
         }
         let n = query.len().min(doc.len());
+        // v1.7.5-fix (campanha adversarial, "cosseno forjado pelo clamp"):
+        // com magnitudes extremas (f32::MAX legítimo — passa no
+        // `check_embedding`), `nq*nd` satura f32 → `sqrt_f32(inf)` devolve 0.0
+        // (guard) → `denom=1e-8` → `cos = dot/1e-8 = ±inf` → clamp ±1: o
+        // cosseno REAL (ex.: ~0.6) era forjado para ±1 e o ranking corrompia.
+        // O cosseno é INVARIANTE à escala: normalizo cada vetor pelo próprio
+        // max-abs antes do dot — tudo fica ≤1 e as somas ≤ n (f32-safe até
+        // MAX_EMBEDDING_DIM), sem polyfill novo e com o mesmo custo O(n).
+        // v1.7.5-fix (campanha adversarial, "cosseno forjado pelo clamp"):
+        // com magnitudes extremas (f32::MAX legítimo — passa no
+        // `check_embedding`), `nq*nd` satura f32 → `sqrt_f32(inf)` devolve 0.0
+        // (guard) → `denom=1e-8` → `cos = dot/1e-8 = ±inf` → clamp ±1: o
+        // cosseno REAL (ex.: ~0.6) era forjado para ±1 e o ranking corrompia.
+        // O cosseno é INVARIANTE à escala: normalizo cada vetor pelo próprio
+        // max-abs antes do dot — tudo fica ≤1 e as somas ≤ n (f32-safe até
+        // MAX_EMBEDDING_DIM), sem polyfill novo e com o mesmo custo O(n).
+        // Prova de mutação: `mixed_magnitude_embeddings_rank_correctly`
+        // (oráculo f64) falha sem a normalização.
+        let mut qmax = 0.0f32;
+        let mut dmax = 0.0f32;
+        for i in 0..n {
+            qmax = qmax.max(query[i].abs());
+            dmax = dmax.max(doc[i].abs());
+        }
+        let qmax = qmax.max(1e-30);
+        let dmax = dmax.max(1e-30);
         let mut dot = 0.0f32;
         let mut nq = 0.0f32;
         let mut nd = 0.0f32;
         for i in 0..n {
-            dot += query[i] * doc[i];
-            nq += query[i] * query[i];
-            nd += doc[i] * doc[i];
+            let q = query[i] / qmax;
+            let d = doc[i] / dmax;
+            dot += q * d;
+            nq += q * q;
+            nd += d * d;
         }
         // ponytail: f32::sqrt não existe no core (x86_64-unknown-none);
         // Newton's method, zero deps (kernel usa libm::sqrtf).

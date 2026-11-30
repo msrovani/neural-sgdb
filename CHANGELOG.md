@@ -4,6 +4,33 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
+## [1.7.6] — 2026-11-30 (campanha adversarial: "cosseno forjado pelo clamp" em magnitudes extremas)
+
+Terceiro achado da campanha adversarial (`tests/adversarial.rs`), o único que
+as magnitudes extremas pegaram de verdade — os dois testes de extremos
+passavam POR TIE-BREAK (empate forjado resolvido por `created_tick`), o que
+inviabilizava o pin original.
+
+### Fixed
+
+- **"Cosseno forjado pelo clamp"**: embeddings com `f32::MAX` legítimo
+  (passam no `check_embedding`) faziam `nq*nd` saturar f32 → `sqrt_f32(inf)`
+  devolve 0.0 (guard) → `denom = 1e-8` → `cos = dot/1e-8 = ±inf` → clamp ±1:
+  o cosseno REAL (ex.: ~0.6 entre o alvo e um vetor de magnitude extrema)
+  era forjado para ±1 e o ranking corrompia (o extremo empatava/vencia por
+  tie-break). Fix: normalização **max-abs** antes do dot no `fp32_dist_u32`
+  — o cosseno é INVARIANTE à escala, os termos ficam ≤1, as somas ≤ n
+  (f32-safe até `MAX_EMBEDDING_DIM`), sem polyfill novo, mesmo custo O(n).
+  Prova: `mixed_magnitude_embeddings_rank_correctly` com **oráculo f64 no
+  teste** (dist entregue ≡ cosseno real, tolerância 0.02) — morre sem o fix;
+  o `extreme_magnitude` (paralelo/anti-paralelo exatos) pina o sinal
+  preservado no clamp (dist 0.0 / 2.0).
+
+### Changed
+
+- `CrdtState` entra no re-export público `p2p` (o teste adversarial-p2p o
+  usa; a superfície pública fica íntegra).
+
 ## [1.7.5] — 2026-11-28 (hot test no ambiente real: `index_key` apagava o payload do índice)
 
 Achado rodando o teste a quente PELO PRÓPRIO MCP do ambiente (o consumidor

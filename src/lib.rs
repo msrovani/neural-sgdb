@@ -180,6 +180,6 @@ pub use tickv::TickvFile;
 pub use crdt::{MergePolicy, MergeVerdict};
 #[cfg(feature = "p2p")]
 pub use crdt::{
-    demo as crdt_demo, CrdtMemorySync, MemoryDelta, MemorySnapshot, MemoryVersion,
+    demo as crdt_demo, CrdtMemorySync, CrdtState, MemoryDelta, MemorySnapshot, MemoryVersion,
     SignedEnvelope, Transport, UdpTransport, DEFAULT_P2P_PORT,
 };

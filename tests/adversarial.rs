@@ -379,7 +379,8 @@ fn extreme_magnitude_embeddings_stay_ranked_by_true_cosine() {
 
     let hits = db.recall(&a, 2).unwrap();
     assert_eq!(hits.len(), 2);
-    let ordem: Vec<_> = hits.iter().map(|h| (h.key.clone(), h.dist)).collect();
+    let ordem: Vec<_> = hits.iter().map(|h| (h.key.clone(), h.dist, h.path, h.payload_type)).collect();
+    println!("DEBUG ext: {ordem:?}");
     assert_eq!(hits[0].key, "md/L4/ext/a", "idêntico deve ser top-1; ordem: {ordem:?}");
     assert!(
         hits[1].dist > hits[0].dist + 0.5,
@@ -389,21 +390,40 @@ fn extreme_magnitude_embeddings_stay_ranked_by_true_cosine() {
 
 #[test]
 fn mixed_magnitude_embeddings_rank_correctly() {
-    // norma gigante (1e30) vs normal no MESMO corpus: o acumulador não pode
-    // saturar e inverter a ordem verdadeira
+    // v1.7.5-fix: magnitudes extremas no MESMO corpus — o cos REAL (oráculo
+    // f64 no teste) tem de ser o dist entregue. Com o bug (nq*nd satura f32 →
+    // guard do sqrt → 0 → denom 1e-8 → cos=dot/1e-8=±inf → clamp ±1), os
+    // huges forjavam dist=0 (cosseno perfeito) e venciam por tie-break.
     let mut db = Sgdb::open(InMemory::new()).unwrap();
-    let normal = emb(256, 42);
-    let mut huge: Vec<f32> = normal.iter().map(|x| x * 1e30).collect();
-    huge[7] += 0.5; // quebra o paralelismo exato
-    db.remember_semantic("mix/huge", "grande", &huge).unwrap();
-    let mut target: Vec<f32> = normal.clone();
-    target[7] += 0.5;
+    let dim = 256;
+    let huge_a: Vec<f32> = (0..dim).map(|i| if i % 2 == 0 { f32::MAX } else { -f32::MAX }).collect();
+    let huge_b: Vec<f32> = (0..dim).map(|i| if i % 2 == 0 { -f32::MAX } else { f32::MAX }).collect();
+    let target = emb(dim, 42);
+    db.remember_semantic("mix/hugea", "a", &huge_a).unwrap();
+    db.remember_semantic("mix/hugeb", "b", &huge_b).unwrap();
     db.remember_semantic("mix/target", "alvo", &target).unwrap();
-    db.remember_semantic("mix/other", "outro alvo diferente", &emb(256, 777)).unwrap();
 
+    // oráculo: cosseno REAL (f64, host) entre target e cada doc
+    let oracle = |q: &[f32], d: &[f32]| -> f32 {
+        let dot: f64 = q.iter().zip(d.iter()).map(|(a, b)| (*a as f64) * (*b as f64)).sum();
+        let nq: f64 = q.iter().map(|x| { let v = *x as f64; v * v }).sum();
+        let nd: f64 = d.iter().map(|x| { let v = *x as f64; v * v }).sum();
+        ((dot / (nq.sqrt() * nd.sqrt())) as f32).clamp(-1.0, 1.0)
+    };
     let hits = db.recall(&target, 3).unwrap();
-    let ordem: Vec<_> = hits.iter().map(|h| (h.key.clone(), h.dist)).collect();
-    assert_eq!(hits[0].key, "md/L4/mix/target", "o alvo deve vencer; ordem: {ordem:?}");
+    assert_eq!(hits.len(), 3);
+    for h in &hits {
+        let doc: &[f32] = if h.key.ends_with("hugea") { &huge_a } else if h.key.ends_with("hugeb") { &huge_b } else { &target };
+        let expected = 1.0 - oracle(&target, doc);
+        assert!(
+            (h.dist - expected).abs() < 0.02,
+            "dist não é o cosseno real: {} entrega {}, oráculo f64 = {} ({})",
+            h.key, h.dist, expected, h.key
+        );
+    }
+    // e o alvo vence LEGITIMAMENTE (cos(target,target)=1 → dist 0), não por
+    // tie-break contra cossenos forjados
+    assert_eq!(hits[0].key, "md/L4/mix/target");
 }
 
 // ═══════════════════════ 5) chaves hostis ═══════════════════════

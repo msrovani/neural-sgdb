@@ -1,7 +1,7 @@
 {
   "generated_by": "scripts/gate-all.sh",
-  "crate": "1.7.5",
-  "mcp_contract": "1.7.5",
+  "crate": "1.7.6",
+  "mcp_contract": "1.7.6",
   "checks": {
     "lib": { "command": "cargo test --lib", "total": 516, "failed": 0 },
     "p2p": { "command": "cargo test --features p2p --lib", "total": 532, "failed": 0 },
