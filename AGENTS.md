@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **516 / 532 / 432** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **517 / 533 / 433** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -81,6 +81,12 @@ compila o alvo). Correções, cada uma verificada pelo caminho real:
 - `let _ =` em caminhos de produção: `FileStorage::open` só limpa `index_dirty`
   em sucesso (falha logada; o drop tenta de novo), PID do lock do DB e
   sanitizador de side-tables órfãs não engolem mais erro (`orphans_failed`).
+- **Perf medida (C2.2)**: `LexicalIndex::search` coletava `matched_terms` para
+  TODO doc do pool (~10k `Vec` por query) e ordenava tudo. Agora os termos saem
+  só dos k devolvidos + top-k por `select_nth_unstable_by`. `bench_hotpaths`
+  (`BENCH_N=10000`, k=10): **25,2 → 13,8 ms/query (1,8×)**, ranking idêntico
+  (`top_k_selection_matches_full_sort_with_ties`). Gargalo restante: `key.clone()`
+  + `BTreeMap` por posting (interning de doc-id é o próximo passo).
 
 ## Release 1.7.2 — Onda 3 da auditoria: BM25 real, auditoria ancorada, ANN recusado (2026-11-28)
 

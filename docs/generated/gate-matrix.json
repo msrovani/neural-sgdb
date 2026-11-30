@@ -3,9 +3,9 @@
   "crate": "1.7.6",
   "mcp_contract": "1.7.6",
   "checks": {
-    "lib": { "command": "cargo test --lib", "total": 516, "failed": 0 },
-    "p2p": { "command": "cargo test --features p2p --lib", "total": 532, "failed": 0 },
-    "no_std": { "command": "cargo test --no-default-features --lib", "total": 432, "failed": 0 },
+    "lib": { "command": "cargo test --lib", "total": 517, "failed": 0 },
+    "p2p": { "command": "cargo test --features p2p --lib", "total": 533, "failed": 0 },
+    "no_std": { "command": "cargo test --no-default-features --lib", "total": 433, "failed": 0 },
     "multi_agent": { "command": "cargo test --test multi_agent", "total": 21, "failed": 0 },
     "adversarial": { "command": "cargo test --test adversarial", "total": 13, "failed": 0 },
     "hot_test": { "command": "cargo run --example mcp_client", "total": 236, "failed": 0 },

@@ -31,6 +31,20 @@ foi verificado pelo caminho real (gate rodado, não leitura).
   no próximo open. Agora separa `orphans_removed`/`orphans_failed` e loga as
   duas contagens.
 
+### Changed (performance, medida)
+
+- **`LexicalIndex::search` sem alocar por doc e sem ordenar o pool inteiro**
+  (C2.2): o grounding (`matched_terms`) era coletado num `Vec<String>` para
+  CADA doc do pool (~10k allocs por query) e o ranking ordenava o `BTreeMap`
+  inteiro. Agora o acumulador só pontua, os termos casados são derivados apenas
+  para os **k** hits devolvidos, e o top-k usa `select_nth_unstable_by` (O(n))
+  + `sort` dos k escolhidos. `bench_hotpaths`, `BENCH_N=10000`, 10 hits:
+  **25,2 ms → 13,8 ms por query lexical (1,8×)**, ranking idêntico —
+  `top_k_selection_matches_full_sort_with_ties` prova que
+  `search(k)` ≡ `search(todos)[..k]` inclusive no empate (score igual → key
+  asc). O custo restante é o `key.clone()` + `BTreeMap` por posting casado
+  (próximo passo: interning de doc-id; não entrou nesta rodada).
+
 ### Added
 
 - **`adversarial` na matriz e no release gate**: os 13 testes (12 antes) só
@@ -46,7 +60,7 @@ foi verificado pelo caminho real (gate rodado, não leitura).
 - **`cargo fmt --check` como gate** (CI + release gate), com o commit isolado
   de formatação que a árvore devia: 1165 hunks em 70 arquivos. Sem mudança
   semântica; contagens idênticas antes e depois.
-- Matriz: lib **516**, p2p **532**, no_std **432**, multi_agent **21**,
+- Matriz: lib **517**, p2p **533**, no_std **433**, multi_agent **21**,
   adversarial **13**, hot test **236/0**.
 
 ## [1.7.6] — 2026-11-30 (campanha adversarial: "cosseno forjado pelo clamp" em magnitudes extremas)

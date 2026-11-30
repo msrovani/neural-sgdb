@@ -294,15 +294,11 @@ impl LexicalIndex {
     ///
     /// `score = sum_t idf(t) · tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))`
     ///
-    /// `with_terms` coleta tambem os termos que casaram (grounding do `Hit`).
-    fn accumulate(
-        &self,
-        query: &str,
-        with_terms: bool,
-    ) -> (BTreeMap<String, f32>, BTreeMap<String, Vec<String>>) {
-        let uniq = Self::query_terms(query);
+    /// Os termos casados NAO sao coletados aqui: so' os k hits devolvidos
+    /// precisam do grounding, e o caminho antigo alocava um `Vec<String>` por
+    /// doc do pool inteiro (25 ms/query @10k docs, medido no bench_hotpaths).
+    fn accumulate(&self, uniq: &BTreeMap<String, ()>) -> BTreeMap<String, f32> {
         let mut scores: BTreeMap<String, f32> = BTreeMap::new();
-        let mut matched: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let n = self.n_docs.max(1) as f32;
         // avgdl: comprimento medio do corpus. Corpus vazio/1 doc cai em 1.0
         // (sem avgdl o denominador viraria 0 e o score, NaN).
@@ -322,12 +318,43 @@ impl LexicalIndex {
                 let norm = 1.0 - BM25_B + BM25_B * (dl / avgdl);
                 let s = idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm);
                 *scores.entry(key.clone()).or_insert(0.0) += s;
-                if with_terms {
-                    matched.entry(key.clone()).or_default().push(t.clone());
-                }
             }
         }
-        (scores, matched)
+        scores
+    }
+
+    /// Termos da query que casaram com `key`, na ordem da query (a mesma ordem
+    /// que o acumulador antigo produzia: `BTreeMap` = ordem ordenada).
+    fn matched_terms_of(&self, uniq: &BTreeMap<String, ()>, key: &str) -> Vec<String> {
+        let mut terms = Vec::new();
+        for t in uniq.keys() {
+            if self.postings.get(t).is_some_and(|p| p.contains_key(key)) {
+                terms.push(t.clone());
+            }
+        }
+        terms
+    }
+
+    /// Top-k por selecao: `select_nth_unstable_by` deixa os k menores na
+    /// frente em O(n) e so' os k escolhidos sao ordenados (O(k log k)). O
+    /// resultado e' byte-identico ao `sort` completo + `truncate`, porque o
+    /// comparador e' uma ORDEM TOTAL (score desc, key asc) e as keys sao unicas.
+    fn top_k(mut scored: Vec<(String, f32)>, k: usize) -> Vec<(String, f32)> {
+        let ord = |a: &(String, f32), b: &(String, f32)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(core::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        if k == 0 || scored.is_empty() {
+            return Vec::new();
+        }
+        let k = k.min(scored.len());
+        if k < scored.len() {
+            scored.select_nth_unstable_by(k, ord);
+            scored.truncate(k);
+        }
+        scored.sort_by(ord);
+        scored
     }
 
     /// BM25: score por termo da query, saturado no TF e normalizado pelo
@@ -337,36 +364,23 @@ impl LexicalIndex {
     /// "porque" do casamento sem re-tokenizar.
     #[inline]
     pub fn search(&self, query: &str, k: usize) -> Vec<(String, f32, Vec<String>)> {
-        let (scores, mut matched) = self.accumulate(query, true);
-        let mut out: Vec<(String, f32, Vec<String>)> = scores
+        let uniq = Self::query_terms(query);
+        let scored = Self::top_k(self.accumulate(&uniq).into_iter().collect(), k);
+        scored
             .into_iter()
             .map(|(key, s)| {
-                let terms = matched.remove(&key).unwrap_or_default();
+                let terms = self.matched_terms_of(&uniq, &key);
                 (key, s, terms)
             })
-            .collect();
-        out.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(core::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        out.truncate(k);
-        out
+            .collect()
     }
 
     /// Fast path sem `matched_terms` — para rerank interno e oversample onde o
     /// grounding nao e necessario. Evita alloc de `Vec<String>` por hit (MG2).
     #[inline]
     pub fn search_fast(&self, query: &str, k: usize) -> Vec<(String, f32)> {
-        let (scores, _) = self.accumulate(query, false);
-        let mut out: Vec<(String, f32)> = scores.into_iter().collect();
-        out.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(core::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        out.truncate(k);
-        out
+        let uniq = Self::query_terms(query);
+        Self::top_k(self.accumulate(&uniq).into_iter().collect(), k)
     }
 }
 
@@ -521,6 +535,39 @@ mod tests {
             assert_eq!(a.1, b.1, "score divergiu em {}: {} vs {}", a.0, a.1, b.1);
         }
         let _ = vec![0u8];
+    }
+
+    /// C2.2: a selecao top-k tem de ser indistinguivel do `sort` completo +
+    /// `truncate`, inclusive nos empates (score identico → key asc).
+    #[test]
+    fn top_k_selection_matches_full_sort_with_ties() {
+        let mut idx = LexicalIndex::new();
+        // 60 docs com o MESMO texto (mesmo tf/dl → mesmo score) + 40 com texto
+        // unico de mesmo tamanho: o ranking inteiro empata e cai na key asc.
+        for i in 0..60 {
+            idx.add(&format!("md/L3/tie/{i:03}"), "alfa beta");
+        }
+        for i in 0..40 {
+            idx.add(&format!("md/L3/uniq/{i:03}"), &format!("alfa gama{i}"));
+        }
+        let all = idx.search("alfa", 200);
+        assert_eq!(all.len(), 100, "esperava todos os docs no pool");
+        for k in [1usize, 5, 59, 60, 61, 100, 500] {
+            let got = idx.search("alfa", k);
+            let want: Vec<_> = all.iter().take(k).cloned().collect();
+            assert_eq!(got, want, "top-k diverge do sort completo (k={k})");
+        }
+        let tie_keys: Vec<&str> = all.iter().take(3).map(|h| h.0.as_str()).collect();
+        assert_eq!(
+            tie_keys,
+            ["md/L3/tie/000", "md/L3/tie/001", "md/L3/tie/002"],
+            "empate tem de sair em key asc: {all:?}"
+        );
+        assert_eq!(idx.search("alfa", 0), Vec::new(), "k=0 e' vazio");
+        assert_eq!(idx.search("", 5), Vec::new(), "query sem termo e' vazia");
+        // grounding dos k devolvidos continua correto (array, nao `vec!`: o
+        // alvo no_std nao tem o macro no prelude)
+        assert_eq!(all[0].2, [String::from("alfa")]);
     }
 
     /// AUD-W3-01: `avgdl`/`total_len` sobrevivem ao update (overwrite) e ao
