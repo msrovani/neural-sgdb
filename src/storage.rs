@@ -329,7 +329,12 @@ impl SnapshotStorage {
             if off + 4 > bytes.len() {
                 return None;
             }
-            Some(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]))
+            Some(u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]))
         };
         let n = rd(0).ok_or(SgdbError::Corrupt)? as usize;
         if n > 1_000_000 {
@@ -410,12 +415,7 @@ impl Storage for InMemory {
     fn used_bytes(&self) -> Option<u64> {
         // RAM: o "uso" é a soma dos valores (sem overhead de log) — é uma
         // MÉTRICA de conteúdo, não de mídia, e por isso fica em `used_bytes`.
-        Some(
-            self.map
-                .values()
-                .map(|v| v.len() as u64)
-                .sum::<u64>(),
-        )
+        Some(self.map.values().map(|v| v.len() as u64).sum::<u64>())
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
         self.map.insert(key.to_vec(), val.to_vec());
@@ -552,10 +552,7 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(all(
-    feature = "file-storage",
-    not(any(windows, target_os = "linux"))
-))]
+#[cfg(all(feature = "file-storage", not(any(windows, target_os = "linux"))))]
 fn pid_alive(_pid: u32) -> bool {
     true
 }
@@ -644,8 +641,17 @@ impl DbLock {
             held.push(path.clone());
         }
         use std::io::Write as _;
-        let _ = writeln!(f, "{}", std::process::id());
-        let _ = f.sync_all();
+        // O PID e' diagnostico, nao o primitivo do lock (o lock e' do SO). Mas o
+        // fallback de FS sem lock LE o PID: se a escrita falhar em silencio, o
+        // fallback perde o unico sinal e libera um segundo open. Logar com
+        // contexto e' o minimo honesto (propagar aqui derrubaria o open por um
+        // arquivo de diagnostico).
+        if let Err(e) = writeln!(f, "{}", std::process::id()) {
+            crate::sgdb_log!("db-lock: nao escrevi o PID em {} ({e})", path.display());
+        }
+        if let Err(e) = f.sync_all() {
+            crate::sgdb_log!("db-lock: sync do PID falhou em {} ({e})", path.display());
+        }
         Ok(Self {
             path,
             file: Some(f),
@@ -770,8 +776,7 @@ impl FileStorage {
         // ponto de falha — paridade com TickvFile.
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|_| SgdbError::Storage("open mkdir"))?;
+                std::fs::create_dir_all(parent).map_err(|_| SgdbError::Storage("open mkdir"))?;
             }
         }
         // AUD-W2-04: o lock vem ANTES de tocar no log — o recovery do segundo
@@ -817,8 +822,17 @@ impl FileStorage {
             st.index_dirty = true;
         }
         if st.index_dirty {
-            let _ = st.write_index();
-            st.index_dirty = false;
+            // v1.7.6-fix: `dirty` so' limpa se o write realmente foi gravado. Antes,
+            // um erro (disco cheio/permissao) deixava o flag limpo e o indice
+            // velho no disco — silencioso ate' o proximo open pagar replay.
+            if st.write_index().is_err() {
+                crate::sgdb_log!(
+                    "file-storage: write_index falhou no open ({}); indice marcado dirty para retry no drop",
+                    st.path.display()
+                );
+            } else {
+                st.index_dirty = false;
+            }
         }
         Ok(st)
     }
@@ -998,10 +1012,7 @@ impl FileStorage {
                 if klen <= MAX_KLEN {
                     // TOMBSTONE PRIMEIRO: vlen = u32::MAX é delete válido.
                     if vlen == TOMBSTONE {
-                        if let Some(end) = off
-                            .checked_add(12)
-                            .and_then(|e| e.checked_add(klen))
-                        {
+                        if let Some(end) = off.checked_add(12).and_then(|e| e.checked_add(klen)) {
                             if end <= data.len() {
                                 let key = &data[off + 12..end];
                                 // MED #3: tombstone também confere CRC.
@@ -1046,8 +1057,13 @@ impl FileStorage {
                             let klen = le32(&data[off..off + 4]).unwrap_or(0) as usize;
                             let vlen = le32(&data[off + 4..off + 8]).unwrap_or(0);
                             let key = &data[off + 12..off + 12 + klen];
-                            self.index
-                                .insert(key.to_vec(), IndexEntry { off: off as u64, vlen });
+                            self.index.insert(
+                                key.to_vec(),
+                                IndexEntry {
+                                    off: off as u64,
+                                    vlen,
+                                },
+                            );
                         }
                     }
                     off = end;
@@ -1079,9 +1095,8 @@ impl FileStorage {
 
     fn read_handle(&mut self) -> Result<&mut std::fs::File, SgdbError> {
         if self.read.is_none() {
-            self.read = Some(
-                std::fs::File::open(&self.path).map_err(|_| SgdbError::Storage("open read"))?,
-            );
+            self.read =
+                Some(std::fs::File::open(&self.path).map_err(|_| SgdbError::Storage("open read"))?);
         }
         Ok(self.read.as_mut().expect("read handle"))
     }
@@ -1130,7 +1145,11 @@ impl FileStorage {
         let total: usize = items.iter().map(|(k, v)| 12 + k.len() + v.len()).sum();
         let mut buf = Vec::with_capacity(total);
         for (key, val) in items {
-            let vlen = if val.is_empty() { TOMBSTONE } else { val.len() as u32 };
+            let vlen = if val.is_empty() {
+                TOMBSTONE
+            } else {
+                val.len() as u32
+            };
             buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
             buf.extend_from_slice(&vlen.to_le_bytes());
             buf.extend_from_slice(&crc32_parts(key, val).to_le_bytes());
@@ -1268,8 +1287,8 @@ impl FileStorage {
     pub fn compact(&mut self) -> Result<(), SgdbError> {
         use std::io::Write;
         let tmp = self.path.with_extension("compact.tmp");
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|_| SgdbError::Storage("compact create"))?;
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|_| SgdbError::Storage("compact create"))?;
         let mut new_index: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
         let mut off = 0u64;
         for (key, entry) in self.index.clone() {
@@ -1283,7 +1302,11 @@ impl FileStorage {
             // LOW #4 (review P6): espelha o append — valor vazio = TOMBSTONE,
             // senão a mesma chave mudaria de significado pós-compactação
             // (append grava u32::MAX p/ delete; compact gravaria vlen=0 = put)
-            let vlen = if val.is_empty() { TOMBSTONE } else { val.len() as u32 };
+            let vlen = if val.is_empty() {
+                TOMBSTONE
+            } else {
+                val.len() as u32
+            };
             buf.extend_from_slice(&vlen.to_le_bytes());
             buf.extend_from_slice(&crc32_parts(&key, &val).to_le_bytes());
             buf.extend_from_slice(&key);
@@ -1315,8 +1338,7 @@ impl FileStorage {
         self.file = None;
         self.read = None;
         // troca atômica: rename sobre o original (Windows: MoveFileEx replace)
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|_| SgdbError::Storage("compact rename"))?;
+        std::fs::rename(&tmp, &self.path).map_err(|_| SgdbError::Storage("compact rename"))?;
         self.index = new_index;
         // Durabilidade do rename: fsync do DIRETÓRIO (Unix). Windows não
         // expõe fsync de diretório via std — o `sync_all` do tmp acima é o
@@ -1346,8 +1368,11 @@ impl FileStorage {
 #[cfg(feature = "file-storage")]
 impl Drop for FileStorage {
     fn drop(&mut self) {
-        if self.index_dirty {
-            let _ = self.write_index();
+        if self.index_dirty && self.write_index().is_err() {
+            crate::sgdb_log!(
+                "file-storage: write_index falhou no drop ({}); proximo open paga replay do log",
+                self.path.display()
+            );
         }
     }
 }
@@ -1606,7 +1631,8 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        f.write_all(b"\x05\x00\x00\x00\xde\xad\xbe\xefgarbage").unwrap();
+        f.write_all(b"\x05\x00\x00\x00\xde\xad\xbe\xefgarbage")
+            .unwrap();
         drop(f);
         {
             let mut s = FileStorage::open(&path).unwrap();
@@ -1623,7 +1649,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("del.db");
         let _ = std::fs::remove_file(&path);
-        {            let mut s = FileStorage::open(&path).unwrap();
+        {
+            let mut s = FileStorage::open(&path).unwrap();
             s.put(b"x", b"1").unwrap();
             s.delete(b"x").unwrap();
         }
@@ -1648,7 +1675,10 @@ mod tests {
             let big = vec![0u8; MAX_VLEN + 1];
             assert!(s.put(b"big", &big).is_err(), "oversized put deveria falhar");
             let long_key = vec![b'k'; MAX_KLEN + 1];
-            assert!(s.put(&long_key, b"v").is_err(), "oversized key deveria falhar");
+            assert!(
+                s.put(&long_key, b"v").is_err(),
+                "oversized key deveria falhar"
+            );
             s.put(b"b", b"2").unwrap(); // log intacto após a rejeição
         }
         {
@@ -1736,7 +1766,9 @@ mod tests {
         // HOT TEST v1.1: append lazy falhava (`storage: open append`) quando o
         // diretório pai não existia (ex: `.nsgdb/` no MCP server). `open` deve
         // criar o pai — write/append precisam funcionar em subdir novo.
-        let dir = std::env::temp_dir().join("neural_sgdb_test").join("nested_hot");
+        let dir = std::env::temp_dir()
+            .join("neural_sgdb_test")
+            .join("nested_hot");
         let p = dir.join("sub").join("mem.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = FileStorage::open(&p).unwrap();
@@ -1946,7 +1978,7 @@ mod tests {
             s.put(b"a", b"1v2").unwrap(); // overwrite → versão obsoleta no log
             s.put(b"c", b"3").unwrap();
             s.delete(b"c").unwrap(); // tombstone
-            // pré-compactação: log contém a, b, a(v2), c, tombstone(c)
+                                     // pré-compactação: log contém a, b, a(v2), c, tombstone(c)
             assert_eq!(s.get(b"a").unwrap(), Some(b"1v2".to_vec()));
             assert_eq!(s.get(b"b").unwrap(), Some(b"2".to_vec()));
             assert!(s.get(b"c").unwrap().is_none());
@@ -1960,7 +1992,7 @@ mod tests {
         assert_eq!(s.get(b"a").unwrap(), Some(b"1v2".to_vec()));
         assert_eq!(s.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert!(s.get(b"c").unwrap().is_none()); // tombstone não ressuscitou
-        // atomicidade: sem arquivo temp órfão
+                                                 // atomicidade: sem arquivo temp órfão
         assert!(!p.with_extension("compact.tmp").exists());
         let _ = std::fs::remove_file(&p);
     }
@@ -1984,7 +2016,10 @@ mod tests {
             after_len = std::fs::metadata(&p).unwrap().len();
         }
         // 50 keys vivas, 50 tombstoned — compactação remove os tombstones
-        assert!(after_len < before_len, "compact não encolheu: {before_len}→{after_len}");
+        assert!(
+            after_len < before_len,
+            "compact não encolheu: {before_len}→{after_len}"
+        );
         let s = FileStorage::open(&p).unwrap();
         assert_eq!(s.index.len(), 50);
         let _ = std::fs::remove_file(&p);
@@ -2039,7 +2074,9 @@ mod tests {
     fn sgdb_compact_and_put_many_dispatch_through_box() {
         SPY_COMPACTS.store(0, core::sync::atomic::Ordering::SeqCst);
         SPY_PUT_MANYS.store(0, core::sync::atomic::Ordering::SeqCst);
-        let boxed: Box<dyn Storage> = Box::new(DispatchSpy { inner: InMemory::new() });
+        let boxed: Box<dyn Storage> = Box::new(DispatchSpy {
+            inner: InMemory::new(),
+        });
         let mut db = crate::Sgdb::open(boxed).unwrap();
         // L1 é tier RAM — o checkpoint flusha via `put_many` (MG4)
         db.put(crate::memory_doc::MemoryDoc::new(
@@ -2121,7 +2158,11 @@ mod tests {
         }
         // arquivo == exatamente 3 records (sem cauda duplicada/stale)
         let raw = std::fs::read(&p).unwrap();
-        assert_eq!(raw.len(), rec(b"a", b"1").len() * 3, "append pós-compact deve estar no novo arquivo");
+        assert_eq!(
+            raw.len(),
+            rec(b"a", b"1").len() * 3,
+            "append pós-compact deve estar no novo arquivo"
+        );
         assert!(!p.with_extension("compact.tmp").exists());
         let _ = std::fs::remove_file(&p);
     }
@@ -2229,7 +2270,10 @@ mod tests {
         write_raw(&p, &data);
         let mut s = FileStorage::open(&p).unwrap();
         assert_eq!(s.get(b"a").unwrap(), Some(b"1".to_vec()));
-        assert!(s.get(b"b").unwrap().is_none(), "record com CRC falho não entra");
+        assert!(
+            s.get(b"b").unwrap().is_none(),
+            "record com CRC falho não entra"
+        );
         assert_eq!(
             s.get(b"c").unwrap(),
             Some(b"3".to_vec()),
@@ -2251,8 +2295,7 @@ mod tests {
         {
             let mut s = FileStorage::open(&p).unwrap();
             for i in 0..100_000u32 {
-                s.put(format!("md/L3/{i:06}").as_bytes(), &payload)
-                    .unwrap();
+                s.put(format!("md/L3/{i:06}").as_bytes(), &payload).unwrap();
             }
             s.compact().unwrap();
         }

@@ -33,14 +33,16 @@
 | no_std tests | `cargo test --no-default-features --lib` | **406** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
-| Hot test (MCP) | `cargo run --release --example mcp_client` | **230/0 exit 0** |
+| Hot test (MCP) | `cargo run --release --example mcp_client` | **236/0 exit 0** |
 | AI-user sim | `cargo run --release --example agent_sim` | loop real, scope isolado |
 | Machine protocol | `cargo run --release --example two_ai_protocol` | **16/16 exit 0** |
 | Agent protocol | `cargo run --release --example agent_protocol` | **25/25 exit 0** |
 | Claw sandbox | `scripts/claw-sandbox.ps1` (host-side, MCP) | **25/25 exit 0** |
 | Clippy / doc gates | `-D warnings` | green |
 | Benchmark público (v1.5.7) | IMPLEMENTED | `examples/longmemeval.rs` + `scripts/bench-longmemeval.sh`: LongMemEval-S, 500 perguntas, hit@5 **0.956** component / **0.950** pipeline (lexical), sha256 pinado |
-| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/hot/bare-metal/clippy/docs) |
+| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/hot/bare-metal/clippy/surface/docs = **10** gates) |
+| Formatação | `cargo fmt --all -- --check` | gate no CI e no `release-gate.sh` (árvore formatada no commit isolado da 1.7.6-pós-pull) |
+| Campanha adversarial | `cargo test --test adversarial` | **13** testes (12 default + 1 `p2p`); entra na matriz desde 1.7.6-pós-pull |
 
 ## Capability matrix
 

@@ -4,6 +4,51 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased] — pós-pull 1.7.6: higiene de gate (2026-11-30)
+
+O release gate do 1.7.6 estava **vermelho** ao ser rodado numa máquina limpa:
+20/21 grupos verdes e `no-std-tests` falhando no **compile**. Cada item abaixo
+foi verificado pelo caminho real (gate rodado, não leitura).
+
+### Fixed
+
+- **`no-std-tests` quebrado (release gate redondo)**: `tests/adversarial.rs`
+  importava `TickvFile`/`FileStorage` sem gate, então
+  `cargo test --no-default-features` nem compilava o alvo — o grupo inteiro
+  morria antes de rodar um teste. O arquivo (usa fs/threads/FileStorage) passa
+  a ser `#![cfg(feature = "file-storage")]`, como os outros alvos de teste que
+  tocam disco.
+- **`FileStorage::open` limpava `index_dirty` mesmo quando `write_index`
+  falhava**: o `.idx` ficava velho no disco e o flag dizia "limpo" — silencioso
+  até o próximo open pagar replay. Agora o flag só limpa em sucesso e a falha
+  é logada com o path (o drop tenta de novo).
+- **PID do lock do DB escrito com `let _ =`**: o PID é diagnóstico, mas no
+  fallback de FS sem lock de arquivo é o ÚNICO sinal — escrita/fync falhando em
+  silêncio liberava um segundo `open`. Passa a logar com contexto.
+- **Sanitizador de side-tables órfãs contava falha como sucesso**: cinco
+  `let _ = storage.delete(...)` incrementavam `orphans_removed` mesmo quando o
+  delete era recusado — o log afirmava "sanitizada" para uma órfã que voltaria
+  no próximo open. Agora separa `orphans_removed`/`orphans_failed` e loga as
+  duas contagens.
+
+### Added
+
+- **`adversarial` na matriz e no release gate**: os 13 testes (12 antes) só
+  rodavam de carona em `cargo test --features p2p`; a matriz não tinha chave
+  própria, então um teste sumindo/ignorado era invisível. `gate-all.sh` mede
+  **10** gates agora (`adversarial: 13/0`).
+- **Prova de profundidade no framing JSON-RPC**
+  (`deeply_nested_json_line_is_rejected_by_depth_limit_not_abort`): 10k níveis
+  de array (20 KB, bem abaixo do `MCP_MAX_LINE` de 8 MiB) têm de virar `Err`
+  do parser — o teto de linha não protege profundidade; quem protege é o limite
+  de recursão do `serde_json` (128). Se alguém ligar
+  `unbounded_depth`/`disable_recursion_limit`, o teste vira stack overflow.
+- **`cargo fmt --check` como gate** (CI + release gate), com o commit isolado
+  de formatação que a árvore devia: 1165 hunks em 70 arquivos. Sem mudança
+  semântica; contagens idênticas antes e depois.
+- Matriz: lib **516**, p2p **532**, no_std **432**, multi_agent **21**,
+  adversarial **13**, hot test **236/0**.
+
 ## [1.7.6] — 2026-11-30 (campanha adversarial: "cosseno forjado pelo clamp" em magnitudes extremas)
 
 Terceiro achado da campanha adversarial (`tests/adversarial.rs`), o único que

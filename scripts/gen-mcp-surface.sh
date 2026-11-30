@@ -65,12 +65,15 @@ case "$MODE" in
   check)
     fail=0
     tf="$(mktemp)"; render_file > "$tf"
-    if ! diff -u "$GEN_FILE" "$tf" >/dev/null 2>&1; then
+    # `--strip-trailing-cr`: com `core.autocrlf=true` (Windows) o working tree tem
+    # CRLF e o gerador emite LF — sem isto o check acusa STALE com o conteudo
+    # IDENTICO (o indice e LF; o CI roda em Linux e nunca via o falso positivo).
+    if ! diff -u --strip-trailing-cr "$GEN_FILE" "$tf" >/dev/null 2>&1; then
       echo "STALE: $GEN_FILE desatualizado vs mcp_server (rode: bash scripts/gen-mcp-surface.sh gen)"
       fail=1
     fi
     td="$(mktemp)"; render_doc > "$td" 2>/dev/null
-    if ! diff -u "$MCP_DOC" "$td" >/dev/null 2>&1; then
+    if ! diff -u --strip-trailing-cr "$MCP_DOC" "$td" >/dev/null 2>&1; then
       echo "STALE: bloco gerado em $MCP_DOC desatualizado vs mcp_server (rode: bash scripts/gen-mcp-surface.sh gen)"
       fail=1
     fi

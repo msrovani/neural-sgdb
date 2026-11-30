@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **515 / 531 / 431** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **516 / 532 / 432** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,29 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Pós-pull 1.7.6 — higiene de gate (2026-11-30)
+
+Rodei o `release-gate.sh` do 1.7.6 numa máquina limpa: **20/21 grupos
+verdes**, `no-std-tests` vermelho no COMPILE (`tests/adversarial.rs` importa
+`FileStorage`/`TickvFile` sem gate → `cargo test --no-default-features` nem
+compila o alvo). Correções, cada uma verificada pelo caminho real:
+
+- `tests/adversarial.rs` agora é `#![cfg(feature = "file-storage")]`.
+- `adversarial` entrou na matriz (`gate-all.sh` mede **10** gates,
+  `adversarial: 13/0`) e como grupo próprio do `release-gate.sh`. Antes só
+  rodava de carona em `cargo test --features p2p`, sem contagem pinada.
+- Teste novo `deeply_nested_json_line_is_rejected_by_depth_limit_not_abort`:
+  10k níveis de array (20 KB << `MCP_MAX_LINE` 8 MiB) → `Err` do parser. O teto
+  de linha NÃO protege profundidade; quem protege é o limite de recursão do
+  `serde_json` (128). Ligar `unbounded_depth`/`disable_recursion_limit` vira
+  stack overflow no teste.
+- `cargo fmt --check` agora é gate (CI + release gate); a árvore precisava de
+  um commit isolado de formatação (1165 hunks em 70 arquivos) e ele existe —
+  contagens idênticas antes/depois.
+- `let _ =` em caminhos de produção: `FileStorage::open` só limpa `index_dirty`
+  em sucesso (falha logada; o drop tenta de novo), PID do lock do DB e
+  sanitizador de side-tables órfãs não engolem mais erro (`orphans_failed`).
 
 ## Release 1.7.2 — Onda 3 da auditoria: BM25 real, auditoria ancorada, ANN recusado (2026-11-28)
 
