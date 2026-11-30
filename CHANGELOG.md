@@ -4,6 +4,27 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
+## [1.7.5] — 2026-11-28 (hot test no ambiente real: `index_key` apagava o payload do índice)
+
+Achado rodando o teste a quente PELO PRÓPRIO MCP do ambiente (o consumidor
+real, não a suíte): um doc gravado com `index_key=true` era pesquisável
+**só pelo nome** — nenhuma palavra do payload o encontrava.
+
+### Fixed
+
+- **`index_key=true` apagava o PAYLOAD do índice lexical** (bug do ISSUE 12,
+  vivo desde a 1.4.4): o `finish_remember` fazia `lexical.add(&sk, &sk)` — e o
+  `add` é UPSERT (`remove` antes): apagava os tokens do payload que o
+  `index_doc` havia indexado segundos antes, deixando só os tokens da key. O
+  comentário "BM25 reconta o doc inteiro" era falso desde a origem; o teste do
+  ISSUE 12 só verificava que a KEY era achável — nunca o payload (a mesma
+  classe "teste na rota errada/pin incompleto"). Fix: `LexicalIndex::
+  add_key_terms(&sk, tokens)` — key-terms como postings EXTRAS no MESMO doc
+  (`or_insert` preserva o tf do payload; `terms_of` acumula os dois grupos;
+  o `remove` limpa tudo no overwrite). Testes: assersão nova no teste do
+  ISSUE 12 + `index_key_indexes_payload_and_key_together` (payload e key
+  acháveis, overwrite íntegro — ambos morrem sem o fix).
+
 ## [1.7.4] — 2026-11-28 (auditoria tríade portada + fim do "embedding fantasma")
 
 Porta do merge com a auditoria full-repo independente (4 commits, cada fix com

@@ -3471,10 +3471,16 @@ impl Sgdb {
         }
         // ISSUE 12 (triagem s413): tokens da KEY no lexical — busca por NOME
         // de key acha memórias cujo payload não contém o termo. Opt-in
-        // (index_key=false mantém o comportamento legado). `add` acumula
-        // sobre o texto já indexado (BM25 reconta o doc inteiro).
+        // (index_key=false mantém o comportamento legado).
+        // v1.7.4-fix (hot test do ambiente): era `lexical.add(&sk, &sk)` — e o
+        // `add` é UPSERT (`remove` antes): APAGAVA os tokens do payload
+        // gravados pelo `index_doc` segundos antes; o doc ficava pesquisável
+        // só pelo nome. Agora os key-terms entram como postings extras no
+        // MESMO doc (payload + key pesquisáveis).
         if opts.index_key {
-            self.engine.lexical.add(&sk, &sk);
+            self.engine
+                .lexical
+                .add_key_terms(&sk, crate::lexical::tokenize(&sk));
         }
         let recall_hint = if lexical {
             if scope.is_empty() {
@@ -11132,6 +11138,43 @@ mod tests {
     }
 
     #[test]
+    fn index_key_indexes_payload_and_key_together() {
+        // v1.7.4-fix (hot test do ambiente): o doc com index_key=true era
+        // pesquisável SÓ pelo nome — o `add(sk, sk)` apagava o payload do
+        // índice (upsert com remove). Agora AMBOS os caminhos acham o MESMO
+        // doc e o doc_len (BM25) é o do payload, não o da key.
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_text_with(
+            "deploy/runbook",
+            "o runbook do deploy exige drenar o nos antes",
+            RememberOptions { index_key: true, ..Default::default() },
+        )
+        .unwrap();
+        // pelo termo SÓ do payload (nenhum termo da key casa)
+        let by_payload = db.recall_lexical("drenar nos", 5).unwrap();
+        assert!(
+            by_payload.iter().any(|h| h.key == "md/L3/deploy/runbook"),
+            "payload apagado do índice lexical por index_key"
+        );
+        // pelo termo SÓ da key (nenhum termo do payload casa)
+        let by_key = db.recall_lexical("runbook", 5).unwrap();
+        assert!(by_key.iter().any(|h| h.key == "md/L3/deploy/runbook"));
+        // overwrite com index_key de novo: índice íntegro (remove limpa os dois grupos)
+        db.remember_text_with(
+            "deploy/runbook",
+            "o runbook v2 exige drenar o nos antes",
+            RememberOptions { index_key: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(db.recall_lexical("v2", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"));
+        assert!(db.recall_lexical("runbook", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"));
+        assert!(
+            db.recall_lexical("exige drenar", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"),
+            "payload perdeu os termos no overwrite com index_key"
+        );
+    }
+
+    #[test]
     fn index_key_makes_key_findable_and_put_operational_no_tick() {
         // ISSUE 12: key indexada no lexical
         let mut db = Sgdb::open(InMemory::new()).unwrap();
@@ -11146,6 +11189,14 @@ mod tests {
         .unwrap();
         let hits = db.recall_lexical("net_config", 5).unwrap();
         assert!(hits.iter().any(|h| h.key == "md/L3/sys/net_config"));
+        // v1.7.4-fix: o PAYLOAD continua pesquisável — o `add(sk, sk)` antigo
+        // (upsert com `remove` antes) APAGAVA os tokens do payload indexados
+        // pelo `index_doc`. Morre sem o fix: "slirp" não é achável.
+        let by_payload = db.recall_lexical("slirp", 5).unwrap();
+        assert!(
+            by_payload.iter().any(|h| h.key == "md/L3/sys/net_config"),
+            "index_key apagou o payload do índice (bug do ISSUE 12)"
+        );
         // default legado: sem index_key, a key não é encontrável pelo nome
         let mut db2 = Sgdb::open(InMemory::new()).unwrap();
         db2

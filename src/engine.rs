@@ -1196,6 +1196,10 @@ fn create_resolution_record_if_concurrent(
         self.corpus_sums.clear();
         // watermark reconstruído do storage (docs = fonte da verdade)
         self.own_clock_watermark = 0;
+        // v1.7.5-fix (campanha adversarial): os docs vivos (RAM + storage)
+        // alimentam a checagem de órfãs no fim do rebuild.
+        let mut md_keys: alloc::collections::BTreeSet<String> =
+            self.ram_l0l1.keys().cloned().collect();
         // Reindex RAM L0/L1 first (logical ids fresh)
         let mut n = 0usize;
         let ram_keys: Vec<(String, Vec<u8>)> = self
@@ -1230,6 +1234,7 @@ fn create_resolution_record_if_concurrent(
             if let Ok(doc) = MemoryDoc::decode(bytes) {
                 let id = NEXT_ID.next();
                 self.index_doc(id, &doc, &sk);
+                md_keys.insert(sk.clone());
                 n += 1;
                 // watermark: contador proprio nos docs (72B fixos)
                 let own = doc.clock.counter_of(self.node_id);
@@ -1244,7 +1249,28 @@ fn create_resolution_record_if_concurrent(
         // watermark também cobre o overflow (metas `sys/meta/`): um contador
         // próprio além do 8º nó não sobrevive no NMD1, mas persiste na meta
         let meta_keys = self.storage.scan_prefix(b"sys/meta/")?;
+        // v1.7.5-fix (campanha adversarial, bit-flip @11265): o recovery
+        // gap-aware (AUD-W1-11/12) PULA o record corrompido e CONTINUA (sem
+        // truncar) — o DOC pode cair fora do mapa enquanto a `sys/meta/` dele
+        // (record separado, gravado depois) sobrevive → side-table órfã no
+        // open ("side-table targets missing doc"). O open sanitiza: a
+        // side-table morre com o doc (mesma regra do `purge_slot`). L0/L1
+        // volátil: doc não-flushed no restart = memória morta → a meta deles
+        // também é órfã (removida; o gap fica registrado em
+        // `recovery_skipped_bytes`/`recovery_after_gap` — observabilidade
+        // honesta, decisão do host).
+        let mut orphans_removed = 0usize;
         for (mk, bytes) in meta_keys {
+            let sk_meta = String::from_utf8_lossy(&mk[9..]).into_owned();
+            if !md_keys.contains(&sk_meta) {
+                let _ = self.storage.delete(&meta_key(&sk_meta));
+                let _ = self.storage.delete(&state_key(&sk_meta));
+                let _ = self.storage.delete(&validity_key(&sk_meta));
+                let _ = self.storage.delete(&ttl_key(&sk_meta));
+                let _ = self.storage.delete(&event_key(&sk_meta));
+                orphans_removed += 1;
+                continue; // não alimenta índices derivados
+            }
             if let Ok(m) = MemoryMeta::decode(&bytes) {
                 for &(n, c) in &m.clock_overflow {
                     if n == self.node_id && c > self.own_clock_watermark {
@@ -1254,18 +1280,21 @@ fn create_resolution_record_if_concurrent(
                 // AUD-W1-09: o overflow da meta também entra no índice
                 // versão↔doc; sem isto, após restart, docs com contador
                 // além do 8º nó sumiam de `export_delta`/`keys_for_clock`.
-                let sk_meta = String::from_utf8_lossy(&mk[9..]).into_owned();
                 let overflow = m.clock_overflow.clone();
                 self.index_clock_entries(&sk_meta, &overflow);
                 // AUD-W2-02: NADA de reescrever `sys/version/` aqui. A
                 // entrada nasce no put/import (`persist_meta`/`ensure_meta`);
                 // reabrir um DB consistente tem de ser read-only — senão cada
                 // restart anexa N records ao log append-only.
-                let sk = String::from_utf8_lossy(&mk[9..]).into_owned(); // strip sys/meta/
                 // índice de entidades (derivado, reconstruível; índice
                 // recém-limpo → nada a remover, old = [])
-                self.reindex_entities(&sk, &[], &m);
+                self.reindex_entities(&sk_meta, &[], &m);
             }
+        }
+        if orphans_removed > 0 {
+            crate::sgdb_log!(
+                "rebuild: {orphans_removed} side-table(s) órfã(s) sanitizada(s) (recovery gap-aware perdeu o doc; meta sobreviveu)"
+            );
         }
         // relações L6 (v0.8): side-table → índice ART forward+reverse
         let rel_keys = self.storage.scan_prefix(b"sys/rel/")?;

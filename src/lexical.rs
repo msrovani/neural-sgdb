@@ -221,6 +221,57 @@ impl LexicalIndex {
         self.n_docs = n;
     }
 
+    /// v1.7.4-fix (hot test do ambiente): os tokens da KEY eram indexados com
+    /// `add(sk, sk)` — e o `add` é UPSERT (`remove` antes): ele APAGAVA os
+    /// tokens do payload gravados pelo `index_doc` segundos antes, deixando o
+    /// doc pesquisável só pelo NOME (o "BM25 reconta o doc inteiro" do ISSUE
+    /// 12 era falso desde a 1.4.4). Aqui os key-terms entram como postings
+    /// EXTRAS no MESMO doc: `or_insert` preserva o tf do payload quando o
+    /// termo já existe; `terms_of` acumula os dois grupos e o `remove` limpa
+    /// tudo de uma vez.
+    pub fn add_key_terms(&mut self, key: &str, key_terms: Vec<String>) {
+        if !self.doc_len.contains_key(key) {
+            // Doc sem entrada lexical (ex.: L4/L5 vetorial cujo payload é embedding
+            // e não entra no índice de texto; ou qualquer doc sem payload textual
+            // indexado). Semeia entrada lexical só com os key-terms para que
+            // index_key=true torne a KEY pesquisável.
+            let toks: Vec<String> = key_terms.into_iter().filter(|t| !t.is_empty()).collect();
+            if toks.is_empty() {
+                return;
+            }
+            self.n_docs = self.n_docs.saturating_add(1);
+            self.total_len = self.total_len.saturating_add(toks.len() as u64);
+            self.doc_len.insert(String::from(key), toks.len() as u32);
+            let mut tf: BTreeMap<String, u32> = BTreeMap::new();
+            for t in &toks {
+                *tf.entry(t.clone()).or_insert(0) += 1;
+            }
+            let terms: Vec<String> = tf.keys().cloned().collect();
+            self.terms_of.insert(String::from(key), terms);
+            for (t, f) in tf {
+                self.postings
+                    .entry(t)
+                    .or_default()
+                    .insert(String::from(key), f);
+            }
+            return;
+        }
+        let terms = self.terms_of.entry(String::from(key)).or_default();
+        for t in key_terms {
+            if t.is_empty() {
+                continue;
+            }
+            self.postings
+                .entry(t.clone())
+                .or_default()
+                .entry(String::from(key))
+                .or_insert(1);
+            if !terms.contains(&t) {
+                terms.push(t);
+            }
+        }
+    }
+
     /// Termos unicos da query, deduplicados e capados (DoS bound 1024: uma
     /// query de 1 MiB tokenizada alocaria O(tokens) sem cap).
     fn query_terms(query: &str) -> BTreeMap<String, ()> {

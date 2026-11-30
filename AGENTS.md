@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.4 (agentic MCP contract 1.7.4):** Vocabulário ÚNICO
+**Shipped crate is 1.7.5 (agentic MCP contract 1.7.5):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -1701,6 +1701,16 @@ independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
   DECLARADO é vetor (`index_doc`, `recompute_corpus_sums`, `validate`,
   `era_report`, `embedding_dim_of` — os CINCO mudam JUNTOS, senão o `validate`
   diverge por construção); o pendente volta ao pool pelo `backfill_helper`.
+- **`index_key=true` apagava o PAYLOAD do índice lexical (1.4.4→1.7.4).** O
+  `finish_remember` fazia `lexical.add(&sk, &sk)` — e o `add` é UPSERT
+  (`remove` antes): apagava os tokens do payload que o `index_doc` havia
+  indexado segundos antes; o doc ficava pesquisável SÓ pelo nome. O teste do
+  ISSUE 12 verificava só a key, nunca o payload (pin incompleto — a classe
+  "teste na rota errada" em forma de asserção faltante). Achado rodando o
+  teste a quente PELO PRÓPRIO MCP do ambiente, não pela suíte. REGRA: `add`
+  é upsert de doc-inteiro; tokens EXTRAS (key, âncoras) entram por
+  `add_key_terms` (postings extras, `or_insert` preserva tf do payload), e o
+  teste do opt-in prova os DOIS caminhos (nome E conteúdo).
 - **Windows/PowerShell na auditoria:** `>` de stdout converte para UTF-16
   (use `cmd /c` para capturar bytes crus); `Get-Content`/console CP1252
   mascaram UTF-8 e quebram âncoras de comparação byte a byte (compare via
