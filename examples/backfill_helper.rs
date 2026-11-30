@@ -41,11 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let emb = embedder.embed(&text)?;
-        let mut new_doc = MemoryDoc::new(
-            MemoryLayer::L4Semantic,
-            id_part,
-            doc.payload.clone(),
-        );
+        let mut new_doc = MemoryDoc::new(MemoryLayer::L4Semantic, id_part, doc.payload.clone());
         new_doc.clock = doc.clock.clone();
         // quantiza manualmente para o demo (mesma lógica do BqFlatIndex)
         let bits: Vec<u64> = {

@@ -116,10 +116,15 @@ fn parse_args() -> Args {
     let mut i = 0;
     while i < argv.len() {
         let next = |i: usize| -> String {
-            argv.get(i + 1).cloned().unwrap_or_else(|| usage(&format!("{} exige valor", argv[i])))
+            argv.get(i + 1)
+                .cloned()
+                .unwrap_or_else(|| usage(&format!("{} exige valor", argv[i])))
         };
         match argv[i].as_str() {
-            "--dataset" => { a.dataset = next(i); i += 2; }
+            "--dataset" => {
+                a.dataset = next(i);
+                i += 2;
+            }
             "--mode" => {
                 a.mode = match next(i).as_str() {
                     "component" => Mode::Component,
@@ -129,17 +134,50 @@ fn parse_args() -> Args {
                 };
                 i += 2;
             }
-            "--limit" => { a.limit = next(i).parse().unwrap_or(0); i += 2; }
-            "--stratify" => { a.stratify = next(i).parse().unwrap_or(0); i += 2; }
-            "--k" => { a.k = next(i).parse().unwrap_or(5).max(1); i += 2; }
-            "--json" => { a.json = Some(next(i)); i += 2; }
-            "--sha256" => { a.sha256 = next(i); i += 2; }
-            "--commit" => { a.commit = next(i); i += 2; }
-            "--dump" => { a.dump = next(i).parse().unwrap_or(0); i += 2; }
-            "--embed-url" => { a.embed_url = Some(next(i)); i += 2; }
-            "--w-sem" => { a.w_sem = next(i).parse().unwrap_or(1.0); i += 2; }
-            "--w-lex" => { a.w_lex = next(i).parse().unwrap_or(1.0); i += 2; }
-            "--fusion" => { a.fusion_by = next(i); i += 2; }
+            "--limit" => {
+                a.limit = next(i).parse().unwrap_or(0);
+                i += 2;
+            }
+            "--stratify" => {
+                a.stratify = next(i).parse().unwrap_or(0);
+                i += 2;
+            }
+            "--k" => {
+                a.k = next(i).parse().unwrap_or(5).max(1);
+                i += 2;
+            }
+            "--json" => {
+                a.json = Some(next(i));
+                i += 2;
+            }
+            "--sha256" => {
+                a.sha256 = next(i);
+                i += 2;
+            }
+            "--commit" => {
+                a.commit = next(i);
+                i += 2;
+            }
+            "--dump" => {
+                a.dump = next(i).parse().unwrap_or(0);
+                i += 2;
+            }
+            "--embed-url" => {
+                a.embed_url = Some(next(i));
+                i += 2;
+            }
+            "--w-sem" => {
+                a.w_sem = next(i).parse().unwrap_or(1.0);
+                i += 2;
+            }
+            "--w-lex" => {
+                a.w_lex = next(i).parse().unwrap_or(1.0);
+                i += 2;
+            }
+            "--fusion" => {
+                a.fusion_by = next(i);
+                i += 2;
+            }
             "--help" | "-h" => usage("ajuda"),
             other => usage(&format!("flag desconhecida: {other}")),
         }
@@ -158,11 +196,13 @@ struct Scored {
 }
 
 fn as_array<'a>(v: &'a serde_json::Value, what: &str) -> &'a Vec<serde_json::Value> {
-    v.as_array().unwrap_or_else(|| usage(&format!("campo {what} não é array")))
+    v.as_array()
+        .unwrap_or_else(|| usage(&format!("campo {what} não é array")))
 }
 
 fn as_str<'a>(v: &'a serde_json::Value, what: &str) -> &'a str {
-    v.as_str().unwrap_or_else(|| usage(&format!("campo {what} não é string")))
+    v.as_str()
+        .unwrap_or_else(|| usage(&format!("campo {what} não é string")))
 }
 
 /// Texto da sessão: cada turno com papel e a data da sessão no início.
@@ -227,7 +267,9 @@ struct RemoteEmbedder {
 
 impl RemoteEmbedder {
     fn new(base: &str) -> Self {
-        Self { base: base.trim_end_matches('/').to_string() }
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+        }
     }
 
     fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
@@ -242,7 +284,9 @@ impl RemoteEmbedder {
         }
         let body = serde_json::json!({ "texts": texts }).to_string();
         let v = http_post_json(&self.base, "/embed_batch", &body)?;
-        let arr = v["embeddings"].as_array().ok_or("resposta sem embeddings")?;
+        let arr = v["embeddings"]
+            .as_array()
+            .ok_or("resposta sem embeddings")?;
         let mut out = Vec::with_capacity(arr.len());
         for e in arr {
             out.push(parse_embedding(e)?);
@@ -271,8 +315,12 @@ fn parse_embedding(v: &serde_json::Value) -> Result<Vec<f32>, String> {
 /// `examples/embedder_http.rs`, sem client TLS).
 fn http_post_json(base: &str, path: &str, body: &str) -> Result<serde_json::Value, String> {
     use std::io::{Read, Write};
-    let rest = base.strip_prefix("http://").ok_or("embed-url deve ser http://host:port")?;
-    let (host, port) = rest.rsplit_once(':').ok_or("embed-url deve ser http://host:port")?;
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or("embed-url deve ser http://host:port")?;
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or("embed-url deve ser http://host:port")?;
     let port: u16 = port.parse().map_err(|_| "porta invalida")?;
     let mut stream = std::net::TcpStream::connect((host, port))
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
@@ -280,7 +328,9 @@ fn http_post_json(base: &str, path: &str, body: &str) -> Result<serde_json::Valu
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
     stream.flush().map_err(|e| format!("flush: {e}"))?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut resp = Vec::new();
@@ -306,7 +356,10 @@ fn http_body(buf: &[u8]) -> Option<&str> {
     let head = std::str::from_utf8(&buf[..head_end]).ok()?;
     let len = head
         .lines()
-        .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))?
+        .find_map(|l| {
+            l.strip_prefix("Content-Length:")
+                .or_else(|| l.strip_prefix("content-length:"))
+        })?
         .trim()
         .parse::<usize>()
         .ok()?;
@@ -330,7 +383,10 @@ fn rrf_fuse_by_storage_key(
     w_lex: f32,
 ) -> Vec<neural_sgdb::Hit> {
     use std::collections::BTreeMap;
-    struct Acc { score: f32, hit: neural_sgdb::Hit }
+    struct Acc {
+        score: f32,
+        hit: neural_sgdb::Hit,
+    }
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     for (rank, h) in semantic.into_iter().enumerate() {
         let s = w_sem / (k_rrf + (rank as f32 + 1.0));
@@ -345,7 +401,12 @@ fn rrf_fuse_by_storage_key(
     let mut v: Vec<Acc> = acc.into_values().collect();
     v.sort_by(|a, b| b.score.total_cmp(&a.score));
     v.truncate(k.max(1));
-    v.into_iter().map(|mut a| { a.hit.score = a.score; a.hit }).collect()
+    v.into_iter()
+        .map(|mut a| {
+            a.hit.score = a.score;
+            a.hit
+        })
+        .collect()
 }
 
 /// Knobs do modo hybrid: de onde vem o vetor e como os dois rankings fundem.
@@ -400,7 +461,11 @@ fn run_question(
         }
         prepared.push((format!("sess/{sid}/s"), text));
     }
-    let remote = if mode == Mode::Hybrid { cfg.embed_url.map(RemoteEmbedder::new) } else { None };
+    let remote = if mode == Mode::Hybrid {
+        cfg.embed_url.map(RemoteEmbedder::new)
+    } else {
+        None
+    };
     let batch_embs: Option<Vec<Vec<f32>>> = match &remote {
         Some(r) => {
             let texts: Vec<String> = prepared.iter().map(|(_, t)| t.clone()).collect();
@@ -428,7 +493,8 @@ fn run_question(
             db.remember_semantic_with(key, text, &emb, opts)
                 .expect("remember da sessao (semantico)");
         } else {
-            db.remember_text_with(key, text, opts).expect("remember da sessao");
+            db.remember_text_with(key, text, opts)
+                .expect("remember da sessao");
         }
     }
 
@@ -441,8 +507,12 @@ fn run_question(
             if cfg.fusion_by == "storage" {
                 // Estado pre-1.5.10 (por storage key): permite a mesma memória
                 // duas vezes no top-k. Só para medir o artefato de k efetivo.
-                let sem = db.recall_scoped(&q, k.max(1) * 4, SCOPE).expect("recall semantico");
-                let lex = db.recall_lexical_scoped(question, k.max(1) * 4, SCOPE).expect("recall lexical");
+                let sem = db
+                    .recall_scoped(&q, k.max(1) * 4, SCOPE)
+                    .expect("recall semantico");
+                let lex = db
+                    .recall_lexical_scoped(question, k.max(1) * 4, SCOPE)
+                    .expect("recall lexical");
                 rrf_fuse_by_storage_key(sem, lex, k, 60.0, cfg.w_sem, cfg.w_lex)
             } else {
                 db.recall_hybrid_rrf_weighted_scoped(
@@ -450,12 +520,16 @@ fn run_question(
                     question,
                     k,
                     SCOPE,
-                    neural_sgdb::RrfWeights { semantic: cfg.w_sem, lexical: cfg.w_lex },
+                    neural_sgdb::RrfWeights {
+                        semantic: cfg.w_sem,
+                        lexical: cfg.w_lex,
+                    },
                 )
                 .expect("recall hibrido ponderado escopado")
             }
         }
-        _ => db.recall_lexical_scoped(question, k, SCOPE)
+        _ => db
+            .recall_lexical_scoped(question, k, SCOPE)
             .expect("recall lexical escopado"),
     };
     if dump {
@@ -465,10 +539,20 @@ fn run_question(
             hits.iter().map(|h| h.key.clone()).collect::<Vec<_>>()
         );
     }
-    let found: Vec<String> = hits.iter().map(|h| session_of(&h.key).to_string()).collect();
+    let found: Vec<String> = hits
+        .iter()
+        .map(|h| session_of(&h.key).to_string())
+        .collect();
     let hit = evidence.iter().any(|e| found.iter().any(|f| f == e));
-    let matched = evidence.iter().filter(|e| found.iter().any(|f| &f == e)).count();
-    let recall = if evidence.is_empty() { 0.0 } else { matched as f64 / evidence.len() as f64 };
+    let matched = evidence
+        .iter()
+        .filter(|e| found.iter().any(|f| &f == e))
+        .count();
+    let recall = if evidence.is_empty() {
+        0.0
+    } else {
+        matched as f64 / evidence.len() as f64
+    };
     // Duplicata = duas storage keys da MESMA memória no top-k. Com a fusão por
     // memória (1.5.10) isto tem de ser 0 em toda pergunta.
     let mut seen = BTreeSet::new();
@@ -502,16 +586,37 @@ impl Slice {
         self.recall_all += usize::from(s.recall_all);
         self.dups += s.dups;
     }
-    fn hit_rate(&self) -> f64 { if self.n == 0 { 0.0 } else { self.hit as f64 / self.n as f64 } }
-    fn recall_mean(&self) -> f64 { if self.n == 0 { 0.0 } else { self.recall_sum / self.n as f64 } }
-    fn recall_all_rate(&self) -> f64 { if self.n == 0 { 0.0 } else { self.recall_all as f64 / self.n as f64 } }
+    fn hit_rate(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.hit as f64 / self.n as f64
+        }
+    }
+    fn recall_mean(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.recall_sum / self.n as f64
+        }
+    }
+    fn recall_all_rate(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.recall_all as f64 / self.n as f64
+        }
+    }
 }
 
 fn main() {
     let args = parse_args();
     let started = std::time::Instant::now();
     let raw = std::fs::read_to_string(&args.dataset).unwrap_or_else(|e| {
-        usage(&format!("não consegui ler {}: {e} (rode scripts/fetch-longmemeval.sh)", args.dataset))
+        usage(&format!(
+            "não consegui ler {}: {e} (rode scripts/fetch-longmemeval.sh)",
+            args.dataset
+        ))
     });
     let data: serde_json::Value = serde_json::from_str(&raw)
         .unwrap_or_else(|e| usage(&format!("{} não é JSON válido: {e}", args.dataset)));
@@ -542,7 +647,10 @@ fn main() {
     let mut per_question: Vec<serde_json::Value> = Vec::new();
 
     for q in &picked {
-        let evidence = q["answer_session_ids"].as_array().map(|a| a.len()).unwrap_or(0);
+        let evidence = q["answer_session_ids"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
         // Abstention: sem sessão de evidência não há o que recuperar; entra na
         // conta separada e NUNCA no hit@k (creditar acerto aqui inflaria tudo).
         if evidence == 0 {
@@ -567,20 +675,49 @@ fn main() {
         }));
     }
 
-    println!("=== longmemeval ({}) — modo {} — k={} ===", args.dataset, args.mode.label(), args.k);
-    println!("perguntas avaliadas: {} | abstention (fora da conta): {}", overall.n, abstention_total);
+    println!(
+        "=== longmemeval ({}) — modo {} — k={} ===",
+        args.dataset,
+        args.mode.label(),
+        args.k
+    );
+    println!(
+        "perguntas avaliadas: {} | abstention (fora da conta): {}",
+        overall.n, abstention_total
+    );
     println!();
-    println!("{:<28} {:>5} {:>8} {:>9} {:>10}", "fatia", "n", "hit@k", "recall@k", "recall-all");
+    println!(
+        "{:<28} {:>5} {:>8} {:>9} {:>10}",
+        "fatia", "n", "hit@k", "recall@k", "recall-all"
+    );
     for (t, s) in &by_type {
-        println!("{:<28} {:>5} {:>8.3} {:>9.3} {:>10.3}", t, s.n, s.hit_rate(), s.recall_mean(), s.recall_all_rate());
+        println!(
+            "{:<28} {:>5} {:>8.3} {:>9.3} {:>10.3}",
+            t,
+            s.n,
+            s.hit_rate(),
+            s.recall_mean(),
+            s.recall_all_rate()
+        );
     }
     println!(
         "{:<28} {:>5} {:>8.3} {:>9.3} {:>10.3}",
-        "OVERALL", overall.n, overall.hit_rate(), overall.recall_mean(), overall.recall_all_rate()
+        "OVERALL",
+        overall.n,
+        overall.hit_rate(),
+        overall.recall_mean(),
+        overall.recall_all_rate()
     );
     println!();
-    println!("duplicatas de memoria no top-k: {} (fusao por memoria => 0)", overall.dups);
-    println!("tempo: {:.1}s ({} perguntas)", started.elapsed().as_secs_f64(), overall.n);
+    println!(
+        "duplicatas de memoria no top-k: {} (fusao por memoria => 0)",
+        overall.dups
+    );
+    println!(
+        "tempo: {:.1}s ({} perguntas)",
+        started.elapsed().as_secs_f64(),
+        overall.n
+    );
 
     if let Some(path) = &args.json {
         let report = serde_json::json!({

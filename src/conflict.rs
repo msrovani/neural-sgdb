@@ -238,7 +238,11 @@ pub fn generate_conflict_id(subject: &str, candidates: &mut Vec<String>) -> Stri
     }
     let mut out = String::with_capacity(32);
     for i in 0..16 {
-        let byte = if i < 8 { (h0 >> (i * 8)) as u8 } else { (h1 >> ((i - 8) * 8)) as u8 };
+        let byte = if i < 8 {
+            (h0 >> (i * 8)) as u8
+        } else {
+            (h1 >> ((i - 8) * 8)) as u8
+        };
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0xF) as usize] as char);
     }
@@ -308,11 +312,15 @@ mod tests {
         // fuzz LCG curto: qualquer entrada → Err, nunca panic
         let mut x = 0x1234_5678_9abc_def0u64;
         for _ in 0..500 {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let n = (x % 80) as usize;
             let mut data = Vec::with_capacity(n);
             for _ in 0..n {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 data.push((x >> 32) as u8);
             }
             let _ = ConflictRecord::decode(&data); // ignora Ok/Err — só não pode panickar
@@ -359,14 +367,18 @@ mod prop_tests {
     use alloc::vec::Vec;
 
     fn rng(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state >> 32
     }
 
     fn record(state: &mut u64) -> ConflictRecord {
         let n_cand = (rng(state) % 5) as usize;
         let mut candidates: Vec<String> = (0..n_cand).map(|i| alloc::format!("vid-{i}")).collect();
-        let nodes: Vec<u8> = (0..(rng(state) % 5) as usize).map(|i| i as u8 + 1).collect();
+        let nodes: Vec<u8> = (0..(rng(state) % 5) as usize)
+            .map(|i| i as u8 + 1)
+            .collect();
         let subject = alloc::format!("md/L4/subj{}", rng(state) % 4);
         let conflict_id = generate_conflict_id(&subject, &mut candidates);
         let resolved = rng(state).is_multiple_of(2);
@@ -387,7 +399,11 @@ mod prop_tests {
             candidates,
             nodes,
             created_tick: rng(state),
-            status: if resolved { ConflictStatus::Resolved } else { ConflictStatus::Open },
+            status: if resolved {
+                ConflictStatus::Resolved
+            } else {
+                ConflictStatus::Open
+            },
             resolved_winner: winner,
             records,
         }

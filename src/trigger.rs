@@ -92,7 +92,13 @@ impl TriggerRule {
             namespaces.push(core::str::from_utf8(ns_bytes).ok()?.into());
             off += elen;
         }
-        Some((Self { pattern, namespaces }, off))
+        Some((
+            Self {
+                pattern,
+                namespaces,
+            },
+            off,
+        ))
     }
 }
 

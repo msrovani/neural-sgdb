@@ -7,7 +7,7 @@
 //! cargo run --example wasm_backend
 //! ```
 
-use neural_sgdb::{SnapshotStorage, Sgdb, Storage};
+use neural_sgdb::{Sgdb, SnapshotStorage, Storage};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Sgdb sobre backend snapshotável (uso normal)

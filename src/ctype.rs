@@ -84,8 +84,17 @@ pub fn detect_content_type(payload: &[u8], embedding_dim: Option<u32>) -> Conten
 fn looks_like_code(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
     let kws = [
-        "fn ", "impl ", "struct ", "enum ", "trait ", "def ", "class ", "func ", "function ",
-        "return ", "=> ",
+        "fn ",
+        "impl ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "def ",
+        "class ",
+        "func ",
+        "function ",
+        "return ",
+        "=> ",
     ];
     let kw_hits = kws.iter().filter(|kw| low.contains(**kw)).count();
     if kw_hits == 0 {
@@ -199,7 +208,10 @@ pub fn parse_stable_label(s: &str) -> Option<ContentType> {
 /// Embedding/Binary NUNCA viram prosa (`from_utf8_lossy` proíbe). O campo
 /// `Hit.text` é não-vazio ⟺ `content_type` rende prosa.
 pub fn renders_prose(ct: ContentType) -> bool {
-    matches!(ct, ContentType::Text | ContentType::Json | ContentType::Code)
+    matches!(
+        ct,
+        ContentType::Text | ContentType::Json | ContentType::Code
+    )
 }
 
 /// ---- v1.1.28 (ADR-0017): VOCABULÁRIO ÚNICO prosa/JSON ----
@@ -276,12 +288,18 @@ mod tests {
         assert_eq!(layer_label(MemoryLayer::L7Identity), "l7");
         // coerência interna: o rótulo de tipo é o mesmo do seam de WRITE
         assert_eq!(stable_label(ContentType::Embedding(4)), "embedding");
-        assert_eq!(parse_stable_label("embedding"), Some(ContentType::Embedding(0)));
+        assert_eq!(
+            parse_stable_label("embedding"),
+            Some(ContentType::Embedding(0))
+        );
     }
 
     #[test]
     fn detects_prose_verbatim() {
-        assert_eq!(detect_content_type(b"clima ensolarado", None), ContentType::Text);
+        assert_eq!(
+            detect_content_type(b"clima ensolarado", None),
+            ContentType::Text
+        );
         assert_eq!(
             detect_content_type("memórias com acento e 数字".as_bytes(), None),
             ContentType::Text
@@ -329,7 +347,10 @@ mod tests {
             ),
             ContentType::Text
         );
-        assert_eq!(detect_content_type(b"clima -> ensolarado hoje", None), ContentType::Text);
+        assert_eq!(
+            detect_content_type(b"clima -> ensolarado hoje", None),
+            ContentType::Text
+        );
         // placeholders de formato (`{key}`/`{text}`) + arrow de prosa: ainda
         // NÃO é código (sem `;`, sem keyword) — documentação de formato.
         assert_eq!(
@@ -402,8 +423,14 @@ mod tests {
         );
         // L4 pendente de embedding (sem bitvec): payload grande NÃO inventa
         // vetor — o tipo é o do conteúdo real (v1.7.4, Opção A)
-        assert_eq!(payload_content_type("md/L4/big", &[0u8; 64], false), ContentType::Text);
+        assert_eq!(
+            payload_content_type("md/L4/big", &[0u8; 64], false),
+            ContentType::Text
+        );
         // e um L4 com payload curto demais não inventa vetor
-        assert_eq!(payload_content_type("md/L4/short", b"abc", false), ContentType::Text);
+        assert_eq!(
+            payload_content_type("md/L4/short", b"abc", false),
+            ContentType::Text
+        );
     }
 }

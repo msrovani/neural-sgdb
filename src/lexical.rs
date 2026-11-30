@@ -14,10 +14,10 @@ use alloc::vec::Vec;
 /// IDF~0 — "previsão do tempo amanhã" casava fatos de capital só por causa
 /// de "a"/"do" (achado do ciclo JARBAS F3, gate de abstenção calibrada).
 const STOP_WORDS: &[&str] = &[
-    "a", "o", "as", "os", "de", "do", "da", "dos", "das", "em", "no", "na",
-    "nos", "nas", "um", "uma", "uns", "umas", "que", "para", "por", "com",
-    "se", "ao", "aos", "à", "às", "ou", "sua", "seu", "suas", "seus", "ser",
-    "foi", "the", "of", "to", "in", "is", "it", "and", "or", "at", "by",
+    "a", "o", "as", "os", "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "um",
+    "uma", "uns", "umas", "que", "para", "por", "com", "se", "ao", "aos", "à", "às", "ou", "sua",
+    "seu", "suas", "seus", "ser", "foi", "the", "of", "to", "in", "is", "it", "and", "or", "at",
+    "by",
 ];
 
 /// Tokeniza em termos alfanuméricos lowercased, sem stop-words e sem tokens
@@ -36,9 +36,7 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out.retain(|tok| {
-        tok.chars().count() > 1 && !STOP_WORDS.contains(&tok.as_str())
-    });
+    out.retain(|tok| tok.chars().count() > 1 && !STOP_WORDS.contains(&tok.as_str()));
     out
 }
 
@@ -108,7 +106,10 @@ impl LexicalIndex {
         let terms: Vec<String> = tf.keys().cloned().collect();
         self.terms_of.insert(String::from(key), terms);
         for (t, f) in tf {
-            self.postings.entry(t).or_default().insert(String::from(key), f);
+            self.postings
+                .entry(t)
+                .or_default()
+                .insert(String::from(key), f);
         }
     }
 
@@ -160,16 +161,18 @@ impl LexicalIndex {
     pub(crate) fn snapshot_postings(&self) -> Vec<(String, Vec<(String, u32)>)> {
         self.postings
             .iter()
-            .map(|(t, docs)| (t.clone(), docs.iter().map(|(d, f)| (d.clone(), *f)).collect()))
+            .map(|(t, docs)| {
+                (
+                    t.clone(),
+                    docs.iter().map(|(d, f)| (d.clone(), *f)).collect(),
+                )
+            })
             .collect()
     }
 
     /// Snapshot do doc_len em ordem canônica.
     pub(crate) fn snapshot_doc_len(&self) -> Vec<(String, u32)> {
-        self.doc_len
-            .iter()
-            .map(|(d, l)| (d.clone(), *l))
-            .collect()
+        self.doc_len.iter().map(|(d, l)| (d.clone(), *l)).collect()
     }
 
     /// Mistura o estado canônico do índice num hash FNV-1a (v1.1.21, ADR-0011).
@@ -476,7 +479,10 @@ mod tests {
     fn bm25_idf_zero_for_term_in_every_doc() {
         let common = bm25_idf(2000.0, 2000.0);
         let rare = bm25_idf(2000.0, 1.0);
-        assert!(common < 1e-3, "idf de termo universal devia tender a 0: {common}");
+        assert!(
+            common < 1e-3,
+            "idf de termo universal devia tender a 0: {common}"
+        );
         assert!(rare > 5.0, "idf de termo raro devia ser alto: {rare}");
         assert!(rare / common > 1000.0, "razao raro/comum: {rare}/{common}");
         // E no indice: um termo em todos os docs casa (matched_terms e' do

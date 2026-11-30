@@ -16,10 +16,10 @@
 //!
 //! `no_std`-safe (só `alloc`), zero deps, decode bounds-checked (nunca panics).
 
+use crate::memory_doc::MemoryState;
 use alloc::format; // no_std test build: `format!` não está no prelude
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::memory_doc::MemoryState;
 
 pub const AUDIT_MAGIC: &[u8; 4] = b"AUD1";
 pub const AUDIT_VERSION: u8 = 1;
@@ -222,11 +222,12 @@ pub fn hash_with(h: Hasher, seed: u64, data: &[u8]) -> u64 {
             buf.extend_from_slice(&seed.to_le_bytes());
             buf.extend_from_slice(data);
             let full = sha256(&buf);
-            u64::from_le_bytes([full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7]])
+            u64::from_le_bytes([
+                full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
+            ])
         }
     }
 }
-
 
 /// Uma entrada do ledger (um elo da hash-chain).
 #[derive(Clone, Debug, PartialEq)]
@@ -328,8 +329,11 @@ impl AuditEntry {
                 .get(off..off.checked_add(sklen).ok_or("sklen overflow")?)
                 .ok_or("trunc sk")?;
             off += sklen;
-            let sk: String = core::str::from_utf8(sk_bytes).map_err(|_| "utf8 sk")?.into();
-            let state = MemoryState::from_u8(*data.get(off).ok_or("trunc state")?).ok_or("bad state")?;
+            let sk: String = core::str::from_utf8(sk_bytes)
+                .map_err(|_| "utf8 sk")?
+                .into();
+            let state =
+                MemoryState::from_u8(*data.get(off).ok_or("trunc state")?).ok_or("bad state")?;
             off += 1;
             let vflag = *data.get(off).ok_or("trunc vflag")?;
             off += 1;
@@ -351,9 +355,21 @@ impl AuditEntry {
                 .ok_or("trunc meta")?
                 .to_vec();
             off += metalen;
-            snapshot.push(AuditSnapshotItem { sk, state, validity, meta });
+            snapshot.push(AuditSnapshotItem {
+                sk,
+                state,
+                validity,
+                meta,
+            });
         }
-        Ok(AuditEntry { seq, prev_hash, ts, op, digest, snapshot })
+        Ok(AuditEntry {
+            seq,
+            prev_hash,
+            ts,
+            op,
+            digest,
+            snapshot,
+        })
     }
 }
 
@@ -474,17 +490,17 @@ mod v144_hasher_tests {
         assert_eq!(
             sha256(b"abc"),
             [
-                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
-                0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
-                0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
             ]
         );
         assert_eq!(
             sha256(b""),
             [
-                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99,
-                0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95,
-                0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55
             ]
         );
         // multiplos blocos + o padding de 56 mod 64
@@ -560,10 +576,18 @@ mod v144_golden_aud_tests {
         // (o golden pegou um off-by-one REAL na 1a redacao deste teste: sem o
         // byte de versao no offset 4, todo o resto desliza 1 byte.)
         assert_eq!(&enc[5..13], &7u64.to_le_bytes(), "seq");
-        assert_eq!(&enc[13..21], &0x1111_2222_3333_4444u64.to_le_bytes(), "prev_hash");
+        assert_eq!(
+            &enc[13..21],
+            &0x1111_2222_3333_4444u64.to_le_bytes(),
+            "prev_hash"
+        );
         assert_eq!(&enc[21..29], &99u64.to_le_bytes(), "ts");
         assert_eq!(enc[29], AUDIT_OP_RESOLVE, "op");
-        assert_eq!(&enc[30..38], &0x5555_6666_7777_8888u64.to_le_bytes(), "digest");
+        assert_eq!(
+            &enc[30..38],
+            &0x5555_6666_7777_8888u64.to_le_bytes(),
+            "digest"
+        );
         // roundtrip preserva o elo (tamper-evidence depende disso)
         let back = AuditEntry::decode(&enc).expect("decode do elo");
         assert_eq!(back.seq, e.seq);

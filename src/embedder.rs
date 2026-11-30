@@ -94,7 +94,10 @@ mod tests {
         let b = demo_embed("banco de dados integridade");
         let dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>();
         let d = 1.0 - dot.clamp(-1.0, 1.0);
-        assert!(d < 0.35, "trigramas compartilhados → distância pequena (d={d})");
+        assert!(
+            d < 0.35,
+            "trigramas compartilhados → distância pequena (d={d})"
+        );
     }
 
     #[test]

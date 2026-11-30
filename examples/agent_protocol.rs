@@ -60,11 +60,18 @@ struct Rep {
     total: usize,
 }
 impl Rep {
-    fn new() -> Rep { Rep { checks: Vec::new(), total: 0 } }
+    fn new() -> Rep {
+        Rep {
+            checks: Vec::new(),
+            total: 0,
+        }
+    }
     fn check(&mut self, name: &str, ok: bool, detail: String) {
         self.total += 1;
         println!("{} {}", if ok { "PASS" } else { "FAIL" }, name);
-        if !ok { println!("      {detail}"); }
+        if !ok {
+            println!("      {detail}");
+        }
         self.checks.push((name.to_string(), ok, detail));
     }
     fn done(&self) -> bool {
@@ -75,9 +82,15 @@ impl Rep {
 }
 
 // ── item 2: ontologia de entidades (strings canônicas, sempre iguais) ──────
-fn project(name: &str) -> String { format!("project/{name}") }
-fn person(name: &str) -> String { format!("person/{name}") }
-fn topic(name: &str) -> String { format!("topic/{name}") }
+fn project(name: &str) -> String {
+    format!("project/{name}")
+}
+fn person(name: &str) -> String {
+    format!("person/{name}")
+}
+fn topic(name: &str) -> String {
+    format!("topic/{name}")
+}
 
 // ── embedding determinístico do exemplo (mesmo modelo na escrita e busca) ──
 fn emb(seed: u64) -> Vec<f32> {
@@ -190,11 +203,7 @@ fn gather_evidence(
 }
 
 // ── item 5: ciclo de vida ───────────────────────────────────────────────────
-fn learn_fact(
-    db: &mut Sgdb,
-    f: &Fact,
-    supersede_old: Option<&str>,
-) -> Result<(), SgdbError> {
+fn learn_fact(db: &mut Sgdb, f: &Fact, supersede_old: Option<&str>) -> Result<(), SgdbError> {
     remember_fact(db, f)?;
     let new_sk = format!("md/L4/{}", f.key);
     // supersede: o fato antigo (mesmo subject/predicate) morre na versão nova
@@ -284,9 +293,9 @@ fn page_context(hits: &[Hit], n_active: usize) -> (Vec<Hit>, Vec<Hit>) {
         h.provenance
             .as_ref()
             .map(|p| {
-                p.entities.iter().any(|e| {
-                    e == "mom/constraint" || e.starts_with("pref/") || e == "mom/pref"
-                })
+                p.entities
+                    .iter()
+                    .any(|e| e == "mom/constraint" || e.starts_with("pref/") || e == "mom/pref")
             })
             .unwrap_or(false)
     };
@@ -354,17 +363,29 @@ fn main() {
     let now = 2_000u64;
 
     // ── item 2: ontologia ──────────────────────────────────────────────────
-    db.remember_semantic("prefs/ana", "ana prefere cafe e trabalha no projeto neural-sgdb", &emb(seed_from("ana")))
-        .unwrap();
+    db.remember_semantic(
+        "prefs/ana",
+        "ana prefere cafe e trabalha no projeto neural-sgdb",
+        &emb(seed_from("ana")),
+    )
+    .unwrap();
     let sk_ana = "md/L4/prefs/ana";
     db.set_scope(sk_ana, "user/ana").unwrap();
-    db.set_entities(sk_ana, &[&project("neural-sgdb"), &person("ana"), &topic("cafe")])
+    db.set_entities(
+        sk_ana,
+        &[&project("neural-sgdb"), &person("ana"), &topic("cafe")],
+    )
+    .unwrap();
+    let hits = db
+        .recall_entities_scoped(&[&project("neural-sgdb")], 10, "user/ana")
         .unwrap();
-    let hits = db.recall_entities_scoped(&[&project("neural-sgdb")], 10, "user/ana").unwrap();
     rep.check(
         "item 2: ontologia (mesma string na escrita e busca) acha o doc no scope",
         hits.iter().any(|h| h.key == sk_ana),
-        format!("hits: {:?}", hits.iter().map(|h| &h.key).collect::<Vec<_>>()),
+        format!(
+            "hits: {:?}",
+            hits.iter().map(|h| &h.key).collect::<Vec<_>>()
+        ),
     );
     // recall GLOBAL não vaza de scopes (mesmo contrato do recall semântico)
     let g = db.recall_entities(&[&project("neural-sgdb")], 10).unwrap();
@@ -378,7 +399,10 @@ fn main() {
     rep.check(
         "item 2: string não-canônica NÃO casa (exact match, sem resolução de sinônimo)",
         no_hit.is_empty(),
-        format!("hits: {:?}", no_hit.iter().map(|h| &h.key).collect::<Vec<_>>()),
+        format!(
+            "hits: {:?}",
+            no_hit.iter().map(|h| &h.key).collect::<Vec<_>>()
+        ),
     );
 
     // ── item 3: fato estruturado + verbatim ────────────────────────────────
@@ -388,14 +412,22 @@ fn main() {
             .with(&[project("neural-sgdb"), topic("linguagem")], ""),
     )
     .unwrap();
-    let fact_hits = db.recall(&emb(seed_from("neural-sgdb usa rust")), 5).unwrap();
+    let fact_hits = db
+        .recall(&emb(seed_from("neural-sgdb usa rust")), 5)
+        .unwrap();
     rep.check(
         "item 3: fato estruturado é recallável pelo texto canônico",
-        fact_hits.iter().any(|h| h.text.contains("neural-sgdb usa rust")),
-        format!("{:?}", fact_hits.iter().map(|h| &h.text).collect::<Vec<_>>()),
+        fact_hits
+            .iter()
+            .any(|h| h.text.contains("neural-sgdb usa rust")),
+        format!(
+            "{:?}",
+            fact_hits.iter().map(|h| &h.text).collect::<Vec<_>>()
+        ),
     );
     // verbatim: par user/response cru fica em L2, recuperável via diary
-    db.remember_episodic("qual o clima?", "sol e 24 graus", now).unwrap();
+    db.remember_episodic("qual o clima?", "sol e 24 graus", now)
+        .unwrap();
     let diary = db.diary(1, 10).unwrap();
     rep.check(
         "item 3: verbatim (remember_episodic) preservado em L2 no diary",
@@ -405,7 +437,12 @@ fn main() {
 
     // ── item 4: decisão ponderada por provenance ───────────────────────────
     // memória antiga e pouco confiável NÃO vence uma confiável no recall_weighted
-    db.remember_semantic("fato/legado", "neural-sgdb usa c++", &emb(seed_from("legado"))).unwrap();
+    db.remember_semantic(
+        "fato/legado",
+        "neural-sgdb usa c++",
+        &emb(seed_from("legado")),
+    )
+    .unwrap();
     db.set_importance("md/L4/fato/legado", 0.1).unwrap(); // pouco confiável
     db.set_scope("md/L4/fato/legado", "").unwrap();
     let ev = evidence_for(&mut db, "neural-sgdb usa", 10, now).unwrap();
@@ -415,7 +452,10 @@ fn main() {
     rep.check(
         "item 4: recall_weighted puxa a memória confiável (imp 1.0) antes da legada (imp 0.1)",
         rust_pos < cpp_pos,
-        format!("ordem: {:?}", ev.iter().map(|h| &h.text).collect::<Vec<_>>()),
+        format!(
+            "ordem: {:?}",
+            ev.iter().map(|h| &h.text).collect::<Vec<_>>()
+        ),
     );
 
     // ── item 5: ciclo de vida ──────────────────────────────────────────────
@@ -435,7 +475,9 @@ fn main() {
         format!("{:?}", after.iter().map(|h| &h.text).collect::<Vec<_>>()),
     );
     // histórico preserva a versão superseded
-    let hist = db.recall_historical(&emb(seed_from("neural-sgdb usa")), 10).unwrap();
+    let hist = db
+        .recall_historical(&emb(seed_from("neural-sgdb usa")), 10)
+        .unwrap();
     rep.check(
         "item 5: recall_historical preserva a versão superseded",
         hist.iter().any(|h| h.text.contains("usa c++")),
@@ -504,11 +546,16 @@ fn main() {
     );
 
     // ── P6: checkpoint multi-sessão (restrições latentes escopadas) ────────
-    db.remember_semantic("constraints/ana", "ana nao come lactose", &emb(seed_from("ana-lactose")))
-        .unwrap();
+    db.remember_semantic(
+        "constraints/ana",
+        "ana nao come lactose",
+        &emb(seed_from("ana-lactose")),
+    )
+    .unwrap();
     let sk_con = "md/L4/constraints/ana";
     db.set_scope(sk_con, "user/ana").unwrap();
-    db.set_entities(sk_con, &[&person("ana"), &topic("dieta")]).unwrap();
+    db.set_entities(sk_con, &[&person("ana"), &topic("dieta")])
+        .unwrap();
     let chk = open_session(&mut db, "user/ana", now).unwrap();
     rep.check(
         "P6: abertura de sessão carrega o checkpoint escopado (restrição latente)",
@@ -523,13 +570,22 @@ fn main() {
     );
 
     // ── P2: write-path filter (dedup + reinforce) ──────────────────────────
-    let f_ok = Fact::new("build", "status", "ok").with(&[project("neural-sgdb"), topic("build")], "");
+    let f_ok =
+        Fact::new("build", "status", "ok").with(&[project("neural-sgdb"), topic("build")], "");
     let (k1, w1) = remember_fact_checked(&mut db, &f_ok).unwrap();
     let v1 = db.version_of(&k1).unwrap();
-    let lr1 = db.meta(&k1).unwrap().map(|m| m.last_reinforced).unwrap_or(0);
+    let lr1 = db
+        .meta(&k1)
+        .unwrap()
+        .map(|m| m.last_reinforced)
+        .unwrap_or(0);
     let (k2, w2) = remember_fact_checked(&mut db, &f_ok).unwrap();
     let v2 = db.version_of(&k2).unwrap();
-    let lr2 = db.meta(&k2).unwrap().map(|m| m.last_reinforced).unwrap_or(0);
+    let lr2 = db
+        .meta(&k2)
+        .unwrap()
+        .map(|m| m.last_reinforced)
+        .unwrap_or(0);
     let m2 = db.meta(&k2).unwrap().map(|m| m.importance).unwrap_or(0.0);
     rep.check(
         "P2: fato idêntico re-apresentado é dedup (sem version bump)",
@@ -541,8 +597,8 @@ fn main() {
         lr2 > lr1 && m2 >= 0.0,
         format!("lr1={lr1} lr2={lr2} imp={m2}"),
     );
-    let f_broken = Fact::new("build", "status", "broken")
-        .with(&[project("neural-sgdb"), topic("build")], "");
+    let f_broken =
+        Fact::new("build", "status", "broken").with(&[project("neural-sgdb"), topic("build")], "");
     let (k3, w3) = remember_fact_checked(&mut db, &f_broken).unwrap();
     let v3 = db.version_of(&k3).unwrap();
     let cur = db
@@ -604,8 +660,7 @@ fn main() {
     let (active, background) = page_context(&pool, 1);
     rep.check(
         "paging: mom/constraint entra no active mesmo com N=1",
-        active.iter().any(|h| h.key == sk_con)
-            && !background.iter().any(|h| h.key == sk_con),
+        active.iter().any(|h| h.key == sk_con) && !background.iter().any(|h| h.key == sk_con),
         format!(
             "active={:?} bg={:?}",
             active.iter().map(|h| &h.key).collect::<Vec<_>>(),
@@ -621,12 +676,17 @@ fn main() {
             now,
         )
         .unwrap();
-    let lesson = Fact::new("api/x", "e", "instavel").with(&[topic("api"), topic("confiabilidade")], "");
+    let lesson =
+        Fact::new("api/x", "e", "instavel").with(&[topic("api"), topic("confiabilidade")], "");
     let lk = store_reflection(&mut db, &lesson, &[&aev]).unwrap();
     rep.check(
         "P3: lição citada à evidência (DerivedFrom do hit, Supports da evidência)",
         db.derived_from(&lk) == vec![aev.clone()] && db.supports(&aev).contains(&lk),
-        format!("derived={:?} supports={:?}", db.derived_from(&lk), db.supports(&aev)),
+        format!(
+            "derived={:?} supports={:?}",
+            db.derived_from(&lk),
+            db.supports(&aev)
+        ),
     );
     // anti auto-reforço: busca ativa de evidência CONTRA a crença
     db.remember_episodic("api x saudavel", "api x respondeu ok em 5 requisições", now)
@@ -639,14 +699,28 @@ fn main() {
     );
 
     // ── P4: esquecimento (expire_old) + bi-temporal (recall_temporal) ─────
-    db.remember_semantic("versao/rust", "neural-sgdb usa rust em 2026", &emb(seed_from("rust2026")))
-        .unwrap();
+    db.remember_semantic(
+        "versao/rust",
+        "neural-sgdb usa rust em 2026",
+        &emb(seed_from("rust2026")),
+    )
+    .unwrap();
     db.set_validity("md/L4/versao/rust", 0, 1500).unwrap();
-    db.remember_semantic("versao/zig", "neural-sgdb usa zig em 2027", &emb(seed_from("zig2027")))
-        .unwrap();
+    db.remember_semantic(
+        "versao/zig",
+        "neural-sgdb usa zig em 2027",
+        &emb(seed_from("zig2027")),
+    )
+    .unwrap();
     db.set_validity("md/L4/versao/zig", 1500, u64::MAX).unwrap();
     let at_t1 = db
-        .recall_temporal(&emb(seed_from("linguagem do neural-sgdb")), 5, 1000, 1.0, 2.0)
+        .recall_temporal(
+            &emb(seed_from("linguagem do neural-sgdb")),
+            5,
+            1000,
+            1.0,
+            2.0,
+        )
         .unwrap();
     rep.check(
         "P4: recall_temporal em 1000 responde o estado VIGENTE (rust)",
@@ -654,7 +728,13 @@ fn main() {
         format!("{:?}", at_t1.iter().map(|h| &h.key).collect::<Vec<_>>()),
     );
     let at_t2 = db
-        .recall_temporal(&emb(seed_from("linguagem do neural-sgdb")), 5, 2000, 1.0, 2.0)
+        .recall_temporal(
+            &emb(seed_from("linguagem do neural-sgdb")),
+            5,
+            2000,
+            1.0,
+            2.0,
+        )
         .unwrap();
     rep.check(
         "P4: recall_temporal em 2000 responde o estado NOVO (zig)",
@@ -662,13 +742,18 @@ fn main() {
         format!("{:?}", at_t2.iter().map(|h| &h.key).collect::<Vec<_>>()),
     );
     let expired = db.expire_old(2000).unwrap();
-    let def = db.recall(&emb(seed_from("linguagem do neural-sgdb")), 16).unwrap();
+    let def = db
+        .recall(&emb(seed_from("linguagem do neural-sgdb")), 16)
+        .unwrap();
     rep.check(
         "P4: expire_old arquiva a janela fechada e o recall default só vê a vigente",
         expired >= 1
             && !def.iter().any(|h| h.key.contains("versao/rust"))
             && def.iter().any(|h| h.key.contains("versao/zig")),
-        format!("expired={expired} def={:?}", def.iter().map(|h| &h.key).collect::<Vec<_>>()),
+        format!(
+            "expired={expired} def={:?}",
+            def.iter().map(|h| &h.key).collect::<Vec<_>>()
+        ),
     );
 
     // fecha com o veredito do exemplo (exit code)

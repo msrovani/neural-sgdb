@@ -1,8 +1,8 @@
 //! TickvFile: legado (open+flush por op) vs buffered (handle persistente).
 //! Run: `cargo run --release --example bench_tickv_buffered`
 
-use std::time::Instant;
 use neural_sgdb::{Sgdb, TickvFile};
+use std::time::Instant;
 
 fn main() {
     const N: usize = 5_000;
@@ -18,8 +18,12 @@ fn main() {
         let mut db = Sgdb::open(storage).expect("open sgdb");
         let t = Instant::now();
         for i in 0..N {
-            db.remember_text_with(&format!("k/{i:06}"), &format!("buffered bench doc {i} about memory states"), Default::default())
-                .unwrap();
+            db.remember_text_with(
+                &format!("k/{i:06}"),
+                &format!("buffered bench doc {i} about memory states"),
+                Default::default(),
+            )
+            .unwrap();
         }
         let writes = t.elapsed();
         let t = Instant::now();

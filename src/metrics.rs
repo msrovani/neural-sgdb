@@ -230,7 +230,11 @@ mod storage_tests {
             db.put(doc).unwrap();
             writes += 1;
         }
-        assert_eq!(db.metrics().compactions, 1, "compactou uma vez ({writes} writes)");
+        assert_eq!(
+            db.metrics().compactions,
+            1,
+            "compactou uma vez ({writes} writes)"
+        );
         assert!(
             db.metrics().compacted_bytes > 0,
             "o compact reclamou bytes mortos"
@@ -252,7 +256,10 @@ mod storage_tests {
             "desligada (None) não compacta mais"
         );
         let (layer, key) = (MemoryLayer::L3EpisodicLong, "metrics/auto");
-        let got = db.get(layer, key).unwrap().expect("dado intacto após compact");
+        let got = db
+            .get(layer, key)
+            .unwrap()
+            .expect("dado intacto após compact");
         assert_eq!(got.payload.len(), 256);
 
         drop(db);

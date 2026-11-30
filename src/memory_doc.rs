@@ -691,46 +691,55 @@ impl ResolutionRecord {
         if off + 2 > data.len() {
             return Err("truncated winner_memory_id len");
         }
-        let mw_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "mw len decode")?) as usize;
+        let mw_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "mw len decode")?)
+            as usize;
         off += 2;
         if off + mw_len > data.len() {
             return Err("truncated winner_memory_id");
         }
-        let winner_memory_id = String::from(core::str::from_utf8(&data[off..off + mw_len])
-            .map_err(|_| "utf8 winner_memory_id")?);
+        let winner_memory_id = String::from(
+            core::str::from_utf8(&data[off..off + mw_len]).map_err(|_| "utf8 winner_memory_id")?,
+        );
         off += mw_len;
 
         // winner_version_id
         if off + 2 > data.len() {
             return Err("truncated winner_version_id len");
         }
-        let vv_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "vv len decode")?) as usize;
+        let vv_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "vv len decode")?)
+            as usize;
         off += 2;
         if off + vv_len > data.len() {
             return Err("truncated winner_version_id");
         }
-        let winner_version_id = String::from(core::str::from_utf8(&data[off..off + vv_len])
-            .map_err(|_| "utf8 winner_version_id")?);
+        let winner_version_id = String::from(
+            core::str::from_utf8(&data[off..off + vv_len]).map_err(|_| "utf8 winner_version_id")?,
+        );
         off += vv_len;
 
         // lost_votes
         if off + 8 > data.len() {
             return Err("truncated lost_votes");
         }
-        let lost_votes = u64::from_le_bytes(data[off..off + 8].try_into().map_err(|_| "lost_votes decode")?);
+        let lost_votes = u64::from_le_bytes(
+            data[off..off + 8]
+                .try_into()
+                .map_err(|_| "lost_votes decode")?,
+        );
         off += 8;
 
         // reason
         if off + 2 > data.len() {
             return Err("truncated reason len");
         }
-        let r_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "r len decode")?) as usize;
+        let r_len =
+            u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "r len decode")?) as usize;
         off += 2;
         if off + r_len > data.len() {
             return Err("truncated reason");
         }
-        let reason = String::from(core::str::from_utf8(&data[off..off + r_len])
-            .map_err(|_| "utf8 reason")?);
+        let reason =
+            String::from(core::str::from_utf8(&data[off..off + r_len]).map_err(|_| "utf8 reason")?);
 
         Ok(ResolutionRecord {
             tick,
@@ -953,8 +962,9 @@ impl MemoryMeta {
         if off + id_len > data.len() {
             return Err("trunc id");
         }
-        let memory_id: String =
-            core::str::from_utf8(&data[off..off + id_len]).map_err(|_| "utf8 id")?.into();
+        let memory_id: String = core::str::from_utf8(&data[off..off + id_len])
+            .map_err(|_| "utf8 id")?
+            .into();
         off += id_len;
         let source = *data.get(off).ok_or("trunc source")?;
         off += 1;
@@ -973,7 +983,11 @@ impl MemoryMeta {
             if off + plen > data.len() {
                 return Err("trunc parent");
             }
-            parent_ids.push(core::str::from_utf8(&data[off..off + plen]).map_err(|_| "utf8 p")?.into());
+            parent_ids.push(
+                core::str::from_utf8(&data[off..off + plen])
+                    .map_err(|_| "utf8 p")?
+                    .into(),
+            );
             off += plen;
         }
         let nover = rd_u16(data, off).ok_or("trunc nover")? as usize;
@@ -1031,9 +1045,11 @@ impl MemoryMeta {
                 if off + elen > data.len() {
                     return Err("trunc entity");
                 }
-                ents.push(core::str::from_utf8(&data[off..off + elen])
-                    .map_err(|_| "utf8 ent")?
-                    .into());
+                ents.push(
+                    core::str::from_utf8(&data[off..off + elen])
+                        .map_err(|_| "utf8 ent")?
+                        .into(),
+                );
                 off += elen;
             }
             ents
@@ -1154,12 +1170,7 @@ impl MemoryMeta {
 /// overwrites e replicação (nunca re-derivado após a criação). Não é node_id
 /// e não é um storage key. Colisão: 2^-128; mesmo (node, tick, layer, key)
 /// ⇒ mesmo id (testado).
-pub fn generate_memory_id(
-    node_id: u8,
-    created_tick: u64,
-    layer: MemoryLayer,
-    key: &str,
-) -> String {
+pub fn generate_memory_id(node_id: u8, created_tick: u64, layer: MemoryLayer, key: &str) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1370,10 +1381,10 @@ impl MemoryDoc {
         // is a multiple of 4 (f32 vector elements). This prevents silent
         // corruption from mismatched embeddings.
         if let Some(ref ct) = self.content_type {
-            if (ct == "embedding" || ct.starts_with("embedding")) && !self.payload.len().is_multiple_of(4) {
-                return Err(
-                    "embedding payload length must be multiple of 4 (f32 elements)"
-                );
+            if (ct == "embedding" || ct.starts_with("embedding"))
+                && !self.payload.len().is_multiple_of(4)
+            {
+                return Err("embedding payload length must be multiple of 4 (f32 elements)");
             }
         }
         Ok(self.encode())
@@ -1585,7 +1596,9 @@ fn sanitize_unit(v: f32) -> f32 {
 /// Lê u64 LE em `off` sem unwrap — `None` se fora dos limites.
 fn rd_u64(data: &[u8], off: usize) -> Option<u64> {
     let b = data.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 /// Overlay zero-copy sobre buffer NMD1 (sem clonar payload).
@@ -1686,7 +1699,10 @@ mod tests {
         for l in ALL_LAYERS {
             assert_eq!(MemoryLayer::from_label(l.as_str()), Some(l));
             assert_eq!(MemoryLayer::from_label(long_name(l)), Some(l));
-            assert_eq!(MemoryLayer::from_label(l.as_str()).unwrap().as_str(), l.as_str());
+            assert_eq!(
+                MemoryLayer::from_label(l.as_str()).unwrap().as_str(),
+                l.as_str()
+            );
         }
         assert_eq!(MemoryLayer::from_label("L9"), None);
         assert_eq!(MemoryLayer::from_label("nope"), None);
@@ -1926,7 +1942,7 @@ mod tests {
         let (dec, _) = VectorClock::decode(&enc).unwrap();
         assert_eq!(dec.counter_of(9), 0); // overflow perdido no NMD1
         assert_eq!(dec.counter_of(1), 1); // fixo sobrevive
-        // igualdade semântica inclui o overflow
+                                          // igualdade semântica inclui o overflow
         let mut c2 = VectorClock::new();
         for n in 1..=9u8 {
             c2.tick(n);
@@ -1975,7 +1991,7 @@ mod tests {
         assert_eq!(a.counter_of(2), 2); // max (1 vs 2)
         assert_eq!(a.counter_of(9), 1); // max (1 vs 1)
         assert_eq!(a.counter_of(10), 2); // max no overflow (1 vs 2)
-        // merge nunca decresce: re-merge é no-op
+                                         // merge nunca decresce: re-merge é no-op
         let snapshot = a.clone();
         a.merge(&b);
         assert_eq!(a, snapshot);
@@ -2114,9 +2130,26 @@ mod tests {
         let ents: usize = sample_meta().entities.iter().map(|e| 2 + e.len()).sum();
         let ct: usize = 2 + sample_meta().content_type.as_ref().unwrap().len();
         // v7: 4 dims + model_id no fim
-        let v7tail: usize = [sample_meta().scope_dims.user.len(), sample_meta().scope_dims.agent.len(), sample_meta().scope_dims.app.len(), sample_meta().scope_dims.run.len(), sample_meta().model_id.len()].iter().sum::<usize>() + 5 * 2;
+        let v7tail: usize = [
+            sample_meta().scope_dims.user.len(),
+            sample_meta().scope_dims.agent.len(),
+            sample_meta().scope_dims.app.len(),
+            sample_meta().scope_dims.run.len(),
+            sample_meta().model_id.len(),
+        ]
+        .iter()
+        .sum::<usize>()
+            + 5 * 2;
         // v1: remove v7 + v6 (ct) + v5 (entities) + v4 (scope) + v3 (lr) + v2 (vid)
-        let cut = enc_full.len() - v7tail - ct - ents - 2 - scope.len() - 8 - 2 - sample_meta().version_id.len();
+        let cut = enc_full.len()
+            - v7tail
+            - ct
+            - ents
+            - 2
+            - scope.len()
+            - 8
+            - 2
+            - sample_meta().version_id.len();
         let mut enc = enc_full.clone();
         enc.truncate(cut);
         enc[4] = 1;
@@ -2155,7 +2188,10 @@ mod tests {
         enc4[4] = 4;
         let dec4 = MemoryMeta::decode(&enc4).unwrap();
         assert_eq!(dec4.scope, sample_meta().scope, "v4 preserva o scope");
-        assert!(dec4.entities.is_empty(), "v4 = sem entidades (migração v5 explícita)");
+        assert!(
+            dec4.entities.is_empty(),
+            "v4 = sem entidades (migração v5 explícita)"
+        );
         assert!(dec4.content_type.is_none());
         // v5 (sem ct) decodifica com tipo não declarado — migração v6 explícita
         let mut enc5 = enc_full.clone();
@@ -2163,7 +2199,11 @@ mod tests {
         enc5.truncate(cut5);
         enc5[4] = 5;
         let dec5 = MemoryMeta::decode(&enc5).unwrap();
-        assert_eq!(dec5.entities, sample_meta().entities, "v5 preserva entidades");
+        assert_eq!(
+            dec5.entities,
+            sample_meta().entities,
+            "v5 preserva entidades"
+        );
         assert!(dec5.content_type.is_none(), "v5 = tipo não declarado");
         // v6 (sem dims/model) decodifica com dims do legado + model vazio
         let mut enc6 = enc_full.clone();
@@ -2171,7 +2211,11 @@ mod tests {
         enc6.truncate(cut6);
         enc6[4] = 6;
         let dec6 = MemoryMeta::decode(&enc6).unwrap();
-        assert_eq!(dec6.scope_dims.user, sample_meta().scope, "v6 legado mapeia user");
+        assert_eq!(
+            dec6.scope_dims.user,
+            sample_meta().scope,
+            "v6 legado mapeia user"
+        );
         assert!(dec6.model_id.is_empty(), "v6 = model desconhecido");
         // versão desconhecida → Err (v8 agora é válida — authority)
         let mut bad = enc_full.clone();
@@ -2222,7 +2266,10 @@ mod tests {
         // distinto por nó / tick / layer / key
         assert_ne!(id1, generate_memory_id(4, 7, MemoryLayer::L4Semantic, "k"));
         assert_ne!(id1, generate_memory_id(3, 8, MemoryLayer::L4Semantic, "k"));
-        assert_ne!(id1, generate_memory_id(3, 7, MemoryLayer::L3EpisodicLong, "k"));
+        assert_ne!(
+            id1,
+            generate_memory_id(3, 7, MemoryLayer::L3EpisodicLong, "k")
+        );
         assert_ne!(id1, generate_memory_id(3, 7, MemoryLayer::L4Semantic, "k2"));
     }
 
@@ -2349,7 +2396,9 @@ mod prop_tests {
     use alloc::vec::Vec;
 
     fn rng(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state >> 32
     }
 
@@ -2397,7 +2446,9 @@ mod prop_tests {
         let mut state = 0xC0FF_EE00_5EED_0003u64;
         for _ in 0..2000 {
             let id_len = 1 + (rng(&mut state) % 16) as usize;
-            let id: String = (0..id_len).map(|_| format!("{:x}", rng(&mut state) % 16)).collect();
+            let id: String = (0..id_len)
+                .map(|_| format!("{:x}", rng(&mut state) % 16))
+                .collect();
             let m = MemoryMeta {
                 memory_id: id.clone(),
                 version_id: id,
@@ -2516,7 +2567,11 @@ mod v144_golden_tests {
         let mut m0 = m.clone();
         m0.authority = 0;
         let enc0 = m0.encode();
-        assert_eq!(enc0.len(), enc.len(), "authority = 1 byte, sem tamanho variavel");
+        assert_eq!(
+            enc0.len(),
+            enc.len(),
+            "authority = 1 byte, sem tamanho variavel"
+        );
         let mut diffs = 0;
         for (a, b) in enc0.iter().zip(enc.iter()) {
             if a != b {
@@ -2587,10 +2642,14 @@ mod v144_golden_tests {
         let encoded2 = rr2.encode();
         let encoded3 = rr3.encode();
 
-        let chain: Vec<u8> = encoded1.into_iter().chain(encoded2).chain(encoded3).collect();
-    let (latest, all) = decode_resolution_chain(&chain);
-    assert_eq!(latest, Some(200));
-    assert_eq!(all.len(), 3);
+        let chain: Vec<u8> = encoded1
+            .into_iter()
+            .chain(encoded2)
+            .chain(encoded3)
+            .collect();
+        let (latest, all) = decode_resolution_chain(&chain);
+        assert_eq!(latest, Some(200));
+        assert_eq!(all.len(), 3);
     }
 
     #[test]
@@ -2614,7 +2673,11 @@ mod v144_golden_tests {
 
         // Chain: all three exist, latest tick = 3
         // Concatenate all records into a single byte slice
-        let chain: Vec<u8> = encoded1.into_iter().chain(encoded2).chain(encoded3).collect();
+        let chain: Vec<u8> = encoded1
+            .into_iter()
+            .chain(encoded2)
+            .chain(encoded3)
+            .collect();
         let (latest, all) = decode_resolution_chain(&chain);
         assert_eq!(latest, Some(3));
         assert_eq!(all.len(), 3);

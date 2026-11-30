@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use neural_sgdb::art::ArtIndex;
 use neural_sgdb::bq::BqFlatIndex;
-use neural_sgdb::hamming_dispatch::{select_best_hamming_kernel, path_name};
+use neural_sgdb::hamming_dispatch::{path_name, select_best_hamming_kernel};
 use neural_sgdb::storage::crc32;
-use neural_sgdb::{FileStorage, InMemory, Sgdb, TickvFile};
 use neural_sgdb::Storage as _;
+use neural_sgdb::{FileStorage, InMemory, Sgdb, TickvFile};
 
 /// P50/P99 de um conjunto de amostras (já preenchido, ordenado na cópia).
 fn percentiles(mut samples: Vec<Duration>) -> (Duration, Duration) {
@@ -50,7 +50,10 @@ fn main() {
         t_insert.push(t0.elapsed());
     }
     let (p50, p99) = percentiles(t_insert);
-    println!("ART insert  {N} keys : P50={:?} P99={:?} len={}", p50, p99, art.len);
+    println!(
+        "ART insert  {N} keys : P50={:?} P99={:?} len={}",
+        p50, p99, art.len
+    );
 
     let mut t_get = Vec::with_capacity(N);
     let mut hits = 0usize;
@@ -63,7 +66,10 @@ fn main() {
         t_get.push(t0.elapsed());
     }
     let (p50, p99) = percentiles(t_get);
-    println!("ART get     {N} keys : P50={:?} P99={:?} hits={hits}/100000", p50, p99);
+    println!(
+        "ART get     {N} keys : P50={:?} P99={:?} hits={hits}/100000",
+        p50, p99
+    );
 
     // ── BQ: 10k vetores × 1024 dims, recall top-5 ───────────────────────────
     const VECS: usize = 10_000;
@@ -94,7 +100,10 @@ fn main() {
         assert!(!r.is_empty());
     }
     let avg = t0.elapsed() / 100;
-    println!("BQ top-5    {VECS} vec x {DIM} dims : {avg:?} avg/query (kernel={})", path_name());
+    println!(
+        "BQ top-5    {VECS} vec x {DIM} dims : {avg:?} avg/query (kernel={})",
+        path_name()
+    );
 
     // ── Before/after: bounded heap (k=5) vs full sort (k=N) ──────────────
     // Maturation P3: top_k usa bounded max-heap (O(N·D/64 + N log k)) em vez
@@ -125,7 +134,9 @@ fn main() {
     let mut cvectors: Vec<Vec<f32>> = Vec::with_capacity(VECS);
     let mut centers: Vec<Vec<f32>> = Vec::with_capacity(CLUSTERS);
     for c in 0..CLUSTERS {
-        let mut st = (c as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut st = (c as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(1);
         let mut center = vec![0f32; DIM];
         for x in center.iter_mut() {
             st = st.wrapping_mul(1103515245).wrapping_add(12345);
@@ -212,8 +223,7 @@ fn main() {
                 .map(|(id, _)| id)
                 .collect();
             cand.extend(
-                bqc
-                    .top_k_f32_minus_mean(&cvectors[q], &cmean, 5 * ov)
+                bqc.top_k_f32_minus_mean(&cvectors[q], &cmean, 5 * ov)
                     .into_iter()
                     .map(|(id, _)| id),
             );
@@ -364,7 +374,8 @@ fn main() {
     {
         let mut tv = TickvFile::open(&tv_path).unwrap();
         for i in 0..TV_N {
-            tv.put(format!("md/L2/{i:06}").as_bytes(), b"payload").unwrap();
+            tv.put(format!("md/L2/{i:06}").as_bytes(), b"payload")
+                .unwrap();
             if i % 4 != 0 {
                 tv.delete(format!("md/L2/{i:06}").as_bytes()).unwrap(); // 15k tombstones
             }

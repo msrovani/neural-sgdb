@@ -201,7 +201,10 @@ mod tests {
         let k2 = negative_key("user/ana", "cafe");
         let k3 = negative_key("user/bruno", "cafe");
         assert_eq!(k1, k2, "determinístico");
-        assert_ne!(k1, k3, "escopo entra na chave — ausências não cruzam tenants");
+        assert_ne!(
+            k1, k3,
+            "escopo entra na chave — ausências não cruzam tenants"
+        );
         assert_eq!(k1.len(), k3.len(), "largura fixa (ART regra 4)");
         // o separador evita colisão de concatenação
         assert_ne!(negative_key("ab", "c"), negative_key("a", "bc"));

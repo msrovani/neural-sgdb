@@ -116,7 +116,13 @@ fn main() -> Result<(), SgdbError> {
     ];
     for (idx, text) in msgs.iter().enumerate() {
         let agent = if idx % 2 == 0 { 0 } else { 1 };
-        remember(&mut agents, agent, &format!("ext{idx:02}"), text, 100 + idx as u64)?;
+        remember(
+            &mut agents,
+            agent,
+            &format!("ext{idx:02}"),
+            text,
+            100 + idx as u64,
+        )?;
     }
     println!("[IA externa] falou 5 mensagens com a camada 1 (L1)");
 
@@ -124,7 +130,13 @@ fn main() -> Result<(), SgdbError> {
     for i in 0..2 {
         let hits = agents[i].db.recall(&demo_emb(50), 1)?;
         let top = hits.first().map(|h| h.text.clone()).unwrap_or_default();
-        remember(&mut agents, i, &format!("rsp{i:02}"), &format!("camada-1 responde: {top}"), 60 + i as u64)?;
+        remember(
+            &mut agents,
+            i,
+            &format!("rsp{i:02}"),
+            &format!("camada-1 responde: {top}"),
+            60 + i as u64,
+        )?;
         println!("[L1 agent {}] respondeu: {top}", agents[i].crdt.node_id());
     }
 
@@ -139,7 +151,9 @@ fn main() -> Result<(), SgdbError> {
                     if i == j || !edges[i][j] {
                         continue;
                     }
-                    agents[j].crdt.sync(round, &mut Pipe::from(out.buf.clone()))?;
+                    agents[j]
+                        .crdt
+                        .sync(round, &mut Pipe::from(out.buf.clone()))?;
                 }
             }
             // pull/replicação de records (export → merge, idempotente)
@@ -187,7 +201,10 @@ fn main() -> Result<(), SgdbError> {
             &format!("consolidado: {top}"),
             200 + deep as u64,
         )?;
-        println!("[{label} agent {}] telepatia OK — recall da memória da camada 1: {top}", agents[deep].crdt.node_id());
+        println!(
+            "[{label} agent {}] telepatia OK — recall da memória da camada 1: {top}",
+            agents[deep].crdt.node_id()
+        );
     }
 
     // 5) última ronda de telepatia para propagar a consolidação, então
@@ -206,7 +223,11 @@ fn main() -> Result<(), SgdbError> {
     };
     let c0 = count(&mut agents, 0);
     for i in 1..n {
-        assert_eq!(count(&mut agents, i), c0, "agente {i} com conteúdo divergente");
+        assert_eq!(
+            count(&mut agents, i),
+            c0,
+            "agente {i} com conteúdo divergente"
+        );
     }
     println!("[✓] convergência: {n} agentes compartilham {c0} memórias (L4+L2) byte-idênticas");
 

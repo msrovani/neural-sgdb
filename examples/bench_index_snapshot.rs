@@ -44,8 +44,12 @@ fn build(path: &std::path::Path, n_writes: usize) {
     let mut rng = Lcg(0xC0FF_EE00_5EED_0001);
     for i in 0..n_writes {
         let e = rng.emb(64);
-        db.remember_semantic(&format!("bn/{i:06}"), "corpo do doc do bench de snapshot", &e)
-            .unwrap();
+        db.remember_semantic(
+            &format!("bn/{i:06}"),
+            "corpo do doc do bench de snapshot",
+            &e,
+        )
+        .unwrap();
     }
     db.persist_index_snapshot(now_ms() as u64 + 10).unwrap();
 }

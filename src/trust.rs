@@ -329,6 +329,9 @@ mod tests {
             capabilities: Vec::new(),
         });
         assert!(ts.is_trusted(5, TrustLevel::Trusted));
-        assert!(!ts.is_trusted(9, TrustLevel::Trusted), "peer desconhecido rejeitado");
+        assert!(
+            !ts.is_trusted(9, TrustLevel::Trusted),
+            "peer desconhecido rejeitado"
+        );
     }
 }

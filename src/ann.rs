@@ -208,7 +208,11 @@ impl HnswLite {
                 let nb = entry.clone();
                 let mut scored: Vec<(u64, f32)> = nb
                     .into_iter()
-                    .filter_map(|n| self.nodes.get(&n).map(|v| (n, l2_sq(self.nodes.get(&oid).unwrap(), v))))
+                    .filter_map(|n| {
+                        self.nodes
+                            .get(&n)
+                            .map(|v| (n, l2_sq(self.nodes.get(&oid).unwrap(), v)))
+                    })
                     .collect();
                 scored.sort_by(|a, b| a.1.total_cmp(&b.1));
                 scored.truncate(self.m * 2);
@@ -243,7 +247,11 @@ impl HnswLite {
         let ef = ef.max(k.max(1)).min(self.nodes.len().max(1));
         // greedy do entry
         let mut cur = entry;
-        let mut cur_d = self.nodes.get(&cur).map(|v| l2_sq(query, v)).unwrap_or(f32::MAX);
+        let mut cur_d = self
+            .nodes
+            .get(&cur)
+            .map(|v| l2_sq(query, v))
+            .unwrap_or(f32::MAX);
         loop {
             let mut improved = false;
             if let Some(nb) = self.edges.get(&cur) {

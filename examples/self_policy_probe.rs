@@ -42,14 +42,24 @@ fn task_supersede(host_b1: bool) -> (bool, f32) {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     // sessão 1: carlos trabalha na ACME
     let k1 = "job/v1";
-    db.remember_semantic(k1, "carlos trabalha ACME", &emb(seed_from("carlos trabalha ACME")))
+    db.remember_semantic(
+        k1,
+        "carlos trabalha ACME",
+        &emb(seed_from("carlos trabalha ACME")),
+    )
+    .unwrap();
+    db.set_entities(&format!("md/L4/{k1}"), &["user/carlos", "pred/trabalha"])
         .unwrap();
-    db.set_entities(&format!("md/L4/{k1}"), &["user/carlos", "pred/trabalha"]).unwrap();
     // sessão 2: carlos agora trabalha na GLOBEX
     let k2 = "job/v2";
-    db.remember_semantic(k2, "carlos trabalha GLOBEX", &emb(seed_from("carlos trabalha GLOBEX")))
+    db.remember_semantic(
+        k2,
+        "carlos trabalha GLOBEX",
+        &emb(seed_from("carlos trabalha GLOBEX")),
+    )
+    .unwrap();
+    db.set_entities(&format!("md/L4/{k2}"), &["user/carlos", "pred/trabalha"])
         .unwrap();
-    db.set_entities(&format!("md/L4/{k2}"), &["user/carlos", "pred/trabalha"]).unwrap();
 
     if host_b1 {
         // B1: o SINAL (retrieval por entidade) mostra v1 e v2 com o mesmo
@@ -68,8 +78,8 @@ fn task_supersede(host_b1: bool) -> (bool, f32) {
         .find(|h| h.provenance.as_ref().map(|p| p.state) == Some(neural_sgdb::MemoryState::Active));
     let ok = current.map(|h| h.text.contains("GLOBEX")).unwrap_or(false);
     // sPS = fração das evidências de trabalho que apontam pro valor corrente
-    let sps = hits.iter().filter(|h| h.text.contains("GLOBEX")).count() as f32
-        / hits.len().max(1) as f32;
+    let sps =
+        hits.iter().filter(|h| h.text.contains("GLOBEX")).count() as f32 / hits.len().max(1) as f32;
     (ok, sps)
 }
 
@@ -77,11 +87,17 @@ fn task_supersede(host_b1: bool) -> (bool, f32) {
 fn task_consolidate(host_b1: bool) -> (bool, f32) {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     for i in 0..3u64 {
-        let _ = db.remember_episodic("user", "gosta cafe", 100 + i * 10).unwrap();
+        let _ = db
+            .remember_episodic("user", "gosta cafe", 100 + i * 10)
+            .unwrap();
     }
     if host_b1 {
         // B1: usa o verbo de consolidação do DB (sinal de recorrência).
-        let cfg = ConsolidateConfig { min_repeats: 3, min_len: 8, max_new: 4 };
+        let cfg = ConsolidateConfig {
+            min_repeats: 3,
+            min_len: 8,
+            max_new: 4,
+        };
         let _ = db.consolidate_recurrences(&cfg).unwrap();
     }
     // o agente pergunta "o que o user gosta?"
@@ -119,7 +135,10 @@ fn main() {
         ("expire (staleness)", task_expire),
     ];
     println!("=== F4 probe: B0 (verbos passivos) vs B1 (verbos + sinais do DB) ===");
-    println!("{:<28} {:>8} {:>8} {:>8} {:>8}", "tarefa", "SR(B0)", "sPS(B0)", "SR(B1)", "sPS(B1)");
+    println!(
+        "{:<28} {:>8} {:>8} {:>8} {:>8}",
+        "tarefa", "SR(B0)", "sPS(B0)", "SR(B1)", "sPS(B1)"
+    );
     let mut b0_sr = 0usize;
     let mut b1_sr = 0usize;
     let mut b0_sps = 0.0f32;
@@ -131,14 +150,19 @@ fn main() {
         b1_sr += usize::from(sr1);
         b0_sps += sps0;
         b1_sps += sps1;
-        println!("{:<28} {:>8} {:>8.2} {:>8} {:>8.2}", name, sr0, sps0, sr1, sps1);
+        println!(
+            "{:<28} {:>8} {:>8.2} {:>8} {:>8.2}",
+            name, sr0, sps0, sr1, sps1
+        );
     }
     println!("\nTOTAL: B0 SR={b0_sr}/3 sPS={b0_sps:.2}  |  B1 SR={b1_sr}/3 sPS={b1_sps:.2}");
     let affordance = b1_sr > b0_sr && b1_sps > b0_sps;
     println!("AFFORDANCE (DB da ao host o que gerir) = {affordance}");
     println!("VEREDITO F4:");
-    println!("  - AFFORDANCE: {} -> o DB TEM os verbos/sinais para auto-gestao",
-        if affordance { "GO" } else { "NOGO" });
+    println!(
+        "  - AFFORDANCE: {} -> o DB TEM os verbos/sinais para auto-gestao",
+        if affordance { "GO" } else { "NOGO" }
+    );
     println!("  - COMPETENCIA: ver memory_arena_eval (naive 0/3 vs protocolo 3/3)");
     println!("    -> saber USAR os verbos ainda depende de ENSINO (doutrina).");
     println!("  - NETA: autonomia fica NO HOST (politica ensinada); o DB expoe verbos+sinais.");

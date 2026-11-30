@@ -77,7 +77,11 @@ pub enum EvidenceSource {
 /// trait; o core não contém chamada a LLM ou modelo externo.
 pub trait ArbitrationPolicy {
     /// Avalia um conflito aberto e produz um veredicto.
-    fn evaluate(&self, conflict: &ConflictRecord, db: &mut Sgdb) -> Result<ArbitrationDecision, SgdbError>;
+    fn evaluate(
+        &self,
+        conflict: &ConflictRecord,
+        db: &mut Sgdb,
+    ) -> Result<ArbitrationDecision, SgdbError>;
 }
 
 /// Política heurística determinística (default): escolhe o candidato com
@@ -102,7 +106,11 @@ impl Default for HeuristicArbitration {
 }
 
 impl ArbitrationPolicy for HeuristicArbitration {
-    fn evaluate(&self, conflict: &ConflictRecord, db: &mut Sgdb) -> Result<ArbitrationDecision, SgdbError> {
+    fn evaluate(
+        &self,
+        conflict: &ConflictRecord,
+        db: &mut Sgdb,
+    ) -> Result<ArbitrationDecision, SgdbError> {
         if conflict.records.len() < 2 {
             return Ok(ArbitrationDecision {
                 action: ArbitrationAction::Escalate,
@@ -115,7 +123,8 @@ impl ArbitrationPolicy for HeuristicArbitration {
         }
 
         // Coleta sinais de cada candidato
-        let mut scores: Vec<(String, f64, Vec<Evidence>)> = Vec::with_capacity(conflict.candidates.len());
+        let mut scores: Vec<(String, f64, Vec<Evidence>)> =
+            Vec::with_capacity(conflict.candidates.len());
         for (i, vid) in conflict.candidates.iter().enumerate() {
             // resolve version_id → storage_key via sys/version/, then read
             // the CURRENT meta from sys/meta/<sk> (importance/confidence may
@@ -146,7 +155,10 @@ impl ArbitrationPolicy for HeuristicArbitration {
                     continue;
                 }
             };
-            let age = db.engine_mut().own_counter().saturating_sub(meta.created_tick);
+            let age = db
+                .engine_mut()
+                .own_counter()
+                .saturating_sub(meta.created_tick);
             let parent_count = meta.parent_ids.len() as f64;
 
             let mut evidence = Vec::new();
@@ -154,21 +166,37 @@ impl ArbitrationPolicy for HeuristicArbitration {
 
             // Importance
             let imp = meta.importance as f64;
-            evidence.push(Evidence { source: EvidenceSource::Importance, key: vid.clone(), value: imp });
+            evidence.push(Evidence {
+                source: EvidenceSource::Importance,
+                key: vid.clone(),
+                value: imp,
+            });
             score += imp;
 
             // Confidence
             let conf = meta.confidence as f64;
-            evidence.push(Evidence { source: EvidenceSource::Confidence, key: vid.clone(), value: conf });
+            evidence.push(Evidence {
+                source: EvidenceSource::Confidence,
+                key: vid.clone(),
+                value: conf,
+            });
             score += conf;
 
             // Recency (inverso da idade: mais recente → maior pontuação)
             let recency = 1.0 / (1.0 + age as f64);
-            evidence.push(Evidence { source: EvidenceSource::Recency, key: vid.clone(), value: recency });
+            evidence.push(Evidence {
+                source: EvidenceSource::Recency,
+                key: vid.clone(),
+                value: recency,
+            });
             score += recency * 0.1; // peso menor
 
             // Parent count (mais lineage → mais confiança)
-            evidence.push(Evidence { source: EvidenceSource::ParentCount, key: vid.clone(), value: parent_count });
+            evidence.push(Evidence {
+                source: EvidenceSource::ParentCount,
+                key: vid.clone(),
+                value: parent_count,
+            });
             score += parent_count * 0.05;
 
             scores.push((vid.clone(), score, evidence));
@@ -181,11 +209,13 @@ impl ArbitrationPolicy for HeuristicArbitration {
         if high_credibility {
             // Merge quando ambos máximos; Escalate caso contrário
             let both_max = scores.iter().all(|(_, _, evidence)| {
-                let imp = evidence.iter()
+                let imp = evidence
+                    .iter()
                     .find(|e| e.source == EvidenceSource::Importance)
                     .map(|e| e.value)
                     .unwrap_or(0.0);
-                let conf = evidence.iter()
+                let conf = evidence
+                    .iter()
                     .find(|e| e.source == EvidenceSource::Confidence)
                     .map(|e| e.value)
                     .unwrap_or(0.0);
@@ -208,7 +238,9 @@ impl ArbitrationPolicy for HeuristicArbitration {
                     invalidated_version_id: None,
                     merged_key: None,
                     evidence: all_evidence,
-                    reason: String::from("multiple high-credibility candidates → escalate to human"),
+                    reason: String::from(
+                        "multiple high-credibility candidates → escalate to human",
+                    ),
                 });
             }
         }
@@ -257,8 +289,12 @@ pub fn apply_decision(
         ArbitrationAction::Invalidate => {
             if let Some(ref vid) = decision.invalidated_version_id {
                 // Encontrar qual candidato NÃO é o invalidado → preferir
-                let c = db.conflict(conflict_id).ok_or(SgdbError::Invalid("conflict not found"))?;
-                let winner = c.candidates.iter()
+                let c = db
+                    .conflict(conflict_id)
+                    .ok_or(SgdbError::Invalid("conflict not found"))?;
+                let winner = c
+                    .candidates
+                    .iter()
                     .find(|v| *v != vid)
                     .cloned()
                     .ok_or(SgdbError::Invalid("no valid alternative"))?;
@@ -267,7 +303,9 @@ pub fn apply_decision(
         }
         ArbitrationAction::Merge => {
             if let Some(ref target) = decision.merged_key {
-                let c = db.conflict(conflict_id).ok_or(SgdbError::Invalid("conflict not found"))?;
+                let c = db
+                    .conflict(conflict_id)
+                    .ok_or(SgdbError::Invalid("conflict not found"))?;
                 if c.candidates.len() >= 2 {
                     let a = c.candidates[0].clone();
                     let b = c.candidates[1].clone();
@@ -288,14 +326,16 @@ pub fn apply_decision(
 #[cfg(feature = "p2p")]
 mod tests {
     use super::*;
-    use alloc::vec;
     use crate::conflict::{ConflictRecord, ConflictStatus};
+    use alloc::vec;
 
     fn open_db_with_concurrent_writes() -> (Sgdb, Sgdb, ConflictRecord) {
         let mut a = Sgdb::open_with_node_id(1, crate::storage::InMemory::new()).unwrap();
         let mut b = Sgdb::open_with_node_id(2, crate::storage::InMemory::new()).unwrap();
-        a.remember_semantic("k", "A", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        b.remember_semantic("k", "B", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        a.remember_semantic("k", "A", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        b.remember_semantic("k", "B", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         let _vid_a = a.version_of("md/L4/k").unwrap().unwrap();
         let _vid_b = b.version_of("md/L4/k").unwrap().unwrap();
         let rec_a = a.export_record("md/L4/k").unwrap().unwrap();
@@ -313,16 +353,20 @@ mod tests {
         let decision = policy.evaluate(&conflict, &mut a).unwrap();
         // Com importance=1.0, conf=1.0 para ambos, ambos são high-credibility
         // e ambos têm importance=1.0, confidence=1.0 → Merge (ambos máximos)
-        assert!(decision.action == ArbitrationAction::Merge
-            || decision.action == ArbitrationAction::Prefer);
+        assert!(
+            decision.action == ArbitrationAction::Merge
+                || decision.action == ArbitrationAction::Prefer
+        );
     }
 
     #[test]
     fn escalate_when_both_highly_credible_and_not_max() {
         let mut a = Sgdb::open_with_node_id(1, crate::storage::InMemory::new()).unwrap();
         let mut b = Sgdb::open_with_node_id(2, crate::storage::InMemory::new()).unwrap();
-        a.remember_semantic("k", "A", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        b.remember_semantic("k", "B", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        a.remember_semantic("k", "A", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        b.remember_semantic("k", "B", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         // ambos importance 0.9 (não é 1.0), confidence 0.9
         a.set_importance("md/L4/k", 0.9).unwrap();
         a.set_confidence("md/L4/k", 0.9).unwrap();
@@ -335,8 +379,11 @@ mod tests {
         let conflict = a.conflicts().remove(0);
         let policy = HeuristicArbitration::default();
         let decision = policy.evaluate(&conflict, &mut a).unwrap();
-        assert_eq!(decision.action, ArbitrationAction::Escalate,
-            "both highly credible but not max → escalate");
+        assert_eq!(
+            decision.action,
+            ArbitrationAction::Escalate,
+            "both highly credible but not max → escalate"
+        );
     }
 
     #[test]

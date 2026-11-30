@@ -9,8 +9,7 @@
 //! ```
 
 use neural_sgdb::{
-    CrdtMemorySync, FileStorage, MemoryLayer, MemoryState, MergeVerdict, Sgdb, SgdbError,
-    Transport,
+    CrdtMemorySync, FileStorage, MemoryLayer, MemoryState, MergeVerdict, Sgdb, SgdbError, Transport,
 };
 use std::path::{Path, PathBuf};
 

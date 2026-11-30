@@ -98,8 +98,7 @@ pub(crate) fn exp_f32(x: f32) -> f32 {
     }
     let k = ((x * core::f32::consts::LOG2_E) + if x < 0.0 { -0.5 } else { 0.5 }) as i32;
     let r = x - k as f32 * core::f32::consts::LN_2;
-    let e = 1.0
-        + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0)))));
+    let e = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0)))));
     let bits = ((k + 127) as u32) << 23;
     e * f32::from_bits(bits)
 }

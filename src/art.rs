@@ -100,10 +100,7 @@ pub struct ArtIndex {
 
 impl ArtIndex {
     pub fn new() -> Self {
-        ArtIndex {
-            root: None,
-            len: 0,
-        }
+        ArtIndex { root: None, len: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -210,9 +207,7 @@ impl ArtIndex {
                     node = children[idx as usize - 1].as_ref()?;
                 }
                 Node::Inner256 {
-                    prefix,
-                    children,
-                    ..
+                    prefix, children, ..
                 } => {
                     if !kb[depth..].starts_with(prefix) {
                         return None;
@@ -348,9 +343,7 @@ impl ArtIndex {
                     };
                 }
                 Node::Inner256 {
-                    prefix,
-                    children,
-                    ..
+                    prefix, children, ..
                 } => {
                     if !kb[depth..].starts_with(prefix) {
                         if kb.len() > depth && prefix.len() > kb.len() - depth {
@@ -524,12 +517,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 /// `None` se a subárvore ficou vazia (folha removida / nó sem filhos), senão o
 /// nó (possivelmente **encolhido**: 256→48, 48→16, 16→4 quando o `n` cai).
 /// `len` é decrementado exatamente uma vez quando uma folha viva é removida.
-fn delete_rec(
-    node: Box<Node>,
-    key: &[u8],
-    depth: usize,
-    len: &mut usize,
-) -> Option<Box<Node>> {
+fn delete_rec(node: Box<Node>, key: &[u8], depth: usize, len: &mut usize) -> Option<Box<Node>> {
     match *node {
         Node::Leaf { key: lk, value: v } => {
             if lk.as_slice() == key {
@@ -545,7 +533,8 @@ fn delete_rec(
             mut children,
             mut n,
         } => {
-            if !key[depth.min(key.len())..].starts_with(&prefix) || depth + prefix.len() >= key.len()
+            if !key[depth.min(key.len())..].starts_with(&prefix)
+                || depth + prefix.len() >= key.len()
             {
                 return Some(Box::new(Node::Inner4 {
                     prefix,
@@ -595,7 +584,8 @@ fn delete_rec(
             mut children,
             mut n,
         } => {
-            if !key[depth.min(key.len())..].starts_with(&prefix) || depth + prefix.len() >= key.len()
+            if !key[depth.min(key.len())..].starts_with(&prefix)
+                || depth + prefix.len() >= key.len()
             {
                 return Some(Box::new(Node::Inner16 {
                     prefix,
@@ -659,7 +649,8 @@ fn delete_rec(
             mut children,
             mut n,
         } => {
-            if !key[depth.min(key.len())..].starts_with(&prefix) || depth + prefix.len() >= key.len()
+            if !key[depth.min(key.len())..].starts_with(&prefix)
+                || depth + prefix.len() >= key.len()
             {
                 return Some(Box::new(Node::Inner48 {
                     prefix,
@@ -724,7 +715,8 @@ fn delete_rec(
             mut children,
             mut n,
         } => {
-            if !key[depth.min(key.len())..].starts_with(&prefix) || depth + prefix.len() >= key.len()
+            if !key[depth.min(key.len())..].starts_with(&prefix)
+                || depth + prefix.len() >= key.len()
             {
                 return Some(Box::new(Node::Inner256 {
                     prefix,
@@ -843,7 +835,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     children[n as usize] = Some(Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        }));
+                    }));
                     n += 1;
                     *len += 1;
                     return Box::new(Node::Inner4 {
@@ -898,7 +890,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     let leaf = Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        });
+                    });
                     let mut pk = [0u8; 4];
                     let mut pc: [Option<Box<Node>>; 4] = [None, None, None, None];
                     pk[0] = nb;
@@ -949,7 +941,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     children[n as usize] = Some(Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        }));
+                    }));
                     n += 1;
                     *len += 1;
                     return Box::new(Node::Inner16 {
@@ -1004,7 +996,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     let leaf = Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        });
+                    });
                     let mut pk = [0u8; 4];
                     let mut pc: [Option<Box<Node>>; 4] = [None, None, None, None];
                     pk[0] = nb;
@@ -1054,7 +1046,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     children[n as usize] = Some(Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        }));
+                    }));
                     n += 1;
                     *len += 1;
                     return Box::new(Node::Inner48 {
@@ -1108,7 +1100,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     let leaf = Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        });
+                    });
                     let mut pk = [0u8; 4];
                     let mut pc: [Option<Box<Node>>; 4] = [None, None, None, None];
                     pk[0] = nb;
@@ -1146,7 +1138,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     children[b] = Some(Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        }));
+                    }));
                     n = n.saturating_add(1);
                     *len += 1;
                 }
@@ -1179,7 +1171,7 @@ fn insert_rec(node: Box<Node>, key: &[u8], depth: usize, value: u64, len: &mut u
                     let leaf = Box::new(Node::Leaf {
                         key: key.to_vec(),
                         value,
-                        });
+                    });
                     let mut pk = [0u8; 4];
                     let mut pc: [Option<Box<Node>>; 4] = [None, None, None, None];
                     pk[0] = nb;
@@ -1274,7 +1266,10 @@ mod tests {
         // medição: 100k folhas, mas o pruning visita bem menos nós
         let (all, visited_all) = art.scan_prefix_stats("md/");
         assert_eq!(all.len(), 100_000);
-        assert!(visited_all >= all.len(), "scan amplo visita ao menos as folhas");
+        assert!(
+            visited_all >= all.len(),
+            "scan amplo visita ao menos as folhas"
+        );
         // o scan estreito visita uma fração pequena (path L3 + suas folhas)
         assert!(
             visited_l3 <= visited_all / 3,
@@ -1388,7 +1383,9 @@ mod prop_tests {
     }
 
     fn rng(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state >> 32
     }
 

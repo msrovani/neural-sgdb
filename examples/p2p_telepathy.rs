@@ -156,7 +156,10 @@ fn main() -> Result<(), SgdbError> {
     let count = |db: &mut Sgdb| -> usize {
         let mut n = 0;
         for layer in [MemoryLayer::L2EpisodicShort, MemoryLayer::L4Semantic] {
-            n += db.scan_prefix(&format!("md/{}/", layer.as_str())).map(|v| v.len()).unwrap_or(0);
+            n += db
+                .scan_prefix(&format!("md/{}/", layer.as_str()))
+                .map(|v| v.len())
+                .unwrap_or(0);
         }
         n
     };
@@ -177,7 +180,11 @@ fn main() -> Result<(), SgdbError> {
 
     // ── side-metadata viaja (P0-5): A supersede m1 e marca validade ──────
     // ADR-0005: nenhuma key pode ser prefixo de outra (m1 ⊂ m1_rev / m1b).
-    a.remember("rev_of_m1", "eu sou a instancia A, memoria um (revisada)", &emb(5))?;
+    a.remember(
+        "rev_of_m1",
+        "eu sou a instancia A, memoria um (revisada)",
+        &emb(5),
+    )?;
     a.db.supersede("md/L4/m1", "md/L4/rev_of_m1")?;
     a.db.set_validity("md/L4/m1", 0, 2000)?;
     a.crdt.record_change();

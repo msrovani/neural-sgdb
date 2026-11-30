@@ -98,8 +98,15 @@ fn reopen_writes_nothing() {
     let lineage = db.lineage("open/cost/a").unwrap();
     assert!(lineage.len() >= 3, "cadeia de overwrites preservada");
     let ex = db.explain("open/cost/a").unwrap();
-    assert!(ex.key.contains("open/cost/a"), "explain resolve a key: {}", ex.key);
-    assert!(db.get(MemoryLayer::L3EpisodicLong, "open/cost/b").unwrap().is_some());
+    assert!(
+        ex.key.contains("open/cost/a"),
+        "explain resolve a key: {}",
+        ex.key
+    );
+    assert!(db
+        .get(MemoryLayer::L3EpisodicLong, "open/cost/b")
+        .unwrap()
+        .is_some());
 }
 
 /// O log append-only do `FileStorage` tem o MESMO tamanho depois do reopen
@@ -134,7 +141,10 @@ fn reopen_does_not_grow_file() {
     let size = std::fs::metadata(&path).unwrap().len();
 
     let mut db = Sgdb::open_with_node_id(1, FileStorage::open(&path).unwrap()).unwrap();
-    assert!(db.get(MemoryLayer::L3EpisodicLong, "open/file/b").unwrap().is_some());
+    assert!(db
+        .get(MemoryLayer::L3EpisodicLong, "open/file/b")
+        .unwrap()
+        .is_some());
     drop(db);
     let after = std::fs::metadata(&path).unwrap().len();
     let _ = std::fs::remove_file(&path);

@@ -8,8 +8,8 @@
 use neural_sgdb::crdt::SignedEnvelope;
 use neural_sgdb::trust::{HmacFnvSigner, Signer};
 use neural_sgdb::{
-    InMemory, MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState, MergeVerdict, ScopeDims,
-    Sgdb, SgdbError,
+    InMemory, MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState, MergeVerdict,
+    ScopeDims, Sgdb, SgdbError,
 };
 
 const MID: &str = "aabbccddeeff00112233445566778899";
@@ -76,10 +76,7 @@ fn rejects_authority_255_without_host_trust() {
         .is_none());
 
     // O HOST (dono do banco) pode replicar o HITL legítimo.
-    assert_eq!(
-        db.merge_remote_trusted(rec).unwrap(),
-        MergeVerdict::Applied
-    );
+    assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
     assert!(db
         .get(MemoryLayer::L4Semantic, "rim/001")
         .unwrap()
@@ -126,16 +123,25 @@ fn forgotten_memory_is_not_resurrected_by_remote() {
 
     let out = db.forget_purge(&sk, "gdpr:req-42").unwrap();
     assert!(out.deleted, "delete físico aconteceu");
-    let marker = db.forgotten(MID).unwrap().expect("marcador de esquecimento");
+    let marker = db
+        .forgotten(MID)
+        .unwrap()
+        .expect("marcador de esquecimento");
     assert_eq!(marker.storage_key, sk);
     assert_eq!(marker.audit_seq, out.audit_seq.unwrap());
-    assert!(db.get(MemoryLayer::L4Semantic, "rim/001").unwrap().is_none());
+    assert!(db
+        .get(MemoryLayer::L4Semantic, "rim/001")
+        .unwrap()
+        .is_none());
 
     // O peer ainda tem a versão antiga e tenta reintroduzi-la.
     assert_eq!(
         db.merge_remote_trusted(record(0)).unwrap(),
         MergeVerdict::Rejected
     );
-    assert!(db.get(MemoryLayer::L4Semantic, "rim/001").unwrap().is_none());
+    assert!(db
+        .get(MemoryLayer::L4Semantic, "rim/001")
+        .unwrap()
+        .is_none());
     assert!(db.validate().is_empty(), "{:?}", db.validate());
 }

@@ -189,10 +189,18 @@ fn main() {
     }
 
     println!();
-    let w = Arc::try_unwrap(write_lat).ok().and_then(|m| m.into_inner().ok());
-    let r = Arc::try_unwrap(read_lat).ok().and_then(|m| m.into_inner().ok());
-    let ww = Arc::try_unwrap(write_wait).ok().and_then(|m| m.into_inner().ok());
-    let rw = Arc::try_unwrap(read_wait).ok().and_then(|m| m.into_inner().ok());
+    let w = Arc::try_unwrap(write_lat)
+        .ok()
+        .and_then(|m| m.into_inner().ok());
+    let r = Arc::try_unwrap(read_lat)
+        .ok()
+        .and_then(|m| m.into_inner().ok());
+    let ww = Arc::try_unwrap(write_wait)
+        .ok()
+        .and_then(|m| m.into_inner().ok());
+    let rw = Arc::try_unwrap(read_wait)
+        .ok()
+        .and_then(|m| m.into_inner().ok());
     let wn = w.as_ref().map(|v| v.len()).unwrap_or(0);
     let rn = r.as_ref().map(|v| v.len()).unwrap_or(0);
     report(
@@ -211,11 +219,10 @@ fn main() {
     // Passo 0: separação lock-wait vs op-time (o remédio depende de qual
     // dos dois domina o tail — fila do Mutex vs trabalho dentro do lock).
     println!("\n— decomposição do tail (passo 0) —");
-    for (label, wait, tot) in [
-        ("write", &ww, &w),
-        ("recall", &rw, &r),
-    ] {
-        let (Some(ww), Some(t)) = (wait, tot) else { continue };
+    for (label, wait, tot) in [("write", &ww, &w), ("recall", &rw, &r)] {
+        let (Some(ww), Some(t)) = (wait, tot) else {
+            continue;
+        };
         let (w50, _, w99, _) = percentiles(ww.clone());
         // op-time = total − wait (aprox: t2−t1 medido, sem refazer chamadas).
         let mut op: Vec<Duration> = t.to_vec();

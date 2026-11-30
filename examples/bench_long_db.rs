@@ -36,7 +36,9 @@ fn emb(seed: u64) -> Vec<f32> {
 }
 
 fn queries(seed: u64, n: usize) -> Vec<Vec<f32>> {
-    (0..n).map(|i| emb(seed.wrapping_add(i as u64 * 7919))).collect()
+    (0..n)
+        .map(|i| emb(seed.wrapping_add(i as u64 * 7919)))
+        .collect()
 }
 
 fn percentiles(mut samples: Vec<Duration>) -> (Duration, Duration) {

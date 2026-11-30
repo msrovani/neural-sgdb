@@ -13,8 +13,8 @@
 //! Nenhum `web-sys`/`wasm-bindgen` no lib (ADR-0001). O exemplo
 //! `examples/wasm_backend.rs` demonstra o ciclo export → import sem browser.
 
-use alloc::vec::Vec;
 use crate::storage::SnapshotStorage;
+use alloc::vec::Vec;
 
 /// Serializa o backend para persistir no OPFS/IndexedDB.
 pub fn export_snapshot(s: &SnapshotStorage) -> Vec<u8> {

@@ -23,9 +23,9 @@
 //!
 //! `no_std`-safe (só `alloc`), zero deps, usa `sqrt_f32` de `math.rs`.
 
+use crate::math::sqrt_f32;
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::math::sqrt_f32;
 
 /// Protótipo A/B: correção de bias por `proj` ligada? (célula de processo,
 /// só para o bench medir as duas variantes; default OFF — medir primeiro).
@@ -119,7 +119,13 @@ pub fn prepare_query(q: &[f32], c: &[f32]) -> RaBitQQuery {
             lvl.clamp(0, 255) as i8
         })
         .collect();
-    RaBitQQuery { bits, q8, lower: lo, width, norm_c }
+    RaBitQQuery {
+        bits,
+        q8,
+        lower: lo,
+        width,
+        norm_c,
+    }
 }
 
 /// Estima o COSSENO CENTRADO `<qc, vc>` (o ranking do corpus centrado):
@@ -163,7 +169,6 @@ pub fn estimate_cosine(q: &RaBitQQuery, v: &RaBitQVec, dim: usize) -> f32 {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-
 
     /// RESULTADO NEGATIVO MEDIDO (o que este teste pina): SEM a rotação
     /// aleatória do paper (Householder por era — não implementada aqui), o
@@ -211,8 +216,11 @@ mod tests {
         let encs: Vec<RaBitQVec> = vecs.iter().map(|v| encode(v, &c)).collect();
         let qv = &vecs[3]; // um membro de um cluster
         let q = prepare_query(qv, &c);
-        let mut est: Vec<(usize, f32)> =
-            encs.iter().enumerate().map(|(i, e)| (i, estimate_cosine(&q, e, d))).collect();
+        let mut est: Vec<(usize, f32)> = encs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, estimate_cosine(&q, e, d)))
+            .collect();
         // verdade: cosseno centrado <qc, vc> (o que o estimador modela)
         let mut qcn = 0f64;
         for i in 0..d {
@@ -240,8 +248,11 @@ mod tests {
         // (overlap de top-5 foi medido no bench A/B: 0–2/5 — ver doc do teste)
         // determinismo: segunda passada idêntica → mesma ordem
         let est2: Vec<f32> = encs.iter().map(|e| estimate_cosine(&q, e, d)).collect();
-        let mut pairs: Vec<(usize, f32)> =
-            encs.iter().enumerate().map(|(i, _e)| (i, est2[i])).collect();
+        let mut pairs: Vec<(usize, f32)> = encs
+            .iter()
+            .enumerate()
+            .map(|(i, _e)| (i, est2[i]))
+            .collect();
         pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         assert_eq!(est, pairs, "estimador não é determinístico");
         assert!(est2.iter().all(|v| v.is_finite()), "estimador não-finito");

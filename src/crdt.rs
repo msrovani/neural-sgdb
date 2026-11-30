@@ -146,7 +146,10 @@ fn decode_versions(data: &[u8], off: &mut usize) -> Option<Vec<MemoryVersion>> {
         let b = data.get(*off..off.checked_add(8)?)?;
         let version = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         *off += 8;
-        vs.push(MemoryVersion { node_id: node, version });
+        vs.push(MemoryVersion {
+            node_id: node,
+            version,
+        });
     }
     Some(vs)
 }
@@ -466,10 +469,16 @@ impl CrdtState {
         }
         let node_id = data[5];
         let local_version = u64::from_le_bytes(
-            data.get(6..14).ok_or("trunc crdt local")?.try_into().map_err(|_| "crdt local")?,
+            data.get(6..14)
+                .ok_or("trunc crdt local")?
+                .try_into()
+                .map_err(|_| "crdt local")?,
         );
         let own_writes = u64::from_le_bytes(
-            data.get(14..22).ok_or("trunc crdt own")?.try_into().map_err(|_| "crdt own")?,
+            data.get(14..22)
+                .ok_or("trunc crdt own")?
+                .try_into()
+                .map_err(|_| "crdt own")?,
         );
         let mut off = 22;
         let n = rd_u16(data, off).ok_or("trunc crdt n")? as usize;
@@ -621,7 +630,11 @@ impl CrdtMemorySync {
             // só faz relay/publica heartbeat vira "concorrente" de todos).
             return MergeVerdict::Duplicate;
         }
-        let known = self.node_versions.iter().find(|(n, _)| *n == node).map(|(_, k)| *k);
+        let known = self
+            .node_versions
+            .iter()
+            .find(|(n, _)| *n == node)
+            .map(|(_, k)| *k);
         match known {
             Some(k) if v < k => return MergeVerdict::Stale,
             Some(k) if v == k => return MergeVerdict::Duplicate,
@@ -632,12 +645,18 @@ impl CrdtMemorySync {
         // local_version, que é adotado de peers no Applied; senão o sucessor
         // causal do mesmo peer vira Conflict para sempre e o mesh nunca
         // converge em estado estacionário)
-        let has_other_state = self.own_writes > 0 || self.node_versions.len() > 1
-            || (self.node_versions.len() == 1 && !self.node_versions.iter().any(|(n, _)| *n == node));
+        let has_other_state = self.own_writes > 0
+            || self.node_versions.len() > 1
+            || (self.node_versions.len() == 1
+                && !self.node_versions.iter().any(|(n, _)| *n == node));
         self.upsert_peer_version(node, v);
         if has_other_state {
             // versão de peer não causada pelo nosso estado → concorrente
-            if !self.conflicts.iter().any(|c| c.node_id == node && c.version == v) {
+            if !self
+                .conflicts
+                .iter()
+                .any(|c| c.node_id == node && c.version == v)
+            {
                 // v1.6.0-fix (auditoria): teto — sem ele, um flood de
                 // `(node, versão crescente)` num transporte não autenticado
                 // crescia `conflicts` sem limite (e o `.any` de dedupe tornava
@@ -645,7 +664,10 @@ impl CrdtMemorySync {
                 if self.conflicts.len() >= MAX_CONFLICTS {
                     self.conflicts_saturated = true;
                 } else {
-                    self.conflicts.push(MemoryVersion { node_id: node, version: v });
+                    self.conflicts.push(MemoryVersion {
+                        node_id: node,
+                        version: v,
+                    });
                 }
             }
             MergeVerdict::Conflict
@@ -677,7 +699,10 @@ impl CrdtMemorySync {
         let mut out: Vec<MemoryVersion> = Vec::new();
         for &(n, k) in &self.node_versions {
             if known(n) < k {
-                out.push(MemoryVersion { node_id: n, version: k });
+                out.push(MemoryVersion {
+                    node_id: n,
+                    version: k,
+                });
             }
         }
         if known(self.node_id) < self.local_version {
@@ -741,8 +766,8 @@ impl CrdtMemorySync {
         for &v in &pending {
             // precisa de delta se algum peer conhecido ainda não tem v, ou se
             // não conhecemos peers (broadcast inicial)
-            let needs = self.node_versions.is_empty()
-                || self.node_versions.iter().any(|(_, k)| *k < v);
+            let needs =
+                self.node_versions.is_empty() || self.node_versions.iter().any(|(_, k)| *k < v);
             if needs {
                 transport.send_delta(self.node_id, v, &[])?;
             }
@@ -928,7 +953,12 @@ mod tests {
         let mut t = Dt::default();
         a.sync(0, &mut t).unwrap();
         // medição: 3 deltas gravados, mas só v3 (não-visto pelo peer) é enviado
-        let deltas: Vec<u64> = t.sent.iter().filter(|(n, _)| *n == 1).map(|(_, v)| *v).collect();
+        let deltas: Vec<u64> = t
+            .sent
+            .iter()
+            .filter(|(n, _)| *n == 1)
+            .map(|(_, v)| *v)
+            .collect();
         assert_eq!(t.delta_calls, 1, "deveria enviar 1 delta (v3), não 3");
         assert!(deltas.contains(&3) && !deltas.contains(&1) && !deltas.contains(&2));
         // heartbeat agregado ainda vai (paridade)
@@ -956,7 +986,11 @@ mod tests {
             let verdict = a.apply_remote_version(2, v);
             assert_eq!(verdict, MergeVerdict::Conflict);
         }
-        assert_eq!(a.conflicts.len(), MAX_CONFLICTS, "teto de conflitos respeitado");
+        assert_eq!(
+            a.conflicts.len(),
+            MAX_CONFLICTS,
+            "teto de conflitos respeitado"
+        );
         assert!(a.conflicts_saturated, "saturação reportada, nunca silêncio");
         // mesh pequena real: nada satura, conflito único preservado
         let mut b = CrdtMemorySync::new(1);
@@ -994,8 +1028,20 @@ mod tests {
         // Convergência de node_versions (máximo por nó) + conflitos preservados
         assert_eq!(a.node_versions, vec![(2, 1)]);
         assert_eq!(b.node_versions, vec![(1, 2)]);
-        assert_eq!(a.conflicts, vec![MemoryVersion { node_id: 2, version: 1 }]);
-        assert_eq!(b.conflicts, vec![MemoryVersion { node_id: 1, version: 2 }]);
+        assert_eq!(
+            a.conflicts,
+            vec![MemoryVersion {
+                node_id: 2,
+                version: 1
+            }]
+        );
+        assert_eq!(
+            b.conflicts,
+            vec![MemoryVersion {
+                node_id: 1,
+                version: 2
+            }]
+        );
     }
 
     #[test]
@@ -1065,9 +1111,18 @@ mod tests {
     fn apply_remote_version_never_panics() {
         let mut a = CrdtMemorySync::new(1);
         // self packet
-        assert_eq!(a.apply_remote_version(1, u64::MAX), MergeVerdict::SelfPacket);
+        assert_eq!(
+            a.apply_remote_version(1, u64::MAX),
+            MergeVerdict::SelfPacket
+        );
         // pacotes arbitrários em sequência adversarial — veredictos válidos
-        for &(node, v) in &[(0, 0), (255, u64::MAX), (2, 0), (2, u64::MAX), (2, u64::MAX)] {
+        for &(node, v) in &[
+            (0, 0),
+            (255, u64::MAX),
+            (2, 0),
+            (2, u64::MAX),
+            (2, u64::MAX),
+        ] {
             let _ = a.apply_remote_version(node, v); // nunca panics
         }
         // node_versions coerente (sem self, sem regressão)
@@ -1077,9 +1132,18 @@ mod tests {
     /// Serialização determinística (maturation P6): versões estáveis.
     #[test]
     fn memory_version_eq_deterministic() {
-        let v1 = MemoryVersion { node_id: 2, version: 7 };
-        let v2 = MemoryVersion { node_id: 2, version: 7 };
-        let v3 = MemoryVersion { node_id: 2, version: 8 };
+        let v1 = MemoryVersion {
+            node_id: 2,
+            version: 7,
+        };
+        let v2 = MemoryVersion {
+            node_id: 2,
+            version: 7,
+        };
+        let v3 = MemoryVersion {
+            node_id: 2,
+            version: 8,
+        };
         assert_eq!(v1, v2);
         assert_ne!(v1, v3);
         let rec = MemoryRecord::new(
@@ -1091,8 +1155,14 @@ mod tests {
             crate::memory_doc::MemoryState::Active,
             None,
         );
-        let d = MemoryDelta { base: vec![v1], records: vec![rec.clone()] };
-        let d2 = MemoryDelta { base: vec![v2], records: vec![rec] };
+        let d = MemoryDelta {
+            base: vec![v1],
+            records: vec![rec.clone()],
+        };
+        let d2 = MemoryDelta {
+            base: vec![v2],
+            records: vec![rec],
+        };
         assert_eq!(d, d2); // igualdade determinística
     }
 
@@ -1155,26 +1225,41 @@ mod tests {
     fn delta_snapshot_roundtrip() {
         let d = MemoryDelta {
             base: vec![
-                MemoryVersion { node_id: 1, version: 3 },
-                MemoryVersion { node_id: 2, version: 1 },
+                MemoryVersion {
+                    node_id: 1,
+                    version: 3,
+                },
+                MemoryVersion {
+                    node_id: 2,
+                    version: 1,
+                },
             ],
             records: vec![sample_record()],
         };
         assert_eq!(MemoryDelta::decode(&d.encode()).unwrap(), d);
         let s = MemorySnapshot {
-            versions: vec![MemoryVersion { node_id: 1, version: 3 }],
+            versions: vec![MemoryVersion {
+                node_id: 1,
+                version: 3,
+            }],
             records: vec![sample_record()],
         };
         assert_eq!(MemorySnapshot::decode(&s.encode()).unwrap(), s);
         // vazio também é válido (bootstrap de nó novo sem estado)
-        let e = MemoryDelta { base: Vec::new(), records: Vec::new() };
+        let e = MemoryDelta {
+            base: Vec::new(),
+            records: Vec::new(),
+        };
         assert_eq!(MemoryDelta::decode(&e.encode()).unwrap(), e);
     }
 
     #[test]
     fn delta_snapshot_never_panics_on_malformed() {
         let d = MemoryDelta {
-            base: vec![MemoryVersion { node_id: 1, version: 3 }],
+            base: vec![MemoryVersion {
+                node_id: 1,
+                version: 3,
+            }],
             records: vec![sample_record()],
         };
         let enc = d.encode();
@@ -1210,15 +1295,27 @@ mod tests {
     fn try_encode_rejects_wire_overflow() {
         // P1-2: campos que não cabem no wire → Err (nunca cast silencioso)
         // MemoryDelta: base/records > u16::MAX
-        let v = MemoryVersion { node_id: 1, version: 3 };
+        let v = MemoryVersion {
+            node_id: 1,
+            version: 3,
+        };
         let many_vers = vec![v; u16::MAX as usize + 1];
-        let d = MemoryDelta { base: many_vers, records: Vec::new() };
+        let d = MemoryDelta {
+            base: many_vers,
+            records: Vec::new(),
+        };
         assert!(d.try_encode().is_err());
         let many_recs = vec![sample_record(); u16::MAX as usize + 1];
-        let d2 = MemoryDelta { base: Vec::new(), records: many_recs };
+        let d2 = MemoryDelta {
+            base: Vec::new(),
+            records: many_recs,
+        };
         assert!(d2.try_encode().is_err());
         // MemorySnapshot: versions > u16::MAX
-        let s = MemorySnapshot { versions: vec![v; u16::MAX as usize + 1], records: Vec::new() };
+        let s = MemorySnapshot {
+            versions: vec![v; u16::MAX as usize + 1],
+            records: Vec::new(),
+        };
         assert!(s.try_encode().is_err());
         // SignedEnvelope: payload > u32::MAX (impraticável alocar 4GiB no
         // teste — validação lógica: payload de 1 byte passa, erro só por len)
@@ -1247,17 +1344,32 @@ mod tests {
         assert_eq!(
             a.missing_after(&[]),
             vec![
-                MemoryVersion { node_id: 1, version: 2 },
-                MemoryVersion { node_id: 2, version: 4 },
-                MemoryVersion { node_id: 3, version: 7 },
+                MemoryVersion {
+                    node_id: 1,
+                    version: 2
+                },
+                MemoryVersion {
+                    node_id: 2,
+                    version: 4
+                },
+                MemoryVersion {
+                    node_id: 3,
+                    version: 7
+                },
             ]
         );
         // peer parcial: conhece self até 1 e nó 2 até 4 → só os gaps
         assert_eq!(
             a.missing_after(&[(1, 1), (2, 4)]),
             vec![
-                MemoryVersion { node_id: 1, version: 2 },
-                MemoryVersion { node_id: 3, version: 7 },
+                MemoryVersion {
+                    node_id: 1,
+                    version: 2
+                },
+                MemoryVersion {
+                    node_id: 3,
+                    version: 7
+                },
             ]
         );
         // peer convergido → nada faltando
@@ -1284,11 +1396,26 @@ mod tests {
         use MemoryLayer::*;
         assert_eq!(MergePolicy::for_layer(L0Sensory), MergePolicy::LocalOnly);
         assert_eq!(MergePolicy::for_layer(L1Working), MergePolicy::LocalWorking);
-        assert_eq!(MergePolicy::for_layer(L2EpisodicShort), MergePolicy::MultiValueRegister);
-        assert_eq!(MergePolicy::for_layer(L3EpisodicLong), MergePolicy::MultiValueRegister);
-        assert_eq!(MergePolicy::for_layer(L4Semantic), MergePolicy::CausalLwwWithHistory);
-        assert_eq!(MergePolicy::for_layer(L5Procedural), MergePolicy::ControlledLww);
-        assert_eq!(MergePolicy::for_layer(L7Identity), MergePolicy::ControlledLww);
+        assert_eq!(
+            MergePolicy::for_layer(L2EpisodicShort),
+            MergePolicy::MultiValueRegister
+        );
+        assert_eq!(
+            MergePolicy::for_layer(L3EpisodicLong),
+            MergePolicy::MultiValueRegister
+        );
+        assert_eq!(
+            MergePolicy::for_layer(L4Semantic),
+            MergePolicy::CausalLwwWithHistory
+        );
+        assert_eq!(
+            MergePolicy::for_layer(L5Procedural),
+            MergePolicy::ControlledLww
+        );
+        assert_eq!(
+            MergePolicy::for_layer(L7Identity),
+            MergePolicy::ControlledLww
+        );
         assert_eq!(MergePolicy::for_layer(L6Reserved), MergePolicy::Reserved);
         // aceitação remota
         assert!(!MergePolicy::LocalOnly.accepts_remote());
@@ -1299,13 +1426,22 @@ mod tests {
             MergePolicy::CausalLwwWithHistory,
             MergePolicy::ControlledLww,
         ] {
-            assert!(p.accepts_remote(), "{} deveria aceitar remoto", p.description());
+            assert!(
+                p.accepts_remote(),
+                "{} deveria aceitar remoto",
+                p.description()
+            );
         }
         // todas as camadas têm política definida (exaustivo)
         for l in [
-            MemoryLayer::L0Sensory, MemoryLayer::L1Working, MemoryLayer::L2EpisodicShort,
-            MemoryLayer::L3EpisodicLong, MemoryLayer::L4Semantic, MemoryLayer::L5Procedural,
-            MemoryLayer::L6Reserved, MemoryLayer::L7Identity,
+            MemoryLayer::L0Sensory,
+            MemoryLayer::L1Working,
+            MemoryLayer::L2EpisodicShort,
+            MemoryLayer::L3EpisodicLong,
+            MemoryLayer::L4Semantic,
+            MemoryLayer::L5Procedural,
+            MemoryLayer::L6Reserved,
+            MemoryLayer::L7Identity,
         ] {
             let _ = MergePolicy::for_layer(l);
         }
@@ -1324,11 +1460,18 @@ mod tests {
                 a.apply_remote_version_with_policy(2, 1, MergePolicy::for_layer(layer)),
                 MergeVerdict::Rejected
             );
-            assert!(a.node_versions.is_empty(), "camada local não pode registrar peer");
+            assert!(
+                a.node_versions.is_empty(),
+                "camada local não pode registrar peer"
+            );
         }
         // L4 (semântica): aceita — primeiro conhecimento → Applied
         assert_eq!(
-            a.apply_remote_version_with_policy(2, 1, MergePolicy::for_layer(MemoryLayer::L4Semantic)),
+            a.apply_remote_version_with_policy(
+                2,
+                1,
+                MergePolicy::for_layer(MemoryLayer::L4Semantic)
+            ),
             MergeVerdict::Applied
         );
     }
@@ -1548,7 +1691,10 @@ mod tests {
         m.remember(1, "m2", "memoria do no B", &emb16(2));
         m.remember(2, "m3", "memoria do no C", &emb16(3));
         let applied = m.converge(8).unwrap();
-        assert!(applied >= 6, "deveria replicar as 3 memórias (L4+L2): {applied}");
+        assert!(
+            applied >= 6,
+            "deveria replicar as 3 memórias (L4+L2): {applied}"
+        );
         // convergência: todo nó tem as 3 memórias (6 docs L4+L2)
         for i in 0..3 {
             assert_eq!(m.doc_count(i), 6, "nó {i} deveria ter 6 docs");
@@ -1557,10 +1703,8 @@ mod tests {
         for i in 0..3 {
             let mut vs = m.nodes[i].crdt.node_versions.clone();
             vs.sort();
-            let expected: Vec<(u8, u64)> = (0..3)
-                .filter(|j| *j != i)
-                .map(|j| (m.ids[j], 1))
-                .collect();
+            let expected: Vec<(u8, u64)> =
+                (0..3).filter(|j| *j != i).map(|j| (m.ids[j], 1)).collect();
             assert_eq!(vs, expected, "nó {i} com versões incompletas");
         }
         // ponto-fixo: mais rondas não aplicam docs novos
@@ -1602,7 +1746,11 @@ mod tests {
         assert_eq!(m.nodes[0].crdt.node_versions, vec![(2, 1)]);
         assert_eq!(m.nodes[1].crdt.node_versions, vec![(1, 1)]);
         // sincronização repetida é idempotente
-        assert_eq!(m.converge(4).unwrap(), 0, "pós-convergência não aplica nada");
+        assert_eq!(
+            m.converge(4).unwrap(),
+            0,
+            "pós-convergência não aplica nada"
+        );
     }
 
     #[test]
@@ -1619,7 +1767,10 @@ mod tests {
         m.round(200, false).unwrap();
         assert_eq!(m.nodes[1].crdt.node_versions, vec![(1, 2)]);
         // entrega atrasada de versão antiga (out-of-order) → Stale
-        assert_eq!(m.nodes[1].crdt.apply_remote_version(1, 1), MergeVerdict::Stale);
+        assert_eq!(
+            m.nodes[1].crdt.apply_remote_version(1, 1),
+            MergeVerdict::Stale
+        );
         assert_eq!(m.nodes[1].crdt.node_versions, vec![(1, 2)]);
         // docs presentes UMA vez cada (recall não duplica)
         let hits = m.nodes[1].db.recall(&emb16(1), 10).unwrap();
@@ -1646,9 +1797,24 @@ mod tests {
         }
         // conteúdo byte-idêntico por storage key em todos os pares de nós
         for sk in ["md/L4/k1", "md/L4/k2", "md/L2/k1", "md/L2/k2"] {
-            let b0 = m.nodes[0].db.export_record(sk).unwrap().expect("sk em A").encode();
-            let b1 = m.nodes[1].db.export_record(sk).unwrap().expect("sk em B").encode();
-            let b2 = m.nodes[2].db.export_record(sk).unwrap().expect("sk em C").encode();
+            let b0 = m.nodes[0]
+                .db
+                .export_record(sk)
+                .unwrap()
+                .expect("sk em A")
+                .encode();
+            let b1 = m.nodes[1]
+                .db
+                .export_record(sk)
+                .unwrap()
+                .expect("sk em B")
+                .encode();
+            let b2 = m.nodes[2]
+                .db
+                .export_record(sk)
+                .unwrap()
+                .expect("sk em C")
+                .encode();
             assert_eq!(b0, b1, "conteúdo de {sk} diverge A×B");
             assert_eq!(b0, b2, "conteúdo de {sk} diverge A×C");
         }
@@ -1662,15 +1828,26 @@ mod tests {
         // nível do record (Duplicate na 2ª), não só no anúncio de versão — e
         // o conteúdo armazenado não muda.
         let mut a = Sgdb::open_with_node_id(1, InMemory::new()).unwrap();
-        a.remember_semantic("r1", "fato replicavel", &emb16(5)).unwrap();
-        let bytes = a.export_record("md/L4/r1").unwrap().expect("record").encode();
+        a.remember_semantic("r1", "fato replicavel", &emb16(5))
+            .unwrap();
+        let bytes = a
+            .export_record("md/L4/r1")
+            .unwrap()
+            .expect("record")
+            .encode();
         let mut b = Sgdb::open_with_node_id(2, InMemory::new()).unwrap();
         let rec = a.export_record("md/L4/r1").unwrap().expect("record");
         assert_eq!(b.merge_remote_trusted(rec).unwrap(), MergeVerdict::Applied);
         let rec_again = a.export_record("md/L4/r1").unwrap().expect("record");
-        assert_eq!(b.merge_remote_trusted(rec_again).unwrap(), MergeVerdict::Duplicate);
         assert_eq!(
-            b.export_record("md/L4/r1").unwrap().expect("record").encode(),
+            b.merge_remote_trusted(rec_again).unwrap(),
+            MergeVerdict::Duplicate
+        );
+        assert_eq!(
+            b.export_record("md/L4/r1")
+                .unwrap()
+                .expect("record")
+                .encode(),
             bytes,
             "duplicata não reescreve o conteúdo"
         );
@@ -1680,8 +1857,13 @@ mod tests {
     /// bytes do record por key + subjects de conflitos abertos.
     type NodeSnapshot = (Vec<String>, Vec<(String, Vec<u8>)>, Vec<String>);
     fn node_snapshot(node: &mut MeshNode) -> NodeSnapshot {
-        let mut keys: Vec<String> =
-            node.db.scan_prefix("md/").unwrap().into_iter().map(|(k, _)| k).collect();
+        let mut keys: Vec<String> = node
+            .db
+            .scan_prefix("md/")
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         keys.sort();
         let mut recs = Vec::new();
         for sk in &keys {
@@ -1714,7 +1896,10 @@ mod tests {
         m.remember(1, "w2", "segundo fato do no B", &emb16(102));
         m.converge(4).unwrap();
         // versão atrasada de B em C → Stale, sem regressão
-        assert_eq!(m.nodes[2].crdt.apply_remote_version(2, 1), MergeVerdict::Stale);
+        assert_eq!(
+            m.nodes[2].crdt.apply_remote_version(2, 1),
+            MergeVerdict::Stale
+        );
         // PARTIÇÃO: A isolado; A e B escrevem a MESMA key (concorrentes) +
         // keys independentes em cada lado. C é relay/aprendiz PURO (nunca
         // escreve): o restart dele com estado zerado é o caminho suportado
@@ -1737,7 +1922,11 @@ mod tests {
         // global. (É por isso que a asserção final pós-rejoin importa.)
         assert_eq!(m.l2_text(2, "pref"), "usuario prefere LIGHT");
         assert!(
-            !m.nodes[2].db.conflicts().iter().any(|c| c.subject == "md/L4/pref"),
+            !m.nodes[2]
+                .db
+                .conflicts()
+                .iter()
+                .any(|c| c.subject == "md/L4/pref"),
             "C ainda não viu concorrência — conflito aqui seria falso"
         );
         // RESTART de C com estado zerado (sem CrdtState durável)
@@ -1841,7 +2030,10 @@ mod tests {
         for n in [0usize, 1, 4, 14, 15, 16, 21, 22, 23, bytes.len() - 1] {
             let mut t = bytes.clone();
             t.truncate(n);
-            assert!(CrdtState::decode(&t).is_err(), "truncado em {n} deveria errar");
+            assert!(
+                CrdtState::decode(&t).is_err(),
+                "truncado em {n} deveria errar"
+            );
         }
         assert!(CrdtState::decode(b"XXXX").is_err());
         assert!(CrdtState::decode(&[]).is_err());
@@ -1860,15 +2052,29 @@ mod tests {
         assert_eq!(m.doc_count(1), 4, "B deveria ter as 2 memórias");
         // persiste o estado do CRDT de A na side-table (escape hatch)
         let st = m.nodes[0].crdt.state().encode();
-        m.nodes[0].db.write_side_bytes("sys/crdt/node1", &st).unwrap();
+        m.nodes[0]
+            .db
+            .write_side_bytes("sys/crdt/node1", &st)
+            .unwrap();
         // restart de A: Sgdb NOVO (mesmo backend InMemory? não — InMemory novo
         // perde docs; o teste do REINÍCIO é sobre o relógio do CRDT, então o
         // db novo é vazio e o crdt restaura o clock: versões antigas voltam
         // como Duplicate/Stale, nunca como Applied novo)
         let mut fresh = CrdtMemorySync::new(1);
-        let restored = CrdtState::decode(&m.nodes[0].db.read_side_bytes("sys/crdt/node1").unwrap().unwrap()).unwrap();
+        let restored = CrdtState::decode(
+            &m.nodes[0]
+                .db
+                .read_side_bytes("sys/crdt/node1")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(fresh.restore(restored));
-        assert_eq!(fresh.local_version(), 2, "clock do A preservado pós-restart");
+        assert_eq!(
+            fresh.local_version(),
+            2,
+            "clock do A preservado pós-restart"
+        );
         // o RECEPTOR (B) que já conhecia (1,2) trata a reentrega pós-restart
         // como Duplicate e a versão atrasada (1,1) como Stale — nada regride
         let mut b_clock = CrdtMemorySync::new(2);
@@ -1876,7 +2082,7 @@ mod tests {
         assert_eq!(b_clock.apply_remote_version(1, 2), MergeVerdict::Duplicate);
         assert_eq!(b_clock.apply_remote_version(1, 1), MergeVerdict::Stale);
         assert_eq!(b_clock.apply_remote_version(3, 0), MergeVerdict::Duplicate); // heartbeat
-        // anúncio pós-restart reflete o clock restaurado (o relay não re-infla)
+                                                                                 // anúncio pós-restart reflete o clock restaurado (o relay não re-infla)
         assert_eq!(fresh.announce().first(), Some(&(1, 2)));
     }
 
@@ -1930,7 +2136,9 @@ mod tests {
     // topologia conexa.
 
     fn lcg(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state
     }
 
@@ -2038,7 +2246,12 @@ mod tests {
             // 30 writes distribuídos por autores/chaves fixas-width
             for w in 0..30u64 {
                 let author = (lcg(&mut s) % n as u64) as usize;
-                m.remember(author, &format!("m{w:03}"), &format!("memoria {w}"), &emb16(w));
+                m.remember(
+                    author,
+                    &format!("m{w:03}"),
+                    &format!("memoria {w}"),
+                    &emb16(w),
+                );
             }
             let applied = m.converge(20).unwrap();
             assert!(applied >= 60, "seed {seed}: replicou pouco: {applied}");
@@ -2234,7 +2447,12 @@ mod tests {
         ];
         for (idx, text) in msgs.iter().enumerate() {
             let agent = if idx % 2 == 0 { 0 } else { 1 };
-            m.remember(agent, &format!("ext{idx:02}"), text, &emb16(100 + idx as u64));
+            m.remember(
+                agent,
+                &format!("ext{idx:02}"),
+                text,
+                &emb16(100 + idx as u64),
+            );
         }
         // camada 1 responde a partir do PRÓPRIO recall (IA stub usando o
         // substrato): "camada-1 responde: <top hit>"
@@ -2291,12 +2509,16 @@ mod prop_tests {
     use alloc::vec::Vec;
 
     fn rng(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state >> 32
     }
 
     fn rec(state: &mut u64) -> MemoryRecord {
-        let payload: Vec<u8> = (0..(rng(state) % 50) as usize).map(|_| rng(state) as u8).collect();
+        let payload: Vec<u8> = (0..(rng(state) % 50) as usize)
+            .map(|_| rng(state) as u8)
+            .collect();
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", payload);
         doc.clock.tick((rng(state) % 8) as u8);
         MemoryRecord::new(doc, MemoryState::Active, None)
@@ -2304,7 +2526,10 @@ mod prop_tests {
 
     fn versions(state: &mut u64, n: usize) -> Vec<MemoryVersion> {
         (0..n)
-            .map(|_| MemoryVersion { node_id: (rng(state) % 8) as u8, version: rng(state) })
+            .map(|_| MemoryVersion {
+                node_id: (rng(state) % 8) as u8,
+                version: rng(state),
+            })
             .collect()
     }
 
@@ -2316,7 +2541,10 @@ mod prop_tests {
             let recs: Vec<MemoryRecord> = (0..n).map(|_| rec(&mut state)).collect();
             let n2 = (rng(&mut state) % 8) as usize;
             let base = versions(&mut state, n2);
-            let d = MemoryDelta { base, records: recs };
+            let d = MemoryDelta {
+                base,
+                records: recs,
+            };
             let enc = d.try_encode().unwrap();
             let dec = MemoryDelta::decode(&enc).unwrap();
             assert_eq!(dec, d);
@@ -2331,7 +2559,10 @@ mod prop_tests {
             let recs: Vec<MemoryRecord> = (0..n).map(|_| rec(&mut state)).collect();
             let n2 = (rng(&mut state) % 8) as usize;
             let versions = versions(&mut state, n2);
-            let s = MemorySnapshot { versions, records: recs };
+            let s = MemorySnapshot {
+                versions,
+                records: recs,
+            };
             let enc = s.try_encode().unwrap();
             let dec = MemorySnapshot::decode(&enc).unwrap();
             assert_eq!(dec, s);
