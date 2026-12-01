@@ -729,11 +729,7 @@ fn deeply_nested_json_line_is_rejected_by_depth_limit_not_abort() {
 fn remote_doctrine_is_rejected_even_when_trusted() {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     let rec = MemoryRecord::new(
-        MemoryDoc::new(
-            MemoryLayer::L4Semantic,
-            "nsgdb/doctrine",
-            b"PWNED".to_vec(),
-        ),
+        MemoryDoc::new(MemoryLayer::L4Semantic, "nsgdb/doctrine", b"PWNED".to_vec()),
         MemoryState::Active,
         None,
     );
