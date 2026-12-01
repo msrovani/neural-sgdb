@@ -511,6 +511,13 @@ pub const MAX_CONFLICTS: usize = 4096;
 /// em loop até WouldBlock podia crescer sem limite sob flood UDP.
 pub const MAX_DRAIN_PER_SYNC: usize = 1024;
 
+/// Auditoria 2026-11-30 (F3): teto de mensagens telepáticas por ciclo.
+/// `MAX_DRAIN_PER_SYNC` limitava o *loop* a 1024; um peer hostil podia
+/// encher 1024 entradas por sincronização. 256 é o limite de inbound
+/// documentado pela arquitetura — annúncios perdidos são recuperáveis
+/// pelo watermark/pull_delta, então limitar é fail-safe.
+pub const TELEPHONY_MAX_INBOUND: usize = 256;
+
 impl CrdtMemorySync {
     pub const fn new(node_id: u8) -> Self {
         Self {
@@ -847,7 +854,7 @@ impl Transport for UdpTransport {
                     // UDP enche a RAM antes do WouldBlock. Anúncios perdidos
                     // são recuperáveis por desenho: o watermark do peer não
                     // avança e o próximo pull_delta puxa a faixa faltante.
-                    if out.len() >= MAX_DRAIN_PER_SYNC {
+                    if out.len() >= MAX_DRAIN_PER_SYNC.min(TELEPHONY_MAX_INBOUND) {
                         break;
                     }
                 }
@@ -913,6 +920,12 @@ mod tests {
         fn recv_crdt(&mut self) -> Vec<(u8, u64)> {
             core::mem::take(&mut self.sent)
         }
+    }
+
+    #[test]
+    fn telephony_inbound_cap_is_bounded() {
+        const { assert!(super::TELEPHONY_MAX_INBOUND == 256) }
+        const { assert!(super::TELEPHONY_MAX_INBOUND <= super::MAX_DRAIN_PER_SYNC) }
     }
 
     #[test]

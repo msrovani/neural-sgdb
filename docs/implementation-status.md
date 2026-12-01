@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-11-30, v1.7.7 — Onda 3 de `docs/AUDIT-1.7.1.md` + auditoria tríade portada + campanha adversarial).** Capability matrix vs the shipped
+> **Current snapshot (2026-11-30, v1.7.8 — Onda 3 de `docs/AUDIT-1.7.1.md` + auditoria tríade portada + campanha adversarial).** Capability matrix vs the shipped
 > codebase. For the public contract see [`docs/api.md`](api.md); for architecture
 > narrative see [`docs/architecture/README.md`](architecture/README.md).
 > v1.4.3 = DX release (P0.1 semantic-on with a real embedder; P0.3 structured
@@ -41,8 +41,8 @@
 | Clippy / doc gates | `-D warnings` | green |
 | Benchmark público (v1.5.7) | IMPLEMENTED | `examples/longmemeval.rs` + `scripts/bench-longmemeval.sh`: LongMemEval-S, 500 perguntas, hit@5 **0.956** component / **0.950** pipeline (lexical), sha256 pinado |
 | Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/hot/bare-metal/clippy/surface/docs = **10** gates) |
-| Formatação | `cargo fmt --all -- --check` | gate no CI e no `release-gate.sh` (árvore formatada no commit isolado da 1.7.7-pós-pull) |
-| Campanha adversarial | `cargo test --test adversarial` | **13** testes (12 default + 1 `p2p`); entra na matriz desde 1.7.7-pós-pull |
+| Formatação | `cargo fmt --all -- --check` | gate no CI e no `release-gate.sh` (árvore formatada no commit isolado da 1.7.8-pós-pull) |
+| Campanha adversarial | `cargo test --test adversarial` | **13** testes (12 default + 1 `p2p`); entra na matriz desde 1.7.8-pós-pull |
 
 ## Capability matrix
 
@@ -190,7 +190,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.7.7**.
+MCP contract corrente = **1.7.8**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -243,7 +243,7 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.7.7) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.7.8) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |

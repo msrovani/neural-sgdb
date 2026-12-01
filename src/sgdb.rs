@@ -7706,6 +7706,17 @@ fn sanitize_remote_record(
     trust: crate::trust::Trust,
 ) -> Result<(), SgdbError> {
     use crate::trust::Trust;
+    // Auditoria 2026-11-30 (B-10): doutrina é âncora local de comportamento.
+    // Um peer remoto nunca pode reescrevê-la, mesmo com assinatura válida.
+    if rec.doc.key == crate::doctrine::DOCTRINE_KEY
+        || rec
+            .doc
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.scope == crate::doctrine::DOCTRINE_SCOPE)
+    {
+        return Err(SgdbError::Invalid("remote nsgdb/doctrine rejected"));
+    }
     validate_written(&rec.doc.key)?;
     if rec.doc.payload.len() > crate::limits::MAX_VLEN {
         return Err(SgdbError::Invalid("remote payload above MAX_VLEN"));

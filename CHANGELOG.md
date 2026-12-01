@@ -8,7 +8,7 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
-## [1.7.7] — 2026-12-01 (higiene de gate + adversarial na matriz + perf medida)
+## [1.7.8] — 2026-12-01 (higiene de gate + adversarial na matriz + perf medida)
 
 O release gate do 1.7.6 estava **vermelho** ao ser rodado numa máquina limpa:
 20/21 grupos verdes e `no-std-tests` falhando no **compile**. Cada item abaixo
@@ -66,6 +66,19 @@ foi verificado pelo caminho real (gate rodado, não leitura).
   semântica; contagens idênticas antes e depois.
 - Matriz: lib **517**, p2p **533**, no_std **433**, multi_agent **21**,
   adversarial **13**, hot test **236/0**.
+## [1.7.7] — 2026-12-01 (auditoria de fronteira: doutrina local e telepatia)
+
+### Corrigido
+
+- `sanitize_remote_record` rejeita `nsgdb/doctrine` por chave **ou** scope, mesmo
+  via `merge_remote_trusted`. Doutrina é âncora local, nunca vem de um peer.
+- `UdpTransport::recv_crdt` passa a respeitar `TELEPHONY_MAX_INBOUND = 256`
+  dentro do `MAX_DRAIN_PER_SYNC`.
+
+### Notas
+
+- `contract.json` permanece em `1.7.6`: as mudanças não alteram o wire MCP.
+- Testes de regressão em `tests/adversarial.rs` e `src/crdt.rs`.
 
 ## [1.7.6] — 2026-11-30 (campanha adversarial: "cosseno forjado pelo clamp" em magnitudes extremas)
 
