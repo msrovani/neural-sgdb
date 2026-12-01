@@ -4,7 +4,11 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased] — pós-pull 1.7.6: higiene de gate (2026-11-30)
+## [Unreleased]
+
+Nada em arvore.
+
+## [1.7.7] — 2026-12-01 (higiene de gate + adversarial na matriz + perf medida)
 
 O release gate do 1.7.6 estava **vermelho** ao ser rodado numa máquina limpa:
 20/21 grupos verdes e `no-std-tests` falhando no **compile**. Cada item abaixo
