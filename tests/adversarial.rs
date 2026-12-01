@@ -547,3 +547,29 @@ fn aggressive_gc_never_touches_active_memories() {
     assert_eq!(vivos, 20, "GC comeu memória ativa: {report:?}");
     assert!(db.validate().is_empty());
 }
+
+/// Auditoria 2026-11-30 (B-10): `merge_remote_trusted` aceitava
+/// `md/L4/nsgdb/doctrine` de um peer e sobrescrevia a doutrina local.
+/// Doutrina é âncora de comportamento — nunca vem de fora.
+#[test]
+fn remote_doctrine_is_rejected_even_when_trusted() {
+    let mut db = Sgdb::open(InMemory::new()).unwrap();
+    let rec = MemoryRecord::new(
+        MemoryDoc::new(
+            MemoryLayer::L4Semantic,
+            "nsgdb/doctrine",
+            b"PWNED".to_vec(),
+        ),
+        MemoryState::Active,
+        None,
+    );
+    let verdict = db.merge_remote_trusted(rec);
+    assert!(
+        matches!(&verdict, Err(SgdbError::Invalid(msg)) if msg.contains("doctrine")),
+        "remote doctrine aceito: {verdict:?}"
+    );
+    assert!(db
+        .get(MemoryLayer::L4Semantic, "nsgdb/doctrine")
+        .unwrap()
+        .is_none());
+}
