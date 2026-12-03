@@ -52,10 +52,7 @@ fn db() -> (Sgdb, Map) {
 }
 
 fn reopen(map: &Map) -> Sgdb {
-    Sgdb::open(TapStorage {
-        map: map.clone(),
-    })
-    .unwrap()
+    Sgdb::open(TapStorage { map: map.clone() }).unwrap()
 }
 
 fn seed(db: &mut Sgdb) {
@@ -66,7 +63,11 @@ fn seed(db: &mut Sgdb) {
 
 /// O head publicado (16 bytes: seq + hash do ultimo elo).
 fn head(map: &Map) -> Option<(u64, u64)> {
-    let b = map.lock().unwrap().get(b"sys/audit/head".as_slice()).cloned()?;
+    let b = map
+        .lock()
+        .unwrap()
+        .get(b"sys/audit/head".as_slice())
+        .cloned()?;
     if b.len() != 16 {
         return None;
     }
@@ -131,6 +132,9 @@ fn chain_without_head_marker_still_verifies() {
     let mut db = reopen(&map);
     let r = db.audit_verify().unwrap();
     assert!(r.chain_intact, "{r:?}");
-    assert!(!r.tail_truncated, "sem marca: nao observavel, nao 'falso positivo'");
+    assert!(
+        !r.tail_truncated,
+        "sem marca: nao observavel, nao 'falso positivo'"
+    );
     assert_eq!(r.entries, 1);
 }

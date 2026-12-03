@@ -54,7 +54,8 @@ pub fn estimate_era_migration(docs: usize, text_bytes: usize) -> EraEstimate {
         docs_to_reembed: docs,
         text_bytes,
         db_side_ns,
-        formula: "db = N*(1.1us read + 72us rewrite + 12.9us rebuild) = N*86us; model cost external",
+        formula:
+            "db = N*(1.1us read + 72us rewrite + 12.9us rebuild) = N*86us; model cost external",
     }
 }
 
@@ -178,9 +179,13 @@ mod tests {
         };
         let lines = era_report_lines(&r);
         assert!(lines.iter().any(|l| l.starts_with("verdict: mixed_dims")));
-        assert!(lines.iter().any(|l| l.contains("docs_per_dim: [256dim=40000, 384dim=8231]")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("docs_per_dim: [256dim=40000, 384dim=8231]")));
         assert!(lines.iter().any(|l| l.starts_with("plan:")));
         assert!(lines.iter().any(|l| l.contains("estimated db-side:")));
-        assert!(lines.iter().any(|l| l.contains("model-side cost is EXTERNAL")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("model-side cost is EXTERNAL")));
     }
 }

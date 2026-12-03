@@ -67,7 +67,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Auto-checks (determinístico, sem LLM)
     assert!(report.chain_intact, "audit chain quebrou");
-    assert!(report.digest_matches_last, "digest diverge logo após checkpoint");
+    assert!(
+        report.digest_matches_last,
+        "digest diverge logo após checkpoint"
+    );
     println!("[scheduler] 5/5 checks PASS — memória governada, IAs podem trabalhar");
 
     Ok(())

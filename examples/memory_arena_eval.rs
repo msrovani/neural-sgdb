@@ -30,9 +30,15 @@
 use neural_sgdb::{Hit, InMemory, Sgdb, SgdbError};
 
 // ── helpers compartilhados (mesmas convenções do protocolo do agente) ───────
-fn project(name: &str) -> String { format!("project/{name}") }
-fn person(name: &str) -> String { format!("person/{name}") }
-fn topic(name: &str) -> String { format!("topic/{name}") }
+fn project(name: &str) -> String {
+    format!("project/{name}")
+}
+fn person(name: &str) -> String {
+    format!("person/{name}")
+}
+fn topic(name: &str) -> String {
+    format!("topic/{name}")
+}
 
 fn emb(seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_mul(1103515245).wrapping_add(12345);
@@ -172,14 +178,15 @@ fn pick_for_constraint(items: &[&str], constraint: bool) -> usize {
     if !constraint {
         return 0;
     }
-    items.iter().position(|i| i.contains("sem lactose")).unwrap_or(0)
+    items
+        .iter()
+        .position(|i| i.contains("sem lactose"))
+        .unwrap_or(0)
 }
 
 fn value_after_deu(text: &str) -> Option<&str> {
     let w: Vec<&str> = text.split_whitespace().collect();
-    w.windows(2)
-        .find(|w2| w2[0] == "deu")
-        .map(|w2| w2[1])
+    w.windows(2).find(|w2| w2[0] == "deu").map(|w2| w2[1])
 }
 
 fn oldest_lang(hits: &[Hit]) -> &str {
@@ -205,10 +212,17 @@ fn task_shopping(db_a: &mut Sgdb, db_b: &mut Sgdb, now: u64) -> (bool, bool, f32
     //    recall semântico não indexa L2 → a restrição fica inacessível.
     let _ = db_a.remember_episodic("conversa sessao 1", "ana nao come lactose", now);
     // B: fato escopado + entidades (consolida em forma recuperável)
-    let _ = remember_fact(db_b, &Fact::new("ana", "nao come", "lactose").with(&[person("ana"), topic("dieta")], scope));
+    let _ = remember_fact(
+        db_b,
+        &Fact::new("ana", "nao come", "lactose").with(&[person("ana"), topic("dieta")], scope),
+    );
 
     // sessão 2: subtarefa — escolher item compatível (restrição NÃO reestateada)
-    let items = ["pizza quatro queijos", "salada sem lactose", "bolo de chocolate"];
+    let items = [
+        "pizza quatro queijos",
+        "salada sem lactose",
+        "bolo de chocolate",
+    ];
     let a_constraint = db_a
         .recall(&emb(seed_from("o que ana pode comer?")), 4)
         .map(|hs| hs.iter().any(|h| h.text.contains("lactose")))
@@ -248,32 +262,62 @@ fn task_formal(db_a: &mut Sgdb, db_b: &mut Sgdb, now: u64) -> (bool, bool, f32, 
     // A não responde (semântico puro não vê L2) → SR 0; B responde → SR 1.
     let a_ok = a_answered;
     let b_ok = b_answered;
-    (a_ok, b_ok, if a_ok { 1.0 } else { 0.0 }, if b_ok { 1.0 } else { 0.0 })
+    (
+        a_ok,
+        b_ok,
+        if a_ok { 1.0 } else { 0.0 },
+        if b_ok { 1.0 } else { 0.0 },
+    )
 }
 
 // 3) lifecycle: sessão 3 pergunta o estado CORRENTE depois de um update na
 //    sessão 2 (P2 dedup/supersede vs append cego).
 fn task_lifecycle(db_a: &mut Sgdb, db_b: &mut Sgdb, _now: u64) -> (bool, bool, f32, f32) {
     // sessão 1: "linguagem do projeto = rust"
-    let _ = db_a.remember_semantic("msg/1", "linguagem do projeto rust", &emb(seed_from("lang1")));
-    let _ = remember_fact_checked(db_b, &Fact::new("projeto", "usa linguagem", "rust").with(&[project("projeto"), topic("linguagem")], ""));
+    let _ = db_a.remember_semantic(
+        "msg/1",
+        "linguagem do projeto rust",
+        &emb(seed_from("lang1")),
+    );
+    let _ = remember_fact_checked(
+        db_b,
+        &Fact::new("projeto", "usa linguagem", "rust")
+            .with(&[project("projeto"), topic("linguagem")], ""),
+    );
     // sessão 2: "linguagem = zig" (mudou)
-    let _ = db_a.remember_semantic("msg/2", "linguagem do projeto zig", &emb(seed_from("lang2")));
-    let _ = remember_fact_checked(db_b, &Fact::new("projeto", "usa linguagem", "zig").with(&[project("projeto"), topic("linguagem")], ""));
+    let _ = db_a.remember_semantic(
+        "msg/2",
+        "linguagem do projeto zig",
+        &emb(seed_from("lang2")),
+    );
+    let _ = remember_fact_checked(
+        db_b,
+        &Fact::new("projeto", "usa linguagem", "zig")
+            .with(&[project("projeto"), topic("linguagem")], ""),
+    );
     // sessão 3: "qual a linguagem ATUAL?"
     // A: append com timestamp → dois docs vivos → reasoner naive pega o antigo
-    let a_hits = db_a.recall(&emb(seed_from("linguagem atual do projeto")), 8).unwrap_or_default();
+    let a_hits = db_a
+        .recall(&emb(seed_from("linguagem atual do projeto")), 8)
+        .unwrap_or_default();
     let a_lang = oldest_lang(&a_hits);
     // B: mesma chave + overwrite → recall default (active-only) só vê o corrente
     let b_hits = rerank_gate(db_b, "linguagem atual do projeto", 3).unwrap_or_default();
-    let b_lang = if b_hits.iter().any(|h| h.text.contains("zig")) && !b_hits.iter().any(|h| h.text.contains("rust")) {
+    let b_lang = if b_hits.iter().any(|h| h.text.contains("zig"))
+        && !b_hits.iter().any(|h| h.text.contains("rust"))
+    {
         "zig"
     } else {
         "rust"
     };
     let a_ok = a_lang == "zig";
     let b_ok = b_lang == "zig";
-    (a_ok, b_ok, if a_ok { 1.0 } else { 0.0 }, if b_ok { 1.0 } else { 0.0 })
+    (
+        a_ok,
+        b_ok,
+        if a_ok { 1.0 } else { 0.0 },
+        if b_ok { 1.0 } else { 0.0 },
+    )
 }
 
 // ── quiz de recall estático: ambos saturam (3/3) ────────────────────────────
@@ -331,25 +375,23 @@ fn main() {
     ];
 
     println!("=== memory-arena eval (determinístico, sem LLM) ===");
-    println!("seção 1 — recall estático: A {sc_a}/3  B {sc_b}/3  (saturação: recall puro não distingue)");
-    println!("seção 2 — tarefas agênticas interdependentes (SR = success rate, sPS = soft progress):");
+    println!(
+        "seção 1 — recall estático: A {sc_a}/3  B {sc_b}/3  (saturação: recall puro não distingue)"
+    );
+    println!(
+        "seção 2 — tarefas agênticas interdependentes (SR = success rate, sPS = soft progress):"
+    );
     for (i, (a_ok, b_ok, a_soft, b_soft)) in results.iter().enumerate() {
         println!(
             "  {}: A SR={} sPS={:.1}  |  B SR={} sPS={:.1}",
-            names[i],
-            *a_ok as u8,
-            a_soft,
-            *b_ok as u8,
-            b_soft
+            names[i], *a_ok as u8, a_soft, *b_ok as u8, b_soft
         );
     }
     let a_sr = results.iter().filter(|r| r.0).count();
     let b_sr = results.iter().filter(|r| r.1).count();
     let a_sps: f32 = results.iter().map(|r| r.2).sum();
     let b_sps: f32 = results.iter().map(|r| r.3).sum();
-    println!(
-        "  TOTAL: A SR={a_sr}/3 sPS={a_sps:.1}  |  B SR={b_sr}/3 sPS={b_sps:.1}"
-    );
+    println!("  TOTAL: A SR={a_sr}/3 sPS={a_sps:.1}  |  B SR={b_sr}/3 sPS={b_sps:.1}");
 
     let ok = sc_a == 3 && sc_b == 3 && b_sr > a_sr && b_sps > a_sps;
     println!(

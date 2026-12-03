@@ -6,9 +6,7 @@
 //! deslocavam — a meta ficava ilegivel de forma permanente, e o doc ja tinha
 //! sido escrito. Aqui o `put` inteiro falha e o banco continua limpo.
 
-use neural_sgdb::{
-    InMemory, MemoryDoc, MemoryLayer, MemoryMeta, ScopeDims, Sgdb, SgdbError,
-};
+use neural_sgdb::{InMemory, MemoryDoc, MemoryLayer, MemoryMeta, ScopeDims, Sgdb, SgdbError};
 
 fn meta_with_scope(scope: String) -> MemoryMeta {
     MemoryMeta {

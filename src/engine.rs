@@ -13,10 +13,9 @@ use crate::bq::BqFlatIndex;
 use crate::lexical::LexicalIndex;
 use crate::memory_doc::{
     generate_memory_id, MemoryDoc, MemoryDocView, MemoryLayer, MemoryMeta, MemoryRecord,
-    MemoryState, RelationKind, VectorClock,
-    ResolutionRecord,
+    MemoryState, RelationKind, ResolutionRecord, VectorClock,
 };
-use crate::storage::{ScanResult, Storage, SgdbError};
+use crate::storage::{ScanResult, SgdbError, Storage};
 
 /// Contador monotônico de handles internos (ART / BQ ids).
 ///
@@ -132,12 +131,16 @@ fn decode_deltomb(b: &[u8]) -> Option<(u64, String, String)> {
     off += 8;
     let ml = u16::from_le_bytes([b[off], b[off + 1]]) as usize;
     off += 2;
-    if off + ml + 2 > b.len() { return None; }
+    if off + ml + 2 > b.len() {
+        return None;
+    }
     let mid = core::str::from_utf8(&b[off..off + ml]).ok()?.to_string();
     off += ml;
     let vl = u16::from_le_bytes([b[off], b[off + 1]]) as usize;
     off += 2;
-    if off + vl > b.len() { return None; }
+    if off + vl > b.len() {
+        return None;
+    }
     let vid = core::str::from_utf8(&b[off..off + vl]).ok()?.to_string();
     Some((tick, mid, vid))
 }
@@ -645,7 +648,8 @@ impl AiosDatabaseEngine {
                     let tick = doc.clock.counter_of(self.node_id);
                     let reason = alloc::format!(
                         "overwrite of {sk}: version {} supersedes {}",
-                        new_meta.version_id, prior.version_id
+                        new_meta.version_id,
+                        prior.version_id
                     );
                     let rec = crate::memory_doc::ResolutionRecord::new(
                         tick,
@@ -857,7 +861,6 @@ impl AiosDatabaseEngine {
         Ok(())
     }
 
-
     /// Cria um ResolutionRecord se houver conhecimento concomitante para a mesma key.
     ///\n
     /// Phase 4: Quando um novo doc é gravado em uma key que já existe, um
@@ -874,7 +877,7 @@ impl AiosDatabaseEngine {
     /// Backward compatible: se o host não suportar ResolutionRecord, ele pode
     /// ignorar sys/resolution/; os tombstones sys/deltomb/ continuam funcionando.
     #[allow(dead_code)]
-fn create_resolution_record_if_concurrent(
+    fn create_resolution_record_if_concurrent(
         &mut self,
         doc: &MemoryDoc,
         _tick_local: bool,
@@ -887,15 +890,20 @@ fn create_resolution_record_if_concurrent(
                 let existing_meta = self.read_meta(&sk);
                 let our_tick = doc.clock.counter_of(self.node_id);
                 let existing_meta_clone = existing_meta.clone();
-                let our_memory_id = existing_meta.map(|m| m.memory_id.clone()).unwrap_or_default();
-                let our_version_id = existing_meta_clone.map(|m| m.version_id.clone()).unwrap_or_default();
+                let our_memory_id = existing_meta
+                    .map(|m| m.memory_id.clone())
+                    .unwrap_or_default();
+                let our_version_id = existing_meta_clone
+                    .map(|m| m.version_id.clone())
+                    .unwrap_or_default();
 
                 // Se ainda não há um ResolutionRecord para esta key, criar um
                 let resolution_sk = format!("sys/resolution/{}", our_memory_id);
-                let existing_resolution: Option<ResolutionRecord> = match self.storage.get(resolution_sk.as_bytes()) {
-                    Ok(Some(b)) => ResolutionRecord::decode(&b).ok(),
-                    _ => None,
-                };
+                let existing_resolution: Option<ResolutionRecord> =
+                    match self.storage.get(resolution_sk.as_bytes()) {
+                        Ok(Some(b)) => ResolutionRecord::decode(&b).ok(),
+                        _ => None,
+                    };
 
                 // Se ainda não há um ResolutionRecord, crie um
                 if existing_resolution.is_none() {
@@ -1051,10 +1059,7 @@ fn create_resolution_record_if_concurrent(
     /// causal, base de `Sgdb::lineage`. Derivado de `sys/version/` (escrito
     /// no persist_meta, reconstruído no rebuild). `None` = versão não
     /// indexada (ex: antepassado cujo índice não sobreviveu a rebuild).
-    pub fn version_record(
-        &mut self,
-        vid: &str,
-    ) -> Result<Option<(String, MemoryMeta)>, SgdbError> {
+    pub fn version_record(&mut self, vid: &str) -> Result<Option<(String, MemoryMeta)>, SgdbError> {
         match self.storage.get(&version_key(vid))? {
             Some(b) => Ok(decode_version_entry(&b)),
             None => Ok(None),
@@ -1280,10 +1285,8 @@ fn create_resolution_record_if_concurrent(
         // do proprio mapa e o decode acontece sem clonar todos os docs. O
         // storage sai por `mem::replace` so durante a varredura porque o
         // closure precisa de `&mut self` para indexar; InMemory e placeholder.
-        let mut storage = core::mem::replace(
-            &mut self.storage,
-            Box::new(crate::storage::InMemory::new()),
-        );
+        let mut storage =
+            core::mem::replace(&mut self.storage, Box::new(crate::storage::InMemory::new()));
         let scan = storage.scan_prefix_visit(b"md/", &mut |sk_bytes, bytes| {
             let sk = String::from_utf8_lossy(sk_bytes).into_owned();
             if self.ram_l0l1.contains_key(&sk) {
@@ -1318,15 +1321,31 @@ fn create_resolution_record_if_concurrent(
         // `recovery_skipped_bytes`/`recovery_after_gap` — observabilidade
         // honesta, decisão do host).
         let mut orphans_removed = 0usize;
+        let mut orphans_failed = 0usize;
         for (mk, bytes) in meta_keys {
             let sk_meta = String::from_utf8_lossy(&mk[9..]).into_owned();
             if !md_keys.contains(&sk_meta) {
-                let _ = self.storage.delete(&meta_key(&sk_meta));
-                let _ = self.storage.delete(&state_key(&sk_meta));
-                let _ = self.storage.delete(&validity_key(&sk_meta));
-                let _ = self.storage.delete(&ttl_key(&sk_meta));
-                let _ = self.storage.delete(&event_key(&sk_meta));
-                orphans_removed += 1;
+                // v1.7.6-fix: `let _ =` em cada delete contava a órfã como
+                // "sanitizada" mesmo quando o storage recusava — log que mente
+                // sobre o estado (a órfã volta no próximo open). Agora o
+                // contador separa removida de falha.
+                let mut failed = false;
+                for key in [
+                    meta_key(&sk_meta),
+                    state_key(&sk_meta),
+                    validity_key(&sk_meta),
+                    ttl_key(&sk_meta),
+                    event_key(&sk_meta),
+                ] {
+                    if self.storage.delete(&key).is_err() {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    orphans_failed += 1;
+                } else {
+                    orphans_removed += 1;
+                }
                 continue; // não alimenta índices derivados
             }
             if let Ok(m) = MemoryMeta::decode(&bytes) {
@@ -1352,6 +1371,11 @@ fn create_resolution_record_if_concurrent(
         if orphans_removed > 0 {
             crate::sgdb_log!(
                 "rebuild: {orphans_removed} side-table(s) órfã(s) sanitizada(s) (recovery gap-aware perdeu o doc; meta sobreviveu)"
+            );
+        }
+        if orphans_failed > 0 {
+            crate::sgdb_log!(
+                "rebuild: {orphans_failed} side-table(s) órfã(s) NAO removida(s) (delete recusado; voltam no proximo open)"
             );
         }
         // relações L6 (v0.8): side-table → índice ART forward+reverse
@@ -1759,9 +1783,7 @@ fn create_resolution_record_if_concurrent(
     /// payload, e payload reinterpretado sem bitvec) e reusa as mesmas funções
     /// de leitura: se o critério de acumulação fosse reescrito aqui, a
     /// comparação divergiria por construção e o check seria inútil.
-    pub fn recompute_corpus_sums(
-        &mut self,
-    ) -> Result<BTreeMap<usize, (Vec<f64>, u64)>, SgdbError> {
+    pub fn recompute_corpus_sums(&mut self) -> Result<BTreeMap<usize, (Vec<f64>, u64)>, SgdbError> {
         let mut acc: BTreeMap<usize, (Vec<f64>, u64)> = BTreeMap::new();
         let rows = self.storage.scan_prefix(b"md/")?;
         for (_k, bytes) in rows {
@@ -2231,7 +2253,9 @@ fn create_resolution_record_if_concurrent(
         let rows = self.storage.scan_prefix(b"sys/deltomb/")?;
         let mut out = Vec::new();
         for (k, v) in rows {
-            let Some((tick, mid, vid)) = decode_deltomb(&v) else { continue };
+            let Some((tick, mid, vid)) = decode_deltomb(&v) else {
+                continue;
+            };
             if tick <= since {
                 continue;
             }
@@ -2276,10 +2300,7 @@ fn create_resolution_record_if_concurrent(
 
     /// Topo da cadeia de resolução de uma memória (`None` = DB pré-1.7.1 ou
     /// memória sem resolução); o feed usa para popular `latest_tick`.
-    pub fn resolution_latest_tick(
-        &mut self,
-        memory_id: &str,
-    ) -> Result<Option<u64>, SgdbError> {
+    pub fn resolution_latest_tick(&mut self, memory_id: &str) -> Result<Option<u64>, SgdbError> {
         let mut k = Vec::with_capacity(16 + memory_id.len());
         k.extend_from_slice(b"sys/restick_last/");
         k.extend_from_slice(memory_id.as_bytes());
@@ -2394,19 +2415,16 @@ fn create_resolution_record_if_concurrent(
 
     /// Persiste `a --kind--> b` (idempotente: re-associate sobrescreve).
     /// Rejeita chaves com `#` (separador reservado do wire) e kinds inválidos.
-    pub fn associate(
-        &mut self,
-        a: &str,
-        rel: RelationKind,
-        b: &str,
-    ) -> Result<(), SgdbError> {
+    pub fn associate(&mut self, a: &str, rel: RelationKind, b: &str) -> Result<(), SgdbError> {
         // 11→1: valida `a`/`b` como escrita (mesma regra de `validate_written`)
         for k in [a, b] {
             if k.is_empty() || k.len() > 4096 {
                 return Err(SgdbError::Invalid("relation key length"));
             }
             if k.contains('#') || k.contains('\0') {
-                return Err(SgdbError::Invalid("relation key contains reserved '#' or NUL"));
+                return Err(SgdbError::Invalid(
+                    "relation key contains reserved '#' or NUL",
+                ));
             }
             if k.split('/').any(|p| p == "." || p == "..") {
                 return Err(SgdbError::Invalid("relation key contains . or .."));
@@ -2687,8 +2705,13 @@ fn create_resolution_record_if_concurrent(
     ) -> Result<Option<(u64, u64)>, SgdbError> {
         match self.storage.get(&validity_key(sk))? {
             Some(bytes) if bytes.len() == 16 => Ok(Some((
-                u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
-                u64::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]]),
+                u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]),
+                u64::from_le_bytes([
+                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                    bytes[15],
+                ]),
             ))),
             Some(_) => Err(SgdbError::Corrupt),
             None => Ok(None),
@@ -2711,9 +2734,9 @@ fn create_resolution_record_if_concurrent(
     /// Invalida em `now` (preserva o `from` original, seta `until = now`).
     pub fn invalidate(&mut self, sk: &str, now: u64) -> Result<(), SgdbError> {
         let from = match self.storage.get(&validity_key(sk)) {
-            Ok(Some(b)) if b.len() == 16 => u64::from_le_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ]),
+            Ok(Some(b)) if b.len() == 16 => {
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
             _ => 0,
         };
         self.set_validity(sk, from, now)
@@ -2996,22 +3019,27 @@ fn meta_for_import(doc: &MemoryDoc) -> MemoryMeta {
         parent_ids: Vec::new(),
         clock_overflow: doc.clock.overflow.clone(),
         last_reinforced: 0,
-        scope: doc.meta.as_ref().map(|m| m.scope.clone()).unwrap_or_default(),
+        scope: doc
+            .meta
+            .as_ref()
+            .map(|m| m.scope.clone())
+            .unwrap_or_default(),
         entities: doc
             .meta
             .as_ref()
             .map(|m| m.entities.clone())
             .unwrap_or_default(),
-        content_type: doc
-            .meta
-            .as_ref()
-            .and_then(|m| m.content_type.clone()),
+        content_type: doc.meta.as_ref().and_then(|m| m.content_type.clone()),
         scope_dims: doc
             .meta
             .as_ref()
             .map(|m| m.scope_dims.clone())
             .unwrap_or_default(),
-        model_id: doc.meta.as_ref().map(|m| m.model_id.clone()).unwrap_or_default(),
+        model_id: doc
+            .meta
+            .as_ref()
+            .map(|m| m.model_id.clone())
+            .unwrap_or_default(),
         authority: doc.meta.as_ref().map(|m| m.authority).unwrap_or(0),
     }
 }
@@ -3070,7 +3098,9 @@ mod tests {
     /// sozinho nao pega: ele conta vivos, nao entries).
     #[test]
     fn mount_rejects_lying_bq_live() {
-        use crate::idx_snapshot::{idx2_join, idx2_part_key, idx2_split, Idx2Header, IndexSnapshot};
+        use crate::idx_snapshot::{
+            idx2_join, idx2_part_key, idx2_split, Idx2Header, IndexSnapshot,
+        };
         let mut e = AiosDatabaseEngine::new(1, Box::new(crate::storage::InMemory::new()));
         let key = "md/L4/live/001";
         let v = [1.0f32, 0.0, 0.0, 0.0];

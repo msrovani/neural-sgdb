@@ -125,7 +125,9 @@ fn main() {
     for (key, class, idx) in &keys {
         let expected = fixture[*idx].2;
         if *class != expected {
-            fails.push(format!("fixture incoerente em {key}: {class:?} != {expected:?}"));
+            fails.push(format!(
+                "fixture incoerente em {key}: {class:?} != {expected:?}"
+            ));
             continue;
         }
         if let Some(item) = page.items.iter().find(|it| &it.key == key) {
@@ -135,7 +137,10 @@ fn main() {
         }
     }
     let accuracy = correct as f64 / marks_per_session as f64;
-    println!("  acerto de classe vs fixture: {correct}/{marks_per_session} ({:.0}%)", accuracy * 100.0);
+    println!(
+        "  acerto de classe vs fixture: {correct}/{marks_per_session} ({:.0}%)",
+        accuracy * 100.0
+    );
     if correct < 4 {
         fails.push(format!("acerto de classe abaixo da rubrica: {correct}/5"));
     }
@@ -196,7 +201,9 @@ fn main() {
     }
 
     if fails.is_empty() {
-        println!("RESULTADO: PASS — foco em 1 chamada, ack fecha, TTL deriva estado, recall intocado");
+        println!(
+            "RESULTADO: PASS — foco em 1 chamada, ack fecha, TTL deriva estado, recall intocado"
+        );
     } else {
         println!("RESULTADO: FAIL");
         for f in &fails {

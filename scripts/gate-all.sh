@@ -35,6 +35,7 @@ LIB_T=0;  LIB_F=0
 P2P_T=0;  P2P_F=0
 NOSTD_T=0; NOSTD_F=0
 MA_T=0;   MA_F=0
+ADV_T=0;  ADV_F=0
 HOT_T=0;  HOT_F=0
 BARE=failed; CLIPPY=failed; SURFACE=failed; DOCSV=failed
 
@@ -106,6 +107,11 @@ run_suite no_std      "$LOGS/no_std.log"      cargo test --no-default-features -
 NOSTD_T=$G_T; NOSTD_F=$G_F
 run_suite multi_agent "$LOGS/multi_agent.log" cargo test --test multi_agent
 MA_T=$G_T;    MA_F=$G_F
+# Campanha adversarial (1.7.5): so' rodava de carona em `cargo test --features p2p`;
+# sem chave propria na matriz o drift de contagem (teste sumindo/ignorado) era
+# invisivel. `file-storage` esta' no default, entao conta 12 aqui.
+run_suite adversarial "$LOGS/adversarial.log" cargo test --test adversarial
+ADV_T=$G_T;   ADV_F=$G_F
 run_hot "$LOGS/hot_test.log"
 
 if cargo check --no-default-features --target x86_64-unknown-none >"$LOGS/bare_metal.log" 2>&1; then
@@ -145,6 +151,7 @@ cat >"$TMP_MATRIX" <<EOF
     "p2p": { "command": "cargo test --features p2p --lib", "total": $P2P_T, "failed": $P2P_F },
     "no_std": { "command": "cargo test --no-default-features --lib", "total": $NOSTD_T, "failed": $NOSTD_F },
     "multi_agent": { "command": "cargo test --test multi_agent", "total": $MA_T, "failed": $MA_F },
+    "adversarial": { "command": "cargo test --test adversarial", "total": $ADV_T, "failed": $ADV_F },
     "hot_test": { "command": "cargo run --example mcp_client", "total": $HOT_T, "failed": $HOT_F },
     "bare_metal": { "command": "cargo check --no-default-features --target x86_64-unknown-none", "result": "$BARE" },
     "clippy": { "command": "cargo clippy --all-targets --all-features -- -D warnings", "result": "$CLIPPY" },
@@ -154,9 +161,9 @@ cat >"$TMP_MATRIX" <<EOF
 }
 EOF
 
-# A matriz tem de ser um documento COMPLETO: nove gates, nada de arquivo vazio
+# A matriz tem de ser um documento COMPLETO: dez gates, nada de arquivo vazio
 # (o bug do "check OK" comparando dois vazios). Se faltar chave, o gate falhou.
-if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 9 ]; then
+if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 10 ]; then
   echo "gate-all: matriz incompleta em $TMP_MATRIX — abortando"
   exit 1
 fi
@@ -171,7 +178,7 @@ if [ "$MODE" = "check" ]; then
     echo "gate-all: $OUT ausente ou vazio — rode 'bash scripts/gate-all.sh' e commite a matriz"
     exit 1
   fi
-  if ! diff -u "$OUT" "$TMP_MATRIX" >"$LOGS/matrix.diff" 2>&1; then
+  if ! diff -u --strip-trailing-cr "$OUT" "$TMP_MATRIX" >"$LOGS/matrix.diff" 2>&1; then
     echo "gate-all: STALE — a matriz gravada divergiu da medicao atual"
     sed 's/^/      /' "$LOGS/matrix.diff" | head -30
     echo "      rode: bash scripts/gate-all.sh  (e commite $OUT)"

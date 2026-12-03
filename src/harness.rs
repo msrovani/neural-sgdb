@@ -7,9 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::memory_doc::{MemoryState, ScopeDims, ScopeFilter};
-use crate::sgdb::{
-    ConsolidateConfig, RememberOptions, RememberOutcome, Sgdb,
-};
+use crate::sgdb::{ConsolidateConfig, RememberOptions, RememberOutcome, Sgdb};
 use crate::storage::SgdbError;
 
 /// Canonical MOM entity for first-class anti-patterns (ADR-0010).
@@ -49,7 +47,6 @@ pub struct CommitRunPlan<'a> {
     /// Dims applied to new writes when the plan does not override per-fact.
     pub write_dims: Option<ScopeDims>,
 }
-
 
 /// Auditável resultado de [`Sgdb::commit_run`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -204,14 +201,8 @@ impl Sgdb {
         }
 
         if plan.archive_remaining_episodic || plan.ttl_episodic_ms.is_some() {
-            let ttl_abs = plan
-                .ttl_episodic_ms
-                .map(|ms| plan.now.saturating_add(ms));
-            let dep = self.deprecate_run(
-                filter,
-                plan.archive_remaining_episodic,
-                ttl_abs,
-            )?;
+            let ttl_abs = plan.ttl_episodic_ms.map(|ms| plan.now.saturating_add(ms));
+            let dep = self.deprecate_run(filter, plan.archive_remaining_episodic, ttl_abs)?;
             report.archived = dep.archived;
             report.ttl_set = dep.ttl_set;
         }
@@ -297,7 +288,9 @@ impl Sgdb {
         let mut report = PromoteRunReport::default();
         for sk in source {
             // bk = key crua do base (sem md/L{N}/); bsk = storage key completa.
-            let Some(bk) = base_key_of(&sk, run) else { continue };
+            let Some(bk) = base_key_of(&sk, run) else {
+                continue;
+            };
             let layer = sk
                 .strip_prefix("md/")
                 .and_then(|r| r.split_once('/'))
@@ -318,7 +311,7 @@ impl Sgdb {
                     }
                     match strategy {
                         MergeStrategy::Fail => {
-                        return Err(SgdbError::Invalid(
+                            return Err(SgdbError::Invalid(
                             "promote_run conflict: base and run texts differ (strategy=fail; resolve manually or use ours/theirs)",
                         ));
                         }
@@ -414,8 +407,8 @@ impl Sgdb {
             content_type: fact.content_type,
             scope_dims: write_dims.cloned(),
             model_id: None,
-        index_key: false,
-    };
+            index_key: false,
+        };
         match fact.embedding {
             Some(emb) => self.remember_semantic_with(fact.key, fact.text, emb, opts),
             None => self.remember_text_with(fact.key, fact.text, opts),
@@ -498,9 +491,7 @@ mod tests {
             hits.iter().any(|h| h.text.contains("f32::sqrt")),
             "anti-pattern recuperável via mom/anti-pattern"
         );
-        let pos = db
-            .recall_entities_dims(&["mom/fact"], 5, &filter)
-            .unwrap();
+        let pos = db.recall_entities_dims(&["mom/fact"], 5, &filter).unwrap();
         assert!(pos.iter().any(|h| h.text.contains("sqrt_f32")));
     }
 
@@ -536,10 +527,7 @@ mod tests {
         assert_eq!(db.get_state(&ku).unwrap(), MemoryState::Archived);
         assert_eq!(db.get_state(&ka).unwrap(), MemoryState::Archived);
         // fato novo permanece Active
-        assert_eq!(
-            db.get_state(&r.written[0]).unwrap(),
-            MemoryState::Active
-        );
+        assert_eq!(db.get_state(&r.written[0]).unwrap(), MemoryState::Active);
     }
 
     #[test]
@@ -560,9 +548,7 @@ mod tests {
             run: "task-3".into(),
             ..ScopeDims::new()
         };
-        let (ku, _) = db
-            .remember_episodic_scoped("q", "a", 50, &dims)
-            .unwrap();
+        let (ku, _) = db.remember_episodic_scoped("q", "a", 50, &dims).unwrap();
         let r = db
             .deprecate_run(&run_filter("task-3"), false, Some(999))
             .unwrap();
@@ -664,15 +650,11 @@ mod tests {
             run: "iso-b".into(),
             ..ScopeDims::new()
         };
-        let (au, _) = db
-            .remember_episodic_scoped("qa", "ra", 10, &da)
-            .unwrap();
+        let (au, _) = db.remember_episodic_scoped("qa", "ra", 10, &da).unwrap();
         let (bu, _) = db
             .remember_episodic_scoped("qb", "rb", 20, &dims_b)
             .unwrap();
-        let r = db
-            .deprecate_run(&run_filter("iso-a"), true, None)
-            .unwrap();
+        let r = db.deprecate_run(&run_filter("iso-a"), true, None).unwrap();
         assert_eq!(r.archived, 2);
         assert_eq!(db.get_state(&au).unwrap(), MemoryState::Archived);
         assert_eq!(
@@ -693,9 +675,7 @@ mod tests {
             run: "idem".into(),
             ..ScopeDims::new()
         };
-        let _ = db
-            .remember_episodic_scoped("q", "a", 1, &dims)
-            .unwrap();
+        let _ = db.remember_episodic_scoped("q", "a", 1, &dims).unwrap();
         let r1 = db.deprecate_run(&run_filter("idem"), true, None).unwrap();
         assert_eq!(r1.archived, 2);
         let r2 = db.deprecate_run(&run_filter("idem"), true, None).unwrap();
@@ -709,9 +689,7 @@ mod tests {
             run: "ttl-1".into(),
             ..ScopeDims::new()
         };
-        let (ku, _) = db
-            .remember_episodic_scoped("ep", "ody", 5, &dims)
-            .unwrap();
+        let (ku, _) = db.remember_episodic_scoped("ep", "ody", 5, &dims).unwrap();
         let bad = [CommitFact {
             key: "",
             text: "x",
@@ -767,9 +745,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let _ = db
-            .remember_episodic_scoped("noise", "n", 7, &dims)
-            .unwrap();
+        let _ = db.remember_episodic_scoped("noise", "n", 7, &dims).unwrap();
         let r = db
             .commit_run(
                 &run_filter("comp"),
@@ -781,10 +757,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.archived, 2, "só o par /ts/u+/ts/a");
-        assert_eq!(
-            db.get_state(&out.storage_key).unwrap(),
-            MemoryState::Active
-        );
+        assert_eq!(db.get_state(&out.storage_key).unwrap(), MemoryState::Active);
         assert_eq!(
             db.get_state(&out.companion_key).unwrap(),
             MemoryState::Active,
@@ -817,7 +790,10 @@ mod tests {
             )
             .unwrap();
         let ents = db.entities_of(&r.written[0]).unwrap();
-        let count = ents.iter().filter(|e| e.as_str() == MOM_ANTI_PATTERN).count();
+        let count = ents
+            .iter()
+            .filter(|e| e.as_str() == MOM_ANTI_PATTERN)
+            .count();
         assert_eq!(count, 1, "entities={ents:?}");
     }
 
@@ -1009,9 +985,7 @@ mod tests {
         let _ = write_run_fact(&mut db, "r-outro", "k2", "fato de outro run");
         // Episódico /ts/ do run — ruído do sandbox, nunca promovido.
         let dims = BASE_DIMS("r-5");
-        let (ep, _) = db
-            .remember_episodic_scoped("q", "a", 10, &dims)
-            .unwrap();
+        let (ep, _) = db.remember_episodic_scoped("q", "a", 10, &dims).unwrap();
         let r = db
             .promote_run(&run_filter("r-5"), &BASE_DIMS("r-5"), MergeStrategy::Fail)
             .unwrap();
@@ -1022,7 +996,11 @@ mod tests {
         assert_eq!(db.scope_dims_of(&ep).unwrap().run, "r-5");
         // Guardas.
         assert!(matches!(
-            db.promote_run(&ScopeFilter::global(), &BASE_DIMS("r-5"), MergeStrategy::Fail),
+            db.promote_run(
+                &ScopeFilter::global(),
+                &BASE_DIMS("r-5"),
+                MergeStrategy::Fail
+            ),
             Err(SgdbError::Invalid(_))
         ));
         assert!(matches!(

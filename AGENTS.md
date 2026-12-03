@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **524 / 540 / 439** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **525 / 541 / 440** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,66 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Pós-pull 1.7.6 — higiene de gate (2026-11-30)
+
+Rodei o `release-gate.sh` do 1.7.6 numa máquina limpa: **20/21 grupos
+verdes**, `no-std-tests` vermelho no COMPILE (`tests/adversarial.rs` importa
+`FileStorage`/`TickvFile` sem gate → `cargo test --no-default-features` nem
+compila o alvo). Correções, cada uma verificada pelo caminho real:
+
+- `tests/adversarial.rs` agora é `#![cfg(feature = "file-storage")]`.
+- `adversarial` entrou na matriz (`gate-all.sh` mede **10** gates,
+  `adversarial: 13/0`) e como grupo próprio do `release-gate.sh`. Antes só
+  rodava de carona em `cargo test --features p2p`, sem contagem pinada.
+- Teste novo `deeply_nested_json_line_is_rejected_by_depth_limit_not_abort`:
+  10k níveis de array (20 KB << `MCP_MAX_LINE` 8 MiB) → `Err` do parser. O teto
+  de linha NÃO protege profundidade; quem protege é o limite de recursão do
+  `serde_json` (128). Ligar `unbounded_depth`/`disable_recursion_limit` vira
+  stack overflow no teste.
+- `cargo fmt --check` agora é gate (CI + release gate); a árvore precisava de
+  um commit isolado de formatação (1165 hunks em 70 arquivos) e ele existe —
+  contagens idênticas antes/depois.
+- `let _ =` em caminhos de produção: `FileStorage::open` só limpa `index_dirty`
+  em sucesso (falha logada; o drop tenta de novo), PID do lock do DB e
+  sanitizador de side-tables órfãs não engolem mais erro (`orphans_failed`).
+- **Perf medida (C2.2)**: `LexicalIndex::search` coletava `matched_terms` para
+  TODO doc do pool (~10k `Vec` por query) e ordenava tudo. Agora os termos saem
+  só dos k devolvidos + top-k por `select_nth_unstable_by`. `bench_hotpaths`
+  (`BENCH_N=10000`, k=10): **25,2 → 13,8 ms/query (1,8×)**, ranking idêntico
+  (`top_k_selection_matches_full_sort_with_ties`). Gargalo restante: `key.clone()`
+  + `BTreeMap` por posting (interning de doc-id é o próximo passo).
+
+## Merge com o remote NA MESMA release (2026-12-03 — auditoria tríade × Codebuff)
+
+O remote pousou a própria **1.7.8** em paralelo (sessão Codebuff: higiene de
+gate + adversarial na matriz + perf do lexical + rustfmt integral como gate),
+enquanto a sessão local fechava a auditoria tríade (V-1..V-6). O `b5ba004`
+dellES já continha o `c54b228` MEU — as histórias não divergem de verdade; o
+que fica fora do remote são só os commits novos locais. Lições:
+
+- **`docs-version-gate.sh` deriva `previous` da 2ª heading de versão do
+  CHANGELOG** — duas seções `[1.7.8]` no CHANGELOG fazem o gate derivar
+  `previous=1.7.8` e acusar TODO "1.7.8" em doc vivo como stale. **Uma seção
+  por release é pré-requisito**: no merge, funda os dois H2 (o conteúdo de
+  ambos vira subsection de um único heading) antes de rodar o gate.
+- **Trabalho paralelo independente repete fix**: as DUAS sessões
+  implementaram o `const { assert! }` do clippy 1.100 em `crdt.rs` e o gate
+  no_std de `tests/adversarial.rs` — o merge conflita no MESMO lugar e a
+  resolução escolhe a versão estritamente melhor (a deles: ambos os asserts
+  em const-block).
+- **rustfmt integral como gate no remote muda a estratégia de merge**: rebase
+  conflitaria no crate INTEIRO; merge conflita só onde os dois tocaram as
+  mesmas linhas. Resolva a SEMÂNTICA (meu scratch/no pool na indentação
+  deles) e rode `cargo fmt` depois — indentação é cosmética, o `fmt --check`
+  normaliza.
+- **Mojibake era display, não arquivo**: o console/Read exibiam `�?` no
+  CHANGELOG do remote, mas o byte dump mostrou em-dash E2 80 94 limpo. Dump
+  de bytes antes de declarar mojibake.
+- **O hot test provou o seu desenho**: a matriz de gates NUNCA regenerada
+  pelo release 1.7.7 anterior (crate 1.7.7, pins do contrato em 1.7.6) fez o
+  hot test falhar na PRIMEIRA asserção (`serverInfo.version ==
+  CARGO_PKG_VERSION`) — gate-atual-falha-em-vez-de-passar funcionando.
 
 ## Release 1.7.2 — Onda 3 da auditoria: BM25 real, auditoria ancorada, ANN recusado (2026-11-28)
 

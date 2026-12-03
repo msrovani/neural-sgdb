@@ -67,19 +67,19 @@ macro_rules! sgdb_log {
     };
 }
 
-pub mod art;
+pub mod ann;
 pub mod arbitration;
+pub mod art;
 pub mod attention;
 pub mod audit;
 pub mod bq;
-pub mod ann;
 pub mod conflict;
 pub mod ctype;
 pub mod doctrine;
 pub mod embedder;
 pub mod era;
-pub mod harness;
 pub mod hamming_dispatch;
+pub mod harness;
 pub mod idx_snapshot;
 pub mod lexical;
 pub mod limits;
@@ -114,8 +114,11 @@ mod sgdb;
 #[cfg(test)]
 mod wire_fuzz;
 
-pub use art::ArtIndex;
 pub use ann::{HnswLite, IvfFlat};
+pub use art::ArtIndex;
+pub use attention::{
+    AttentionClass, AttentionCounts, AttentionItem, AttentionPage, AttentionRecord, AttentionState,
+};
 pub use audit::{
     audit_hash, audit_hasher, audit_key, audit_seq_from_key, set_audit_hasher, AuditEntry,
     AuditSnapshotItem, Hasher, AUDIT_OP_CHECKPOINT, AUDIT_OP_FORGET, AUDIT_OP_RESOLVE,
@@ -126,60 +129,50 @@ pub use bq::{
     BqFlatIndex, MihIndex,
 };
 pub use conflict::{generate_conflict_id, ConflictRecord, ConflictStatus};
-pub use attention::{
-    AttentionClass, AttentionCounts, AttentionItem, AttentionPage, AttentionRecord,
-    AttentionState,
+pub use ctype::{
+    detect_content_type, layer_label, path_label, stable_label, state_label, ContentType,
+    RecallPath,
 };
 pub use doctrine::{DOCTRINE, DOCTRINE_ENTITIES, DOCTRINE_KEY, DOCTRINE_SCOPE};
 pub use embedder::{demo_embed, DemoEmbedder, Embedder, DEMO_EMBED_DIM, DEMO_EMBED_NOTE};
 pub use era::{estimate_era_migration, EraEstimate, EraReport};
-pub use ctype::{
-    detect_content_type, layer_label, path_label, state_label, stable_label, ContentType,
-    RecallPath,
-};
 pub use hamming_dispatch::{
     cpu_caps, cpu_has_avx2, cpu_has_avx512, path_name as hamming_kernel_name,
     select_best_hamming_kernel, CpuCaps,
 };
+pub use harness::{
+    CommitFact, CommitRunPlan, CommitRunReport, CommitSupersede, DeprecateRunReport, MergeStrategy,
+    PromoteRunReport, MOM_ANTI_PATTERN,
+};
 pub use lexical::{tokenize_for_rerank, LexicalIndex};
-pub use negative::{negative_key, normalize_query, AbsenceEntry, NEGATIVE_PREFIX};
+pub use limits::{
+    DEFAULT_SCAN_PAGE_SIZE, MAX_EMBEDDING_DIM, MAX_KLEN, MAX_RAG_CONTEXT_BYTES, MAX_VLEN,
+};
 pub use memory_doc::{
     generate_memory_id, LineageEntry, MemoryDoc, MemoryDocView, MemoryLayer, MemoryMeta,
     MemoryRecord, MemoryState, RelationKind, ScopeDims, ScopeFilter, VectorClock,
 };
-pub use harness::{
-    CommitFact, CommitRunPlan, CommitRunReport, CommitSupersede, DeprecateRunReport,
-    MergeStrategy, MOM_ANTI_PATTERN, PromoteRunReport,
-};
+pub use negative::{negative_key, normalize_query, AbsenceEntry, NEGATIVE_PREFIX};
 pub use sgdb::{
     AdaptiveRecall, AuditReport, CandidateSignals, CausalHit, ChangeEntry, ChangePage,
-    CognitiveOps, ConditionalWrite,
-    ConsolidateConfig,
-    DecayConfig, ForgetOutcome, GcConfig, GcReport, HealthReport, Hit, HitProvenance,
-    HygieneReport,
-    LexicalAnchorReranker,
-    RecallLedger, RecallProbe, RecallWeights, RememberOptions, RememberOutcome, Reranker,
-    ResolveOutcome, RrfBreakdown, RrfContribution, RrfWeights, ScoreBreakdown, ScopeDimDescriptor,
-    ScopeDistribution, ScopeProbes, Sgdb,
-    ValidateIssue,
+    CognitiveOps, ConditionalWrite, ConsolidateConfig, DecayConfig, ForgetOutcome, GcConfig,
+    GcReport, HealthReport, Hit, HitProvenance, HygieneReport, LexicalAnchorReranker, RecallLedger,
+    RecallProbe, RecallWeights, RememberOptions, RememberOutcome, Reranker, ResolveOutcome,
+    RrfBreakdown, RrfContribution, RrfWeights, ScopeDimDescriptor, ScopeDistribution, ScopeProbes,
+    ScoreBreakdown, Sgdb, ValidateIssue,
 };
-pub use storage::{ErrorCode, InMemory, SnapshotStorage, Storage, SgdbError};
 pub use staleness::{StalenessConfig, StalenessHit, StalenessLevel, StalenessReason};
-pub use limits::{
-    DEFAULT_SCAN_PAGE_SIZE, MAX_EMBEDDING_DIM, MAX_KLEN, MAX_RAG_CONTEXT_BYTES, MAX_VLEN,
-};
-pub use tickv::{
-    encode_ckpt, encode_record, fnv1a64, scan_volume, CKPT_KEY, MAGIC, record_size,
-};
 #[cfg(feature = "file-storage")]
 pub use storage::FileStorage;
+pub use storage::{ErrorCode, InMemory, SgdbError, SnapshotStorage, Storage};
 #[cfg(feature = "file-storage")]
 pub use tickv::TickvFile;
+pub use tickv::{encode_ckpt, encode_record, fnv1a64, record_size, scan_volume, CKPT_KEY, MAGIC};
 // Core CRDT (política/veredicto) sempre disponível; UdpTransport/crdt_demo
 // (std) só com p2p.
-pub use crdt::{MergePolicy, MergeVerdict};
 #[cfg(feature = "p2p")]
 pub use crdt::{
     demo as crdt_demo, CrdtMemorySync, CrdtState, MemoryDelta, MemorySnapshot, MemoryVersion,
     SignedEnvelope, Transport, UdpTransport, DEFAULT_P2P_PORT,
 };
+pub use crdt::{MergePolicy, MergeVerdict};

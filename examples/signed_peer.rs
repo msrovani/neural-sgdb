@@ -43,12 +43,18 @@ fn main() {
     let auth = alice.signer.sign(&payload);
     let env = SignedEnvelope::new(alice.node_id, payload.clone(), auth);
     let wire = env.try_encode().unwrap();
-    println!("[1] Alice assina payload ({} B) -> SignedEnvelope ({:?})",
-        payload.len(), &wire[..wire.len().min(12)]);
+    println!(
+        "[1] Alice assina payload ({} B) -> SignedEnvelope ({:?})",
+        payload.len(),
+        &wire[..wire.len().min(12)]
+    );
 
     // 3) receptor decodifica e VERIFICA antes de tocar o storage
     let (dec, _) = SignedEnvelope::decode(&wire).unwrap();
-    assert!(alice.signer.verify(&dec.payload, &dec.auth), "assinatura valida");
+    assert!(
+        alice.signer.verify(&dec.payload, &dec.auth),
+        "assinatura valida"
+    );
     println!("[2] Bob decodifica e verifica a assinatura: OK");
 
     // 4) payload adulterado em transito -> verify falha -> rejeitado
@@ -68,14 +74,20 @@ fn main() {
         capabilities: vec![String::from("delta")],
     });
     assert!(ts.is_trusted(1, TrustLevel::Trusted));
-    assert!(!ts.is_trusted(9, TrustLevel::Trusted), "peer desconhecido rejeitado");
+    assert!(
+        !ts.is_trusted(9, TrustLevel::Trusted),
+        "peer desconhecido rejeitado"
+    );
     println!("[4] TrustStore: alice (node 1) confiavel; node 9 desconhecido -> rejeitado");
 
     // 6) CrdtMemorySync convive com o seam: o relogio de versoes nao sabe nem
     //    precisa saber de crypto — a assinatura vive no envelope/transporte
     let crdt = CrdtMemorySync::new(1);
     assert_eq!(crdt.node_id(), 1);
-    println!("[5] CRDT (node {}) intacto: crypto vive na fronteira, nao no core", crdt.node_id());
+    println!(
+        "[5] CRDT (node {}) intacto: crypto vive na fronteira, nao no core",
+        crdt.node_id()
+    );
 
     println!("\nFluxo de transporte assinado OK (seam ADR-0006).");
 }

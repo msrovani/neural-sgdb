@@ -11,7 +11,11 @@ const DROP: &str = "1790975709980000";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Sgdb::open(FileStorage::open(DB)?)?;
 
-    let keys: Vec<String> = db.scan_prefix("md/L3/mcp/")?.into_iter().map(|(k, _)| k).collect();
+    let keys: Vec<String> = db
+        .scan_prefix("md/L3/mcp/")?
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
     println!("keys sob md/L3/mcp/: {:?}", keys);
 
     let keep_key = format!("md/L3/mcp/{}", KEEP);

@@ -184,11 +184,7 @@ fn resolution_feed_paginates_with_since() {
     let mut db = Sgdb::open_with_node_id(1, backend.clone()).unwrap();
     // L4: cada overwrite da MESMA key com versão nova gera um ResolutionRecord.
     for round in 0..6u8 {
-        let mut doc = MemoryDoc::new(
-            MemoryLayer::L4Semantic,
-            "feed/res",
-            alloc_vec(round as f32),
-        );
+        let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "feed/res", alloc_vec(round as f32));
         doc.clock.set_counter(1, 10 + round as u64);
         db.put(doc).unwrap();
     }
@@ -217,7 +213,11 @@ fn resolution_feed_paginates_with_since() {
     }
     seen.sort_unstable();
     seen.dedup();
-    assert_eq!(seen.len(), 5, "todas as resoluções passaram pelo feed: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        5,
+        "todas as resoluções passaram pelo feed: {seen:?}"
+    );
 
     // `since` no topo: nada depois.
     let tail = db.changes_since_with(cursor, 10, true).unwrap();

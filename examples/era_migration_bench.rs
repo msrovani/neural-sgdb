@@ -112,8 +112,14 @@ fn width_lock_trap_demo() {
     locked.insert_f32(2, &v2); // idem — v1 e v2 agora têm o MESMO bitvec
     let top = locked.top_k_f32(&v2, 1);
     let (id, score) = top[0];
-    assert_eq!(id, 1, "BQ travado: query v2 → v1 com score {score} (v2 sumiu)");
-    assert_eq!(score, 0, "v2 é reportado como v1 com distância 0 — lixo silencioso");
+    assert_eq!(
+        id, 1,
+        "BQ travado: query v2 → v1 com score {score} (v2 sumiu)"
+    );
+    assert_eq!(
+        score, 0,
+        "v2 é reportado como v1 com distância 0 — lixo silencioso"
+    );
     println!(
         "width-lock trap  : BQ fresco top-1=doc2 (certo) vs BQ travado top-1=doc1 score=0 (v2 indistinguível de v1 — vetor truncado)"
     );
@@ -144,8 +150,11 @@ fn main() {
     }
     let t_write_old = t0.elapsed();
     assert_eq!(db.indexed_embedding_dims(), vec![256]);
-    println!("fase 0 — write era OLD : {t_write_old:?} total ({:?}/doc) indexed_dims={:?}",
-        t_write_old / N as u32, db.indexed_embedding_dims());
+    println!(
+        "fase 0 — write era OLD : {t_write_old:?} total ({:?}/doc) indexed_dims={:?}",
+        t_write_old / N as u32,
+        db.indexed_embedding_dims()
+    );
 
     // sanity: era antiga funciona semanticamente (query 256-dim → doc self)
     let k0 = 17usize;
@@ -155,9 +164,16 @@ fn main() {
         .unwrap();
     let old_emb0 = demo_embed(&String::from_utf8_lossy(&text0.payload));
     let hit = db.recall(&old_emb0, 1).unwrap().remove(0);
-    assert_eq!(hit.key, format!("md/L4/mem-{k0:06}"), "era OLD recall funciona");
+    assert_eq!(
+        hit.key,
+        format!("md/L4/mem-{k0:06}"),
+        "era OLD recall funciona"
+    );
     assert!(hit.dist < 0.05, "dist self era OLD = {}", hit.dist);
-    println!("  sanity era OLD: recall 256-dim → top-1 = self (dist {:.4})", hit.dist);
+    println!(
+        "  sanity era OLD: recall 256-dim → top-1 = self (dist {:.4})",
+        hit.dist
+    );
 
     // ── Fase 1 — scan da era antiga ──────────────────────────────────────
     let t0 = Instant::now();
@@ -214,7 +230,10 @@ fn main() {
     // O write-side era guard rejeita dim nova num corpus vivo (width-lock
     // truncaria em silêncio). A migração deliberada usa o put cru + rebuild.
     let guarded = db.remember_semantic(&format!("mem-{k0:06}"), &texts[0], &new_embs[0]);
-    assert!(matches!(guarded, Err(SgdbError::Invalid(_))), "guard rejeita dim nova: {guarded:?}");
+    assert!(
+        matches!(guarded, Err(SgdbError::Invalid(_))),
+        "guard rejeita dim nova: {guarded:?}"
+    );
     assert_eq!(
         db.indexed_embedding_dims(),
         vec![256],
@@ -236,7 +255,11 @@ fn main() {
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, id, payload);
         doc.bitvec = Some(quantize_f32(&new_embs[i]));
         db.put(doc).unwrap();
-        let tdoc = MemoryDoc::new(MemoryLayer::L2EpisodicShort, id, texts[i].as_bytes().to_vec());
+        let tdoc = MemoryDoc::new(
+            MemoryLayer::L2EpisodicShort,
+            id,
+            texts[i].as_bytes().to_vec(),
+        );
         db.put(tdoc).unwrap();
         t_rewrite.push(t0.elapsed());
     }
@@ -254,10 +277,17 @@ fn main() {
 
     // era_report (mid-state): detecção da era mista + custo estimado
     let rep_mid = db.era_report().unwrap();
-    assert_eq!(rep_mid.verdict, "mixed_dims", "era_report detecta a mistura de dims");
-    println!("era_report (mid-state): verdict={} — docs={} text={} bytes est. db-side={:.1} ms",
-        rep_mid.verdict, rep_mid.estimate.docs_to_reembed, rep_mid.text_bytes,
-        rep_mid.estimate.db_side_ns as f64 / 1e6);
+    assert_eq!(
+        rep_mid.verdict, "mixed_dims",
+        "era_report detecta a mistura de dims"
+    );
+    println!(
+        "era_report (mid-state): verdict={} — docs={} text={} bytes est. db-side={:.1} ms",
+        rep_mid.verdict,
+        rep_mid.estimate.docs_to_reembed,
+        rep_mid.text_bytes,
+        rep_mid.estimate.db_side_ns as f64 / 1e6
+    );
 
     let mid_after = db
         .get(MemoryLayer::L4Semantic, &format!("mem-{k0:06}"))
@@ -266,7 +296,10 @@ fn main() {
         .meta
         .unwrap()
         .memory_id;
-    assert_eq!(mid_after, mid_before, "overwrite preserva memory_id (identidade estável)");
+    assert_eq!(
+        mid_after, mid_before,
+        "overwrite preserva memory_id (identidade estável)"
+    );
     println!("  identidade preservada no overwrite: memory_id estável (chave mem-{k0:06})");
 
     // ── Fase 5 — reset do BQ (width novo) via rebuild ────────────────────
@@ -274,7 +307,11 @@ fn main() {
     let n = db.rebuild_indices().unwrap();
     let t_rebuild = t0.elapsed();
     assert_eq!(n, N + N, "rebuild reindexa L4 (embeddings) + L2 (textos)");
-    assert_eq!(db.indexed_embedding_dims(), vec![384], "BQ agora na largura da era nova");
+    assert_eq!(
+        db.indexed_embedding_dims(),
+        vec![384],
+        "BQ agora na largura da era nova"
+    );
     println!(
         "fase 5 — rebuild BQ    : {t_rebuild:?} ({n} docs reindexados) indexed_dims={:?}",
         db.indexed_embedding_dims()
@@ -282,9 +319,15 @@ fn main() {
 
     // era_report (pós-rebuild): corpus íntegro numa era só + custo estimado
     let rep = db.era_report().unwrap();
-    assert_eq!(rep.verdict, "ok", "após o rebuild o corpus volta a ser uma era única");
+    assert_eq!(
+        rep.verdict, "ok",
+        "após o rebuild o corpus volta a ser uma era única"
+    );
     assert_eq!(rep.docs_per_dim, vec![(384, 2000)]);
-    assert!((rep.companion_coverage - 1.0).abs() < 1e-9, "100%% de texto preservado");
+    assert!(
+        (rep.companion_coverage - 1.0).abs() < 1e-9,
+        "100%% de texto preservado"
+    );
     println!(
         "era_report (final): verdict={} docs_per_dim={:?} coverage={:.3} est. db-side={:.1} ms (N={} docs) — a LLM multiplica pelo custo do modelo externo",
         rep.verdict, rep.docs_per_dim, rep.companion_coverage,
@@ -305,7 +348,10 @@ fn main() {
         }
     }
     println!("ressurreição: recall 384-dim top-1 = self em {hits_ok}/40 docs (dist ≈ 0)");
-    assert_eq!(hits_ok, 40, "todo doc da era antiga recupera semântica real");
+    assert_eq!(
+        hits_ok, 40,
+        "todo doc da era antiga recupera semântica real"
+    );
 
     // ── Era antiga orfanada (contrato P4 / guard S1, agora LOUD) ─────────
     let err = db.recall(&old_emb0, 1).unwrap_err();
@@ -313,15 +359,21 @@ fn main() {
         matches!(err, SgdbError::Invalid(_)),
         "query 256-dim após migração → erro alto (S1), não lixo silencioso"
     );
-    println!("era OLD orfanada: query 256-dim → SgdbError::Invalid (guard S1 — nunca lixo silencioso)");
+    println!(
+        "era OLD orfanada: query 256-dim → SgdbError::Invalid (guard S1 — nunca lixo silencioso)"
+    );
 
     // ── Rede embedding-free: o passado continua acessível ────────────────
-    let lex = db.recall_lexical(&format!("memoria antiga numero {k0}"), 1).unwrap();
+    let lex = db
+        .recall_lexical(&format!("memoria antiga numero {k0}"), 1)
+        .unwrap();
     assert!(
         lex.iter().any(|h| h.key == format!("md/L4/mem-{k0:06}") || h.key == format!("md/L2/mem-{k0:06}")),
         "recall_lexical ainda encontra a era antiga"
     );
-    println!("rede embedding-free: recall_lexical encontra a memória da era antiga (texto preservado)");
+    println!(
+        "rede embedding-free: recall_lexical encontra a memória da era antiga (texto preservado)"
+    );
 
     assert!(db.validate().is_empty(), "validate limpo após a migração");
     println!("validate: limpo após a migração");

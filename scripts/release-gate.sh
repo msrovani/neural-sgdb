@@ -70,12 +70,17 @@ command -v "$PY" >/dev/null 2>&1 || PY=python
 echo "== neural-sgdb release gate =="
 run "docs-version"  bash scripts/docs-version-gate.sh
 run "mcp-surface"   bash scripts/gen-mcp-surface.sh check
+run "fmt"           cargo fmt --all -- --check
 run "clippy"        cargo clippy --all-targets --all-features -- -D warnings
 run "lib"           cargo test --lib
 run "lib-serial"    cargo test --lib -- --test-threads=1
 run "p2p"           cargo test --features p2p
 run "no-std-tests"  cargo test --no-default-features
 run "integration"   cargo test --test multi_agent
+# Campanha adversarial (1.7.5): nao tinha grupo proprio (so' rodava dentro de
+# `cargo test --features p2p`, sem contagem pinada). Gate que nao conta o teste
+# nao ve o teste sumir.
+run "adversarial"   cargo test --test adversarial
 # AUD-W3-05: consistencia apos QUEDA (nao so' Err) — validate pos-reboot.
 run "fault-injection" cargo test --test fault_injection
 # AUD-W3-03: truncamento de cauda/ancora da audit chain.

@@ -197,8 +197,8 @@ impl AttentionRecord {
         if len > MAX_REASON || data.len() != HEADER + len {
             return Err("bad attention reason length");
         }
-        let reason = core::str::from_utf8(&data[HEADER..])
-            .map_err(|_| "attention reason is not utf-8")?;
+        let reason =
+            core::str::from_utf8(&data[HEADER..]).map_err(|_| "attention reason is not utf-8")?;
         Ok(Self {
             class,
             set_tick,
@@ -262,7 +262,12 @@ mod tests {
     fn decode_rejects_corruption() {
         let rec = AttentionRecord::new(AttentionClass::Watch, 1, 0, "x").unwrap();
         let good = rec.encode().unwrap();
-        for bad in [&b"XTN1"[..], &b"ATN2"[..], &good[..HEADER - 1], &good[..HEADER]] {
+        for bad in [
+            &b"XTN1"[..],
+            &b"ATN2"[..],
+            &good[..HEADER - 1],
+            &good[..HEADER],
+        ] {
             assert!(AttentionRecord::decode(bad).is_err());
         }
         let mut wrong_len = good.clone();

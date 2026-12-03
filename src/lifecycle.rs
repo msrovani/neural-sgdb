@@ -120,7 +120,8 @@ impl MemoryLifecycle {
             let Some(rec) = db.export_record(&sk)? else {
                 continue;
             };
-            let age = now.saturating_sub(rec.doc.meta.as_ref().map(|m| m.created_tick).unwrap_or(0));
+            let age =
+                now.saturating_sub(rec.doc.meta.as_ref().map(|m| m.created_tick).unwrap_or(0));
             if age < self.config.l1_commit_after_ticks {
                 continue;
             }
@@ -155,8 +156,13 @@ impl MemoryLifecycle {
             {
                 continue;
             }
-            let new_sk =
-                promote(db, &rec, &sk, MemoryLayer::L3EpisodicLong, MemoryState::Archived)?;
+            let new_sk = promote(
+                db,
+                &rec,
+                &sk,
+                MemoryLayer::L3EpisodicLong,
+                MemoryState::Archived,
+            )?;
             report.promoted.push(new_sk);
         }
 
@@ -183,8 +189,13 @@ impl MemoryLifecycle {
             {
                 continue;
             }
-            let new_sk =
-                promote(db, &rec, &sk, MemoryLayer::L4Semantic, MemoryState::Superseded)?;
+            let new_sk = promote(
+                db,
+                &rec,
+                &sk,
+                MemoryLayer::L4Semantic,
+                MemoryState::Superseded,
+            )?;
             report.semanticized.push(new_sk);
         }
 
@@ -221,11 +232,7 @@ impl MemoryLifecycle {
 
         // 5) Archive: Superseded envelhecido → Archived (nunca delete)
         if let Some(after) = self.config.archive_superseded_after_ticks {
-            let all: Vec<String> = db
-                .scan_prefix("md/")?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
+            let all: Vec<String> = db.scan_prefix("md/")?.into_iter().map(|(k, _)| k).collect();
             for sk in all {
                 if db.get_state(&sk)? != MemoryState::Superseded {
                     continue;
@@ -272,7 +279,8 @@ fn promote(
         .as_ref()
         .map(|m| m.version_id.clone())
         .unwrap_or_else(|| String::from("pre-v0.6"));
-    let mut doc = crate::memory_doc::MemoryDoc::new(to_layer, &rec.doc.key, rec.doc.payload.clone());
+    let mut doc =
+        crate::memory_doc::MemoryDoc::new(to_layer, &rec.doc.key, rec.doc.payload.clone());
     // L4 semanticizado nasce sem bitvec (embedding é da camada superior)
     doc.bitvec = None;
     db.put(doc)?;
@@ -286,11 +294,11 @@ fn promote(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString;
-    use alloc::vec;
     use crate::memory_doc::{MemoryDoc, MemoryLayer, MemoryState};
     use crate::sgdb::Sgdb;
     use crate::storage::InMemory;
+    use alloc::string::ToString;
+    use alloc::vec;
 
     fn open_db() -> Sgdb {
         Sgdb::open(InMemory::new()).unwrap()
@@ -299,14 +307,16 @@ mod tests {
     #[test]
     fn l1_commits_to_l2_and_is_idempotent() {
         let mut db = open_db();
-        db.remember_exchange("oi", "tudo bem")
-            .unwrap(); // L1 "last_user" + L2 "last_asst"
+        db.remember_exchange("oi", "tudo bem").unwrap(); // L1 "last_user" + L2 "last_asst"
         let mut lc = MemoryLifecycle::new(LifecycleConfig {
             l1_commit_after_ticks: 1,
             ..LifecycleConfig::default()
         });
         // antes do tick: L1 ativo, sem L3
-        assert_eq!(db.get_state("md/L1/last_user").unwrap(), MemoryState::Active);
+        assert_eq!(
+            db.get_state("md/L1/last_user").unwrap(),
+            MemoryState::Active
+        );
         assert!(db.scan_prefix("md/L3/").unwrap().is_empty());
         let r1 = lc.tick(&mut db, 10).unwrap();
         // L1 commitou → L2, origem Archived
@@ -315,21 +325,34 @@ mod tests {
             db.get_state("md/L1/last_user").unwrap(),
             MemoryState::Archived
         );
-        assert_eq!(db.get_state("md/L2/last_user").unwrap(), MemoryState::Active);
+        assert_eq!(
+            db.get_state("md/L2/last_user").unwrap(),
+            MemoryState::Active
+        );
         // linhagem: parent + relação derived_from
         let m = db.meta("md/L2/last_user").unwrap().unwrap();
         assert_eq!(m.parent_ids.len(), 1, "L2 deveria ter o parent L1");
-        assert_eq!(db.derived_from("md/L2/last_user"), vec!["md/L1/last_user".to_string()]);
+        assert_eq!(
+            db.derived_from("md/L2/last_user"),
+            vec!["md/L1/last_user".to_string()]
+        );
         // idempotência: L1 já Archived → segundo tick não re-commita
         let r2 = lc.tick(&mut db, 20).unwrap();
         assert!(r2.committed.is_empty());
-        assert_eq!(db.get_state("md/L1/last_user").unwrap(), MemoryState::Archived);
+        assert_eq!(
+            db.get_state("md/L1/last_user").unwrap(),
+            MemoryState::Archived
+        );
     }
 
     #[test]
     fn l2_promotes_to_l3_by_importance_and_age() {
         let mut db = open_db();
-        let doc = MemoryDoc::new(MemoryLayer::L2EpisodicShort, "ep", b"episodio importante".to_vec());
+        let doc = MemoryDoc::new(
+            MemoryLayer::L2EpisodicShort,
+            "ep",
+            b"episodio importante".to_vec(),
+        );
         db.put(doc).unwrap();
         db.set_importance("md/L2/ep", 0.9).unwrap(); // acima do limiar 0.5
         let mut lc = MemoryLifecycle::new(LifecycleConfig {
@@ -371,8 +394,16 @@ mod tests {
         // L3 superseded (semanticizado), L4 ativo com linhagem e derived_from
         assert_eq!(db.get_state("md/L3/know").unwrap(), MemoryState::Superseded);
         assert_eq!(db.get_state("md/L4/know").unwrap(), MemoryState::Active);
-        assert_eq!(db.derived_from("md/L4/know"), vec!["md/L3/know".to_string()]);
-        assert!(!db.meta("md/L4/know").unwrap().unwrap().parent_ids.is_empty());
+        assert_eq!(
+            db.derived_from("md/L4/know"),
+            vec!["md/L3/know".to_string()]
+        );
+        assert!(!db
+            .meta("md/L4/know")
+            .unwrap()
+            .unwrap()
+            .parent_ids
+            .is_empty());
         // determinismo: db novo + mesmos inputs → mesmo resultado
         let mut db2 = open_db();
         db2.put(MemoryDoc::new(

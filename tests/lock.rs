@@ -42,7 +42,9 @@ fn second_open_fails_with_already_locked() {
     assert!(err.to_string().contains("already locked"), "{err}");
 
     // O primeiro NÃO perde o DB: segue escrevendo e o compact mantém o lock.
-    first.remember_episodic("u", "segundo doc do dono", 2).unwrap();
+    first
+        .remember_episodic("u", "segundo doc do dono", 2)
+        .unwrap();
     first.compact().unwrap();
     assert!(!first.scan_prefix("md/").unwrap().is_empty());
     assert_eq!(

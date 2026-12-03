@@ -92,8 +92,11 @@ fn body_from(buf: &[u8]) -> Option<&str> {
     let head = std::str::from_utf8(&buf[..head_end]).ok()?;
     let len = head
         .lines()
-        .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
-        ?.trim()
+        .find_map(|l| {
+            l.strip_prefix("Content-Length:")
+                .or_else(|| l.strip_prefix("content-length:"))
+        })?
+        .trim()
         .parse::<usize>()
         .ok()?;
     let body_start = head_end + 4;
@@ -115,13 +118,12 @@ impl Embedder for HttpEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>, SgdbError> {
         let body = serde_json::json!({ "text": text }).to_string();
         // parse http://host:port
-        let rest = self
-            .base
-            .strip_prefix("http://")
-            .ok_or(SgdbError::Invalid("HttpEmbedder: base deve ser http://host:port"))?;
-        let (host, port) = rest
-            .rsplit_once(':')
-            .ok_or(SgdbError::Invalid("HttpEmbedder: base deve ser http://host:port"))?;
+        let rest = self.base.strip_prefix("http://").ok_or(SgdbError::Invalid(
+            "HttpEmbedder: base deve ser http://host:port",
+        ))?;
+        let (host, port) = rest.rsplit_once(':').ok_or(SgdbError::Invalid(
+            "HttpEmbedder: base deve ser http://host:port",
+        ))?;
         let port: u16 = port
             .parse()
             .map_err(|_| SgdbError::Invalid("HttpEmbedder: porta inválida"))?;
@@ -154,19 +156,25 @@ impl Embedder for HttpEmbedder {
                 Err(_) => break,
             }
         }
-        let body_str = body_from(&resp)
-            .ok_or(SgdbError::Invalid("HttpEmbedder: resposta sem Content-Length"))?;
+        let body_str = body_from(&resp).ok_or(SgdbError::Invalid(
+            "HttpEmbedder: resposta sem Content-Length",
+        ))?;
         let v: serde_json::Value = serde_json::from_str(body_str)
             .map_err(|_| SgdbError::Invalid("HttpEmbedder: resposta não-JSON"))?;
         let arr = v["embedding"]
             .as_array()
             .ok_or(SgdbError::Invalid("HttpEmbedder: sem campo embedding"))?;
         if arr.is_empty() || arr.len() > neural_sgdb::MAX_EMBEDDING_DIM {
-            return Err(SgdbError::Invalid("HttpEmbedder: dimensionalidade fora do contrato"));
+            return Err(SgdbError::Invalid(
+                "HttpEmbedder: dimensionalidade fora do contrato",
+            ));
         }
         let mut out = Vec::with_capacity(arr.len());
         for x in arr {
-            let f = x.as_f64().ok_or(SgdbError::Invalid("HttpEmbedder: embedding não numérico"))? as f32;
+            let f = x
+                .as_f64()
+                .ok_or(SgdbError::Invalid("HttpEmbedder: embedding não numérico"))?
+                as f32;
             if !f.is_finite() {
                 return Err(SgdbError::Invalid("HttpEmbedder: embedding não-finito"));
             }
@@ -195,10 +203,16 @@ fn main() {
 
     // grava com o HttpEmbedder (8 dims)
     let e1 = embedder.embed("integridade do banco").expect("embed 1");
-    assert_eq!(e1.len(), MOCK_DIM, "HttpEmbedder deve devolver a dim do mock");
-    db.remember_semantic("k1", "integridade do banco de dados", &e1).expect("remember 1");
+    assert_eq!(
+        e1.len(),
+        MOCK_DIM,
+        "HttpEmbedder deve devolver a dim do mock"
+    );
+    db.remember_semantic("k1", "integridade do banco de dados", &e1)
+        .expect("remember 1");
     let e2 = embedder.embed("clippy zero warnings").expect("embed 2");
-    db.remember_semantic("k2", "clippy zero warnings no CI", &e2).expect("remember 2");
+    db.remember_semantic("k2", "clippy zero warnings no CI", &e2)
+        .expect("remember 2");
 
     // recall com o MESMO modelo → acha (contrato P4)
     let q = embedder.embed("integridade do banco").expect("query 1");
@@ -206,7 +220,13 @@ fn main() {
     check(
         "recall HTTP acha o doc do mesmo modelo",
         r.iter().any(|h| h.key.contains("k1")),
-        &format!("hits: {}", r.iter().map(|h| h.key.clone()).collect::<Vec<_>>().join(", ")),
+        &format!(
+            "hits: {}",
+            r.iter()
+                .map(|h| h.key.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     );
     check(
         "indexed_embedding_dims reflete o modelo HTTP (8 dims)",

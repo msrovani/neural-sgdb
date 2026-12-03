@@ -23,11 +23,15 @@ pub fn check_embedding(v: &[f32]) -> Result<(), crate::storage::SgdbError> {
         return Err(crate::storage::SgdbError::Invalid("empty embedding"));
     }
     if v.len() > MAX_EMBEDDING_DIM {
-        return Err(crate::storage::SgdbError::Invalid("embedding exceeds MAX_EMBEDDING_DIM"));
+        return Err(crate::storage::SgdbError::Invalid(
+            "embedding exceeds MAX_EMBEDDING_DIM",
+        ));
     }
     for &x in v {
         if !x.is_finite() {
-            return Err(crate::storage::SgdbError::Invalid("embedding contains NaN/Inf"));
+            return Err(crate::storage::SgdbError::Invalid(
+                "embedding contains NaN/Inf",
+            ));
         }
     }
     Ok(())
@@ -52,7 +56,11 @@ pub fn quantize_f32(v: &[f32]) -> Vec<u64> {
 /// realinha a query à distribuição dos vetores armazenados.
 pub fn quantize_f32_centered(v: &[f32]) -> Vec<u64> {
     let n = v.len();
-    let mean = if n > 0 { v.iter().sum::<f32>() / n as f32 } else { 0.0 };
+    let mean = if n > 0 {
+        v.iter().sum::<f32>() / n as f32
+    } else {
+        0.0
+    };
     let n_words = n.div_ceil(64);
     let mut out = vec![0u64; n_words];
     for (i, &x) in v.iter().enumerate() {
@@ -152,8 +160,9 @@ impl MihIndex {
         let blocks = blocks.max(1);
         let w = src.words_per_vec.max(1);
         let block_words = w.div_ceil(blocks);
-        let mut buckets: Vec<alloc::collections::BTreeMap<u64, Vec<usize>>> =
-            (0..blocks).map(|_| alloc::collections::BTreeMap::new()).collect();
+        let mut buckets: Vec<alloc::collections::BTreeMap<u64, Vec<usize>>> = (0..blocks)
+            .map(|_| alloc::collections::BTreeMap::new())
+            .collect();
         for (i, _id) in src.ids.iter().enumerate() {
             let start = i * w;
             let vec = &src.flat[start..start + w];
@@ -167,7 +176,12 @@ impl MihIndex {
                 bucket.entry(key).or_default().push(i);
             }
         }
-        MihIndex { blocks, block_words, words_per_vec: w, buckets }
+        MihIndex {
+            blocks,
+            block_words,
+            words_per_vec: w,
+            buckets,
+        }
     }
 
     /// Recupera candidatos (posições) : união dos buckets dos blocos da query.
@@ -205,7 +219,13 @@ impl MihIndex {
 
     /// Rankeia os candidatos por hamming completo contra o src — top-k
     /// determinístico (dist, id), paridade com `BqFlatIndex::top_k`.
-    pub fn top_k(&self, src: &BqFlatIndex, query: &[u64], k: usize, probes: usize) -> Vec<(u64, u32)> {
+    pub fn top_k(
+        &self,
+        src: &BqFlatIndex,
+        query: &[u64],
+        k: usize,
+        probes: usize,
+    ) -> Vec<(u64, u32)> {
         if k == 0 {
             return Vec::new();
         }
@@ -221,7 +241,13 @@ impl MihIndex {
         scored
     }
 
-    pub fn top_k_f32(&self, src: &BqFlatIndex, query: &[f32], k: usize, probes: usize) -> Vec<(u64, u32)> {
+    pub fn top_k_f32(
+        &self,
+        src: &BqFlatIndex,
+        query: &[f32],
+        k: usize,
+        probes: usize,
+    ) -> Vec<(u64, u32)> {
         self.top_k(src, &quantize_f32(query), k, probes)
     }
 }
@@ -356,12 +382,7 @@ impl BqFlatIndex {
     /// v1.7.0 (P4): duas queries numa UNICA passada sobre o `flat`.
     /// Equivale a `top_k(a,k)` + `top_k(b,k)` (mesmo conjunto e mesma ordem
     /// `(dist, id)`) — pinado pelo teste diferencial abaixo.
-    pub fn top_k_pair(
-        &self,
-        a: &[u64],
-        b: &[u64],
-        k: usize,
-    ) -> (BqHits, BqHits) {
+    pub fn top_k_pair(&self, a: &[u64], b: &[u64], k: usize) -> (BqHits, BqHits) {
         let w = self.words_per_vec;
         if w == 0 || self.ids.is_empty() || k == 0 {
             return (Vec::new(), Vec::new());
@@ -388,8 +409,22 @@ impl BqFlatIndex {
             for (i, id) in self.ids.iter().enumerate() {
                 let start = i * w;
                 let vec = &self.flat[start..start + w];
-                push_bounded(&mut ha, k, Cand { dist: hamming(a, vec), id: *id });
-                push_bounded(&mut hb, k, Cand { dist: hamming(b, vec), id: *id });
+                push_bounded(
+                    &mut ha,
+                    k,
+                    Cand {
+                        dist: hamming(a, vec),
+                        id: *id,
+                    },
+                );
+                push_bounded(
+                    &mut hb,
+                    k,
+                    Cand {
+                        dist: hamming(b, vec),
+                        id: *id,
+                    },
+                );
             }
             let conv = |h: alloc::collections::BinaryHeap<Cand>| {
                 h.into_sorted_vec()
@@ -410,12 +445,7 @@ impl BqFlatIndex {
     /// top-k com query re-expressa contra a média do corpus (ADC-lite,
     /// v1.1.16): segundo path de candidatos do recall (`bq_top_k_f32_dual`
     /// une este com o `top_k_f32` legado). Bitvecs intactos.
-    pub fn top_k_f32_minus_mean(
-        &self,
-        query: &[f32],
-        mean: &[f32],
-        k: usize,
-    ) -> Vec<(u64, u32)> {
+    pub fn top_k_f32_minus_mean(&self, query: &[f32], mean: &[f32], k: usize) -> Vec<(u64, u32)> {
         self.top_k(&quantize_f32_minus_mean(query, mean), k)
     }
 
@@ -581,7 +611,7 @@ mod tests {
             src.insert_f32(i, &v);
         }
         let mih = MihIndex::build(&src, 4); // 4 blocos de 256 bits
-        // query = um vetor armazenado (exato nos 4 blocos)
+                                            // query = um vetor armazenado (exato nos 4 blocos)
         let q = &vecs[42];
         let cand = mih.candidates(&quantize_f32(q), 0);
         // medição: candidatos << N (com 256 bits/bloco, ~poucos por bucket)
@@ -682,7 +712,6 @@ mod tests {
         assert_eq!(heap_top, full_top, "heap ≠ full sort no top-5");
     }
 
-
     /// v1.7.0 (P4): a passada unica devolve EXATAMENTE o mesmo que duas
     /// chamadas separadas (conjunto, distancias e ordem `(dist, id)`).
     #[test]
@@ -698,7 +727,11 @@ mod tests {
             ids.push(i);
             flat.extend(quantize_f32(&v));
         }
-        let idx = BqFlatIndex { ids, flat, words_per_vec: qa.len() };
+        let idx = BqFlatIndex {
+            ids,
+            flat,
+            words_per_vec: qa.len(),
+        };
         for k in [1usize, 5, 37, 64] {
             let (pa, pb) = idx.top_k_pair(&qa, &qb, k);
             assert_eq!(pa, idx.top_k(&qa, k), "pair a divergiu em k={k}");

@@ -1,4 +1,4 @@
-﻿//! MCP server (roadmap item 5) — exposes neural-sgdb to AI agents
+//! MCP server (roadmap item 5) — exposes neural-sgdb to AI agents
 //! (Claude Code, Cursor, OpenCode) via the Model Context Protocol over stdio.
 //!
 //! Run with: `cargo run --release --example mcp_server` and point the MCP
@@ -18,17 +18,16 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 use neural_sgdb::{
-    CommitFact, CommitRunPlan, CommitSupersede, ContentType, DemoEmbedder, Embedder,
-    MergeStrategy, MemoryState, RecallPath, ScopeDims, ScopeFilter, Sgdb, TickvFile,
-    DOCTRINE, DOCTRINE_SCOPE,
+    CommitFact, CommitRunPlan, CommitSupersede, ContentType, DemoEmbedder, Embedder, MemoryState,
+    MergeStrategy, RecallPath, ScopeDims, ScopeFilter, Sgdb, TickvFile, DOCTRINE, DOCTRINE_SCOPE,
 };
 // v1.1.28 (ADR-0017): vocabulário ÚNICO prosa/JSON — os dois serializadores
 // consomem as mesmas tabelas; o `{:?}` do Rust sai do wire de vez (D1/D8).
-use neural_sgdb::{layer_label, path_label, state_label, stable_label};
 #[cfg(feature = "file-storage")]
 use neural_sgdb::FileStorage;
 #[cfg(not(feature = "file-storage"))]
 use neural_sgdb::InMemory;
+use neural_sgdb::{layer_label, path_label, stable_label, state_label};
 use serde_json::{json, Value};
 
 /// Contador monotônico para chaves de `remember` (fix #10: mesma chave ms
@@ -126,7 +125,9 @@ fn resolve_retrieval_mode(args: &Value, embedder_label: &str) -> Result<String, 
             if caller || host {
                 Ok(m.into())
             } else {
-                Err(format!("ADR-0008: mode={m} exige um vetor. {VECTOR_ROUTES}"))
+                Err(format!(
+                    "ADR-0008: mode={m} exige um vetor. {VECTOR_ROUTES}"
+                ))
             }
         }
         Some(other) => Err(format!("mode desconhecido: {other}")),
@@ -186,8 +187,13 @@ fn embed_for(host: Option<&dyn Embedder>, text: &str, payload: &Value) -> Result
 /// ele nao vira `isError` nem conta como falha no batch.
 enum RememberOneResult {
     /// `out` boxado pelo mesmo motivo de `ConditionalWrite` (large_enum_variant).
-    Written { out: Box<neural_sgdb::RememberOutcome>, semantic: bool },
-    Conflict { current_version: Option<String> },
+    Written {
+        out: Box<neural_sgdb::RememberOutcome>,
+        semantic: bool,
+    },
+    Conflict {
+        current_version: Option<String>,
+    },
 }
 
 /// v1.2.0 (a): write de UMA memoria a partir de params JSON - a MESMA logica
@@ -243,17 +249,14 @@ fn remember_one(
     // v1.2.0 (fork/merge): key EXPLÍCITA opt-in — o host nomeia a memória
     // (ex.: prefixo do sandbox run p/ promote_run). Default segue gerando.
     let key = params["key"].as_str().map(String::from).unwrap_or_else(|| {
-        format!(
-            "mcp/{:06}",
-            {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                ms * 1000 + seq as u128
-            }
-        )
+        format!("mcp/{:06}", {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ms * 1000 + seq as u128
+        })
     });
     let entities: Vec<&str> = params["entities"]
         .as_array()
@@ -307,16 +310,15 @@ fn remember_one(
         );
     }
     if author == "system" {
-        let layer = match params["layer"].as_str() {
-            None => {
-                return Err(
+        let layer =
+            match params["layer"].as_str() {
+                None => return Err(
                     "author=system exige layer= (L0..L7): dado de sistema nao tem tipo inferido"
                         .into(),
-                )
-            }
-            Some(l) => neural_sgdb::MemoryLayer::from_label(l)
-                .ok_or_else(|| format!("layer invalido (use L0..L7 ou L4Semantic): {l}"))?,
-        };
+                ),
+                Some(l) => neural_sgdb::MemoryLayer::from_label(l)
+                    .ok_or_else(|| format!("layer invalido (use L0..L7 ou L4Semantic): {l}"))?,
+            };
         // v1.5.0: o caminho operacional tem UM dono (o core). Antes o handler
         // montava o doc, SOBRESCREVIA `payload` com os f32 (o texto de um
         // L4/L5 morria ali) e ignorava scope/entities/type/index_key — e o
@@ -338,11 +340,15 @@ fn remember_one(
                 .map_err(mcp_actionable_error)?
                 .map(|m| m.version_id);
             if create_only && current.is_some() {
-                return Ok(RememberOneResult::Conflict { current_version: current });
+                return Ok(RememberOneResult::Conflict {
+                    current_version: current,
+                });
             }
             if let Some(exp) = expect_version {
                 if current.as_deref() != Some(exp) {
-                    return Ok(RememberOneResult::Conflict { current_version: current });
+                    return Ok(RememberOneResult::Conflict {
+                        current_version: current,
+                    });
                 }
             }
         }
@@ -350,7 +356,10 @@ fn remember_one(
             .remember_operational(layer, &key, text, emb.as_deref(), opts)
             .map_err(mcp_actionable_error)?;
         apply_attention_from_params(db, params, &out)?;
-        return Ok(RememberOneResult::Written { out: Box::new(out), semantic });
+        return Ok(RememberOneResult::Written {
+            out: Box::new(out),
+            semantic,
+        });
     }
     let semantic = has_caller_embedding(params) || host.is_some();
     // v1.5.9: escrita CONDICIONAL (CAS otimista). Recusa em voz alta fora do
@@ -366,7 +375,10 @@ fn remember_one(
         return match db.remember_text_if_match(&key, text, expect_version, create_only, opts) {
             Ok(neural_sgdb::ConditionalWrite::Written(out)) => {
                 apply_attention_from_params(db, params, &out)?;
-                Ok(RememberOneResult::Written { out, semantic: false })
+                Ok(RememberOneResult::Written {
+                    out,
+                    semantic: false,
+                })
             }
             Ok(neural_sgdb::ConditionalWrite::Conflict { current_version }) => {
                 Ok(RememberOneResult::Conflict { current_version })
@@ -382,7 +394,10 @@ fn remember_one(
     };
     let out = written.map_err(mcp_actionable_error)?;
     apply_attention_from_params(db, params, &out)?;
-    Ok(RememberOneResult::Written { out: Box::new(out), semantic })
+    Ok(RememberOneResult::Written {
+        out: Box::new(out),
+        semantic,
+    })
 }
 
 /// #8 — parse do URI de resource `memory://{layer}/{key}` (ex: memory://L2/ts/0000).
@@ -409,10 +424,17 @@ fn parse_resource_uri(uri: &str) -> Option<(neural_sgdb::MemoryLayer, String)> {
 fn paginate<T: Clone>(items: &[T], cursor: Option<&str>, size: usize) -> (Vec<T>, Option<String>) {
     const MAX_PAGE_SIZE: usize = 1000;
     let size = size.min(MAX_PAGE_SIZE);
-    let off = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0).min(items.len());
+    let off = cursor
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(items.len());
     let end = off.saturating_add(size).min(items.len());
     let page = items[off..end].to_vec();
-    let next = if end < items.len() { Some((end as u32).to_string()) } else { None };
+    let next = if end < items.len() {
+        Some((end as u32).to_string())
+    } else {
+        None
+    };
     (page, next)
 }
 
@@ -503,7 +525,10 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     if let Some(p) = h.provenance.as_ref() {
         tags.push(format!(
             "state={} imp={:.2} conf={:.2} src={}",
-            state_label(p.state), p.importance, p.confidence, p.source
+            state_label(p.state),
+            p.importance,
+            p.confidence,
+            p.source
         ));
         if !p.scope.is_empty() {
             tags.push(format!("scope={}", p.scope));
@@ -511,7 +536,12 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
         if !p.entities.is_empty() {
             tags.push(format!(
                 "ents={}",
-                p.entities.iter().take(6).cloned().collect::<Vec<_>>().join(",")
+                p.entities
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
             ));
         }
     } else {
@@ -525,12 +555,21 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
             ContentType::Embedding(d) => format!("({d})"),
             _ => String::new(),
         };
-        tags.push(format!("payload={}{}", stable_label(h.payload_type), dim_suf));
+        tags.push(format!(
+            "payload={}{}",
+            stable_label(h.payload_type),
+            dim_suf
+        ));
     }
     if !h.matched_terms.is_empty() {
         tags.push(format!(
             "terms={}",
-            h.matched_terms.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+            h.matched_terms
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
         ));
     }
     if let Some(rel) = h.rel.as_ref() {
@@ -539,7 +578,13 @@ fn fmt_hit(h: &neural_sgdb::Hit) -> String {
     if let Some((f, u)) = h.validity {
         tags.push(format!("valid=[{f},{u})"));
     }
-    format!("- {} | {} (d={:.3}) [{}]", h.key, h.text, h.dist, tags.join(" "))
+    format!(
+        "- {} | {} (d={:.3}) [{}]",
+        h.key,
+        h.text,
+        h.dist,
+        tags.join(" ")
+    )
 }
 
 /// Strings ESTÁVEIS (machine-parseable) para o `format=json` — o consumidor
@@ -566,11 +611,7 @@ fn content_type_json(ct: ContentType) -> Value {
 /// e regra copiada em dois lugares diverge, com o segundo sendo o que esquece.
 /// Foi exatamente o que aconteceu na primeira versao deste patch: o arm foi
 /// so no `rag_context`, e o `recall` serviu `path=semantic` sem trilha.
-fn causal_rows(
-    db: &mut neural_sgdb::Sgdb,
-    hits: &[neural_sgdb::Hit],
-    depth: usize,
-) -> Vec<Value> {
+fn causal_rows(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit], depth: usize) -> Vec<Value> {
     hits.iter()
         .map(|h| {
             let mut o = hit_json(h);
@@ -606,7 +647,12 @@ fn causal_prose(db: &mut neural_sgdb::Sgdb, hits: &[neural_sgdb::Hit], depth: us
     for h in hits {
         out.push(fmt_hit(h));
         if depth > 0 {
-            for e in db.lineage(&h.key).unwrap_or_default().into_iter().take(depth) {
+            for e in db
+                .lineage(&h.key)
+                .unwrap_or_default()
+                .into_iter()
+                .take(depth)
+            {
                 out.push(format!(
                     "    \u{21b3} v{} tick={} src={}",
                     e.version_id, e.created_tick, e.source
@@ -685,10 +731,7 @@ fn hits_json(hits: &[neural_sgdb::Hit]) -> String {
 /// v1.5.8: como `hit_json`, anexando a proveniencia da fusao RRF quando o
 /// chamador pediu `explain=true`. Campo ausente em todo o resto (default
 /// byte-identico).
-fn hit_json_explained(
-    h: &neural_sgdb::Hit,
-    rrf: Option<&neural_sgdb::RrfBreakdown>,
-) -> Value {
+fn hit_json_explained(h: &neural_sgdb::Hit, rrf: Option<&neural_sgdb::RrfBreakdown>) -> Value {
     let mut obj = hit_json(h);
     if let Some(br) = rrf {
         let side = |c: Option<neural_sgdb::RrfContribution>| match c {
@@ -1230,11 +1273,15 @@ fn binary_runtime_info() -> (String, Option<u64>) {
     std::env::current_exe()
         .ok()
         .map(|p| {
-            let mtime = p.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| d.as_secs())
-            });
+            let mtime = p
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs())
+                });
             (p.display().to_string(), mtime)
         })
         .unwrap_or_else(|| ("unknown".into(), None))
@@ -1278,7 +1325,11 @@ fn mcp_param_error_result(message: &str) -> Value {
 }
 
 fn recall_result_status(hit_count: usize) -> &'static str {
-    if hit_count == 0 { "empty" } else { "ok" }
+    if hit_count == 0 {
+        "empty"
+    } else {
+        "ok"
+    }
 }
 
 /// Echo dos filtros EFETIVOS: so os campos NAO-vazios viajam. O
@@ -1305,12 +1356,7 @@ fn scope_filter_echo(scope: &str, filter: &neural_sgdb::ScopeFilter) -> Value {
     Value::Object(out)
 }
 
-fn recall_route(
-    mode: &str,
-    route: &str,
-    hit_count: usize,
-    filter: Value,
-) -> Value {
+fn recall_route(mode: &str, route: &str, hit_count: usize, filter: Value) -> Value {
     let filter_applied = filter.as_object().is_some_and(|fields| !fields.is_empty());
     json!({
         "status": recall_result_status(hit_count),
@@ -1538,7 +1584,9 @@ fn mcp_commit_run(db: &mut Sgdb, args: &Value) -> Result<(String, Value), String
         audit: args["audit"].as_bool().unwrap_or(false),
         write_dims,
     };
-    let r = db.commit_run(&filter, &plan).map_err(mcp_actionable_error)?;
+    let r = db
+        .commit_run(&filter, &plan)
+        .map_err(mcp_actionable_error)?;
     let text = format!(
         "commit_run: written={} superseded={} archived={} ttl_set={} closed_event={} audit_seq={:?}",
         r.written.len(),
@@ -1632,11 +1680,7 @@ fn tensions_payload(db: &mut Sgdb) -> Value {
     let default = db.default_scope().unwrap_or("").to_string();
     let probes = db.scope_probes().unwrap_or_default();
     // P0.3: só LEGACY aqui (o label de dims ia como `///run` opaco).
-    let scope_labels: Vec<Value> = probes
-        .legacy
-        .iter()
-        .map(|(s, c)| json!([s, c]))
-        .collect();
+    let scope_labels: Vec<Value> = probes.legacy.iter().map(|(s, c)| json!([s, c])).collect();
     // P0.3: rótulos suspeitos (segmento vazio) — report-only, o host decide.
     let scope_issues: Vec<Value> = db
         .scope_issues()
@@ -1686,7 +1730,7 @@ fn tensions_payload(db: &mut Sgdb) -> Value {
         })
         .collect();
     // v1.4.4 (ISSUE 11): contagem no CORE (`conflicts_count_open`), não filtro em
-// memória no bridge — o host pagava O(conflitos) a CADA health call.
+    // memória no bridge — o host pagava O(conflitos) a CADA health call.
     let open_n = db.conflicts_count_open();
     let mut superseded = Vec::new();
     if let Ok(items) = db.scan_prefix("md/") {
@@ -1803,7 +1847,10 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
     // caso do `.cursor/mcp.json` deste repo: 0 de 96 docs). A lista continua
     // sendo "onde HA memoria"; o descompasso vira next_action abaixo.
     // Always probe doctrine — seed exists even if scope_labels omitted it briefly.
-    if !scopes_to_probe.iter().any(|s| s == neural_sgdb::DOCTRINE_SCOPE) {
+    if !scopes_to_probe
+        .iter()
+        .any(|s| s == neural_sgdb::DOCTRINE_SCOPE)
+    {
         scopes_to_probe.push(neural_sgdb::DOCTRINE_SCOPE.to_string());
     }
     // A rota que FALTAVA: `scope=` não nomeia estas. Cada entrada é um descritor
@@ -1834,10 +1881,8 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
     // chamada responde "o que olhar agora" em vez de N leituras ad-hoc.
     let attn_now = host_now();
     if let Ok(page) = db.list_attention(attn_now, None, false, 0) {
-        let open = page.counts.critical
-            + page.counts.urgent
-            + page.counts.verify
-            + page.counts.watch;
+        let open =
+            page.counts.critical + page.counts.urgent + page.counts.verify + page.counts.watch;
         if open > 0 {
             next_actions.push(json!({
                 "action": "curate",
@@ -2117,7 +2162,10 @@ mod bounded_read_tests {
         stream.push(b'\n');
         stream.extend_from_slice(b"proxima\n");
         let mut r = Cursor::new(stream);
-        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Oversized));
+        assert!(matches!(
+            read_limited_line(&mut r).unwrap(),
+            LineIn::Oversized
+        ));
         assert_eq!(
             read_limited_line(&mut r).unwrap(),
             LineIn::Line(b"proxima\n".to_vec())
@@ -2129,7 +2177,10 @@ mod bounded_read_tests {
     fn oversized_tail_without_newline_is_drained_then_eof() {
         let stream = vec![b'x'; MCP_MAX_LINE + 3]; // sem `\n` no fim
         let mut r = Cursor::new(stream);
-        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Oversized));
+        assert!(matches!(
+            read_limited_line(&mut r).unwrap(),
+            LineIn::Oversized
+        ));
         assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Eof));
     }
 
@@ -2279,7 +2330,9 @@ fn main() {
     // tamanho da linha (o "1 GB derrubava o servidor" que o AUD-W2-05
     // prometia fechar). `read_limited_line` limita cada leitura a
     // MCP_MAX_LINE + 1 e drena o excedente: nada acima do teto fica retido,
-    // o cliente recebe erro estruturado e o servidor segue atendendo.
+    // o cliente recebe erro estruturado e o servidor segue atendendo. O teto
+    // de linha NÃO protege profundidade: quem protege é o limite de recursão
+    // do `serde_json` (128), coberto pelo teste de depth-limit.
     let mut reader = BufReader::new(stdin.lock());
     'linhas: loop {
         let read = match read_limited_line(&mut reader) {
@@ -2469,7 +2522,9 @@ fn main() {
                                 let merged = {
                                     let mut m = args.clone();
                                     if let Some(obj) = m.as_object_mut() {
-                                        for (k, v) in item.as_object().unwrap_or(&serde_json::Map::new()) {
+                                        for (k, v) in
+                                            item.as_object().unwrap_or(&serde_json::Map::new())
+                                        {
                                             obj.insert(k.clone(), v.clone());
                                         }
                                         obj.remove("memories");
@@ -2482,45 +2537,57 @@ fn main() {
                                 let existing = if if_exists == "add" {
                                     None
                                 } else {
-                                    let ents: Vec<String> = merged["entities"].as_array()
-                                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                                    let ents: Vec<String> = merged["entities"]
+                                        .as_array()
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|v| v.as_str().map(String::from))
+                                                .collect()
+                                        })
                                         .unwrap_or_default();
                                     // v1.6.0 (issue #1): o probe era GLOBAL. Com
                                     // null-scoping, memoria escopada nunca era
                                     // achada: `supersede`/`reinforce`/`reject`
                                     // nao disparavam para o caso normal (workspace).
                                     let probe_dims = mcp_scope_filter(&merged);
-                                    let probe_scope = db.resolve_scope_param(merged["scope"].as_str());
+                                    let probe_scope =
+                                        db.resolve_scope_param(merged["scope"].as_str());
                                     if ents.is_empty() {
                                         // sem entidades: probe lexical com os
                                         // 3 primeiros tokens do texto, ESCOPADO
                                         let probe: String = {
                                             let toks = neural_sgdb::tokenize_for_rerank(itext);
-                                            toks.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+                                            toks.iter()
+                                                .take(3)
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
                                         };
-                                        if probe.is_empty() { None }
-                                        else {
+                                        if probe.is_empty() {
+                                            None
+                                        } else {
                                             let got = if !probe_dims.is_global_only() {
                                                 db.recall_lexical_dims(&probe, 1, &probe_dims)
                                             } else {
                                                 db.recall_lexical_scoped(&probe, 1, &probe_scope)
                                             };
                                             got.ok()
-                                              .and_then(|h| h.into_iter().next())
-                                              .filter(|h| h.text == itext)
-                                              .map(|h| h.key)
+                                                .and_then(|h| h.into_iter().next())
+                                                .filter(|h| h.text == itext)
+                                                .map(|h| h.key)
                                         }
                                     } else {
-                                        let refs: Vec<&str> = ents.iter().map(|s| s.as_str()).collect();
+                                        let refs: Vec<&str> =
+                                            ents.iter().map(|s| s.as_str()).collect();
                                         let got = if !probe_dims.is_global_only() {
                                             db.recall_entities_dims(&refs, 1, &probe_dims)
                                         } else {
                                             db.recall_entities_scoped(&refs, 1, &probe_scope)
                                         };
                                         got.ok()
-                                          .and_then(|h| h.into_iter().next())
-                                          .filter(|h| h.text == itext)
-                                          .map(|h| h.key)
+                                            .and_then(|h| h.into_iter().next())
+                                            .filter(|h| h.text == itext)
+                                            .map(|h| h.key)
                                     }
                                 };
                                 if let Some(ek) = existing.clone() {
@@ -2531,26 +2598,29 @@ fn main() {
                                             skipped += 1;
                                             continue;
                                         }
-                                        "reinforce" => {
-                                            match db.reinforce(&ek, 0.1) {
-                                                Ok(_) => {
-                                                    results.push(json!({"index": mi, "reinforced": true, "existing_key": ek}));
-                                                    wrote += 1;
-                                                    continue;
-                                                }
-                                                Err(e) => {
-                                                    results.push(json!({"index": mi, "error": mcp_actionable_error(e)}));
-                                                    failed += 1;
-                                                    continue;
-                                                }
+                                        "reinforce" => match db.reinforce(&ek, 0.1) {
+                                            Ok(_) => {
+                                                results.push(json!({"index": mi, "reinforced": true, "existing_key": ek}));
+                                                wrote += 1;
+                                                continue;
                                             }
-                                        }
+                                            Err(e) => {
+                                                results.push(json!({"index": mi, "error": mcp_actionable_error(e)}));
+                                                failed += 1;
+                                                continue;
+                                            }
+                                        },
                                         _ => {} // supersede cai no write normal abaixo
                                     }
                                 }
                                 // dispatch recursivo: roda o handler single
                                 // com os params merged (reuso da MESMA lógica).
-                                match remember_one(&mut db, &merged, embedder.as_deref(), embedder_model_id_for(&embedder_effective)) {
+                                match remember_one(
+                                    &mut db,
+                                    &merged,
+                                    embedder.as_deref(),
+                                    embedder_model_id_for(&embedder_effective),
+                                ) {
                                     Ok(RememberOneResult::Written { out, semantic }) => {
                                         let indexed = if semantic { "semantic" } else { "lexical" };
                                         let sk = out.storage_key.clone();
@@ -2577,13 +2647,18 @@ fn main() {
                                         skipped += 1;
                                     }
                                     Err(e) => {
-                                        results.push(json!({"index": mi, "error": mcp_actionable_error(e)}));
+                                        results.push(
+                                            json!({"index": mi, "error": mcp_actionable_error(e)}),
+                                        );
                                         failed += 1;
                                     }
                                 }
                             }
                             let structured = json!({"wrote": wrote, "skipped": skipped, "failed": failed, "results": results});
-                            let prose = format!("batch remember: {} gravadas, {} puladas, {} falhas", wrote, skipped, failed);
+                            let prose = format!(
+                                "batch remember: {} gravadas, {} puladas, {} falhas",
+                                wrote, skipped, failed
+                            );
                             send(&json!({"jsonrpc":"2.0","id":id,"result":
                                 mcp_tool_result(&prose, structured, false)}));
                             continue;
@@ -2595,7 +2670,12 @@ fn main() {
                         }
                         // v1.2.0: single remember delega ao MESMO remember_one
                         // do batch (regra copiada diverge — lição v1.1.25).
-                        match remember_one(&mut db, args, embedder.as_deref(), embedder_model_id_for(&embedder_effective)) {
+                        match remember_one(
+                            &mut db,
+                            args,
+                            embedder.as_deref(),
+                            embedder_model_id_for(&embedder_effective),
+                        ) {
                             Ok(RememberOneResult::Written { out, semantic }) => {
                                 let indexed = if semantic { "semantic" } else { "lexical" };
                                 let structured = json!({
@@ -2637,7 +2717,11 @@ fn main() {
                         let user = args["user"].as_str().unwrap_or("");
                         let response = args["response"].as_str().unwrap_or("");
                         if user.is_empty() || response.is_empty() {
-                            send(&error_response(&id, -32602, "parametros 'user' e 'response' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'user' e 'response' obrigatorios",
+                            ));
                             continue;
                         }
                         let now = args["now"].as_u64().unwrap_or_else(|| {
@@ -2661,7 +2745,9 @@ fn main() {
                                 // v1.6.0 (friccao #2): as keys iam SO na prosa;
                                 // o consumidor tinha de parsear texto para achar
                                 // `md/L2/<ts>/u` e `/a`. `structuredContent` aditivo.
-                                let prose = format!("episodio verbatim armazenado:\nuser: {ku}\nasst: {ka}");
+                                let prose = format!(
+                                    "episodio verbatim armazenado:\nuser: {ku}\nasst: {ka}"
+                                );
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":prose}],
                                     "structuredContent":{"user_key":ku,"asst_key":ka},
@@ -2680,22 +2766,30 @@ fn main() {
                         if args["all_scopes"].as_bool().unwrap_or(false) {
                             let query = args["query"].as_str().unwrap_or("");
                             if query.is_empty() {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "all_scopes=true exige query: e uma varredura LEXICAL pelos escopos descobertos")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "all_scopes=true exige query: e uma varredura LEXICAL pelos escopos descobertos")}),
+                                );
                                 continue;
                             }
                             if args["path"].as_str().is_some_and(|p| !p.is_empty())
                                 || args["entities"].as_array().is_some_and(|a| !a.is_empty())
                             {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "all_scopes e exclusivo com path=/entities=: ele ja varre os escopos descobertos")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "all_scopes e exclusivo com path=/entities=: ele ja varre os escopos descobertos")}),
+                                );
                                 continue;
                             }
-                            if matches!(args["mode"].as_str(), Some("semantic" | "hybrid" | "causal"))
-                                || has_caller_embedding(args)
+                            if matches!(
+                                args["mode"].as_str(),
+                                Some("semantic" | "hybrid" | "causal")
+                            ) || has_caller_embedding(args)
                             {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "all_scopes so faz varredura LEXICAL por escopo; passe mode=lexical sem embedding=")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "all_scopes so faz varredura LEXICAL por escopo; passe mode=lexical sem embedding=")}),
+                                );
                                 continue;
                             }
                             let k = args["k"].as_u64().unwrap_or(5).max(1) as usize;
@@ -2804,23 +2898,32 @@ fn main() {
                             // Fase 1 — antes saiam como erro JSON-RPC e o
                             // consumidor via dois formatos na mesma tool.
                             if args["entities"].as_array().is_some_and(|a| !a.is_empty()) {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "use 'entities' OU 'path': os dois juntos nao tem semantica definida (o path resolve entities por conta propria)")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "use 'entities' OU 'path': os dois juntos nao tem semantica definida (o path resolve entities por conta propria)")}),
+                                );
                                 continue;
                             }
                             // o path= e o caminho de ENTIDADES: um vetor (ou um
                             // mode vetorial) junto dele seria ignorado em
                             // silencio — recusa em voz alta (a doutrina da casa).
-                            let vec_mode = matches!(args["mode"].as_str(), Some("semantic" | "hybrid" | "causal"));
+                            let vec_mode = matches!(
+                                args["mode"].as_str(),
+                                Some("semantic" | "hybrid" | "causal")
+                            );
                             if vec_mode || has_caller_embedding(args) {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "path= usa o retrieval por ENTIDADES (1-hop): nao aceita embedding=/mode=semantic|hybrid|causal — remova o vetor ou use entities= explicitamente")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "path= usa o retrieval por ENTIDADES (1-hop): nao aceita embedding=/mode=semantic|hybrid|causal — remova o vetor ou use entities= explicitamente")}),
+                                );
                                 continue;
                             }
                             let k = args["k"].as_u64().unwrap_or(5) as usize;
                             if k == 0 {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
-                                    "k=0 e invalido: para sondar existencia use k=1 e leia hits[] (vazio = nao havia nada)")}));
+                                send(
+                                    &json!({"jsonrpc":"2.0","id":id,"result":mcp_param_error_result(
+                                    "k=0 e invalido: para sondar existencia use k=1 e leia hits[] (vazio = nao havia nada)")}),
+                                );
                                 continue;
                             }
                             let namespaces = match db.namespaces_for_path(path) {
@@ -2848,7 +2951,9 @@ fn main() {
                             let mut hits = match retrieved {
                                 Ok(h) => h,
                                 Err(e) => {
-                                    send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_core_error_result(&e)}));
+                                    send(
+                                        &json!({"jsonrpc":"2.0","id":id,"result":mcp_core_error_result(&e)}),
+                                    );
                                     continue;
                                 }
                             };
@@ -2901,13 +3006,19 @@ fn main() {
                                 },
                                 "filter_applied": !scope.is_empty() || !dims_filter.is_global_only()
                             });
-                            send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(&text, structured, false)}));
+                            send(
+                                &json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(&text, structured, false)}),
+                            );
                             continue;
                         }
                         let query = args["query"].as_str().unwrap_or("");
                         let k = args["k"].as_u64().unwrap_or(5) as usize;
                         if query.is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'query' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'query' obrigatorio",
+                            ));
                             continue;
                         }
                         // v1.1.28 (D6): k=0 é erro tipado, não "sucesso vazio" —
@@ -2997,30 +3108,33 @@ fn main() {
                         } else {
                             None
                         };
-                        let all = if let Some(v) = explained { v } else { match recall_for_mcp(
-                            &mut db,
-                            &mode,
-                            &scope,
-                            &dims_filter,
-                            &emb,
-                            query,
-                            need,
-                        ) {
-                            Ok(h) => h,
-                            // falha de storage/corrupcao NAO e "sem memoria": o
-                            // erro sobe tipado (code/retryable) em vez de virar
-                            // um top-k vazio silencioso.
-                            Err(e) => {
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":
+                        let all = if let Some(v) = explained {
+                            v
+                        } else {
+                            match recall_for_mcp(
+                                &mut db,
+                                &mode,
+                                &scope,
+                                &dims_filter,
+                                &emb,
+                                query,
+                                need,
+                            ) {
+                                Ok(h) => h,
+                                // falha de storage/corrupcao NAO e "sem memoria": o
+                                // erro sobe tipado (code/retryable) em vez de virar
+                                // um top-k vazio silencioso.
+                                Err(e) => {
+                                    send(&json!({"jsonrpc":"2.0","id":id,"result":
                                     mcp_core_error_result(&e)}));
-                                continue;
+                                    continue;
+                                }
                             }
-                        } };
+                        };
                         let (mut page, next) = paginate(&all, args["cursor"].as_str(), size);
                         // explain implica payload estruturado: em prosa o
                         // breakdown nao teria onde caber.
-                        let json_fmt =
-                            explain || args["format"].as_str().unwrap_or("") == "json";
+                        let json_fmt = explain || args["format"].as_str().unwrap_or("") == "json";
                         let hits_value: Value = if explain {
                             json!(page
                                 .iter()
@@ -3068,10 +3182,24 @@ fn main() {
                         // relação ao pool — hit_count sozinho nao distingue
                         // "20 de 20" de "20 de 65".
                         let route = if !dims_filter.is_global_only() {
-                            if mode == "lexical" { "lexical_dims" } else { "semantic_dims" }
+                            if mode == "lexical" {
+                                "lexical_dims"
+                            } else {
+                                "semantic_dims"
+                            }
                         } else if !scope.is_empty() {
-                            if mode == "lexical" { "lexical_scope" } else if mode == "hybrid" { "hybrid_scope" } else { "semantic_scope" }
-                        } else if mode == "causal" { "causal_semantic" } else { mode.as_str() };
+                            if mode == "lexical" {
+                                "lexical_scope"
+                            } else if mode == "hybrid" {
+                                "hybrid_scope"
+                            } else {
+                                "semantic_scope"
+                            }
+                        } else if mode == "causal" {
+                            "causal_semantic"
+                        } else {
+                            mode.as_str()
+                        };
                         let status = recall_route(
                             &mode,
                             route,
@@ -3080,8 +3208,12 @@ fn main() {
                         );
                         let structured = if json_fmt {
                             match &causal_rows_json {
-                                Some(rows) => json!({"hits": rows, "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status}),
-                                None => json!({"hits": hits_value, "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status}),
+                                Some(rows) => {
+                                    json!({"hits": rows, "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
+                                }
+                                None => {
+                                    json!({"hits": hits_value, "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
+                                }
                             }
                         } else {
                             json!({"hit_count": page.len(), "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
@@ -3096,7 +3228,11 @@ fn main() {
                         let query = args["query"].as_str().unwrap_or("");
                         let k = args["k"].as_u64().unwrap_or(3) as usize;
                         if query.is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'query' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'query' obrigatorio",
+                            ));
                             continue;
                         }
                         let mode = match resolve_retrieval_mode(args, &embedder_effective) {
@@ -3150,8 +3286,8 @@ fn main() {
                                         (text, hits, route)
                                     })
                             }
-                            _ => rag_context_for_mcp(&mut db, &mode, &emb, query, k, rerank)
-                                .map(|(context, hits, route)| {
+                            _ => rag_context_for_mcp(&mut db, &mode, &emb, query, k, rerank).map(
+                                |(context, hits, route)| {
                                     let text = if json_fmt {
                                         hits_json(&hits)
                                     } else if hits.is_empty() {
@@ -3162,7 +3298,8 @@ fn main() {
                                         hits.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                     };
                                     (text, hits, route)
-                                }),
+                                },
+                            ),
                         };
                         let (mut result_text, mut hits, route) = match out {
                             Ok(v) => v,
@@ -3178,10 +3315,9 @@ fn main() {
                             .as_bool()
                             .unwrap_or(false)
                         {
-                            let max_ov = args["adaptive_max_oversample"]
-                                .as_u64()
-                                .unwrap_or(8)
-                                .max(1) as usize;
+                            let max_ov =
+                                args["adaptive_max_oversample"].as_u64().unwrap_or(8).max(1)
+                                    as usize;
                             let scoped = args["scope"]
                                 .as_str()
                                 .or(args["scope_user"].as_str())
@@ -3215,12 +3351,8 @@ fn main() {
                         } else {
                             None
                         };
-                        let recall = recall_route(
-                            &mode,
-                            route,
-                            hits.len(),
-                            scope_filter_echo("", &filter),
-                        );
+                        let recall =
+                            recall_route(&mode, route, hits.len(), scope_filter_echo("", &filter));
                         let structured = match &adaptive_echo {
                             Some(echo) => json!({
                                 "context": result_text,
@@ -3237,7 +3369,11 @@ fn main() {
                         let at = args["at"].as_u64().unwrap_or(0);
                         let k = args["k"].as_u64().unwrap_or(5) as usize;
                         if query.is_empty() || at == 0 {
-                            send(&error_response(&id, -32602, "parametros 'query' e 'at' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'query' e 'at' obrigatorios",
+                            ));
                             continue;
                         }
                         let emb = match embed_for(embedder.as_deref(), query, args) {
@@ -3307,7 +3443,11 @@ fn main() {
                             .map(|a| a.iter().filter_map(|e| e.as_str()).collect())
                             .unwrap_or_default();
                         if entities.is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'entities' obrigatorio (lista nao-vazia)"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'entities' obrigatorio (lista nao-vazia)",
+                            ));
                             continue;
                         }
                         let k = args["k"].as_u64().unwrap_or(5) as usize;
@@ -3385,12 +3525,14 @@ fn main() {
                             .unwrap_or("");
                         let scope_opt = if scope.is_empty() { None } else { Some(scope) };
                         match db.recall_absences(scope_opt, limit) {
-                            Ok(list) if list.is_empty() => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                            Ok(list) if list.is_empty() => {
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":if scope.is_empty() {
                                     String::from("nenhuma ausencia global registrada")
                                 } else {
                                     format!("nenhuma ausencia registrada no scope {scope:?}")
-                                }}],"isError":false}})),
+                                }}],"isError":false}}))
+                            }
                             Ok(list) => {
                                 let text = if args["format"].as_str().unwrap_or("") == "json" {
                                     serde_json::to_string(&json!(list
@@ -3401,10 +3543,12 @@ fn main() {
                                     .unwrap_or_else(|_| String::from("[]"))
                                 } else {
                                     list.iter()
-                                        .map(|e| format!(
+                                        .map(|e| {
+                                            format!(
                                             "- {} | scope={} probes={} first={} last={} [ausencia]",
                                             e.query, e.scope, e.probes, e.first_tick, e.last_tick
-                                        ))
+                                        )
+                                        })
                                         .collect::<Vec<_>>()
                                         .join("\n")
                                 };
@@ -3418,7 +3562,11 @@ fn main() {
                     "note_absence" => {
                         let query = args["query"].as_str().unwrap_or("");
                         if query.trim().is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'query' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'query' obrigatorio",
+                            ));
                             continue;
                         }
                         let scope = args["scope_user"]
@@ -3443,7 +3591,11 @@ fn main() {
                     "forget_absence" => {
                         let query = args["query"].as_str().unwrap_or("");
                         if query.trim().is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'query' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'query' obrigatorio",
+                            ));
                             continue;
                         }
                         let scope = args["scope_user"]
@@ -3462,7 +3614,11 @@ fn main() {
                     "recall_ledger" => {
                         let query = args["query"].as_str().unwrap_or("");
                         if query.trim().is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'query' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'query' obrigatorio",
+                            ));
                             continue;
                         }
                         let k = args["k"].as_u64().unwrap_or(5) as usize;
@@ -3482,8 +3638,10 @@ fn main() {
                                 let absences: Vec<Value> = r
                                     .absences
                                     .iter()
-                                    .map(|e| json!({"query":e.query,"scope":e.scope,"probes":e.probes,
-                                        "first_tick":e.first_tick,"last_tick":e.last_tick}))
+                                    .map(|e| {
+                                        json!({"query":e.query,"scope":e.scope,"probes":e.probes,
+                                        "first_tick":e.first_tick,"last_tick":e.last_tick})
+                                    })
                                     .collect();
                                 let text = if args["format"].as_str().unwrap_or("") == "json" {
                                     let hits: Vec<Value> = r.hits.iter().map(hit_json).collect();
@@ -3545,7 +3703,10 @@ fn main() {
                                         .ok()
                                         .flatten()
                                         .map(|r| {
-                                            json!(r.doc.clock.entries()
+                                            json!(r
+                                                .doc
+                                                .clock
+                                                .entries()
                                                 .into_iter()
                                                 .map(|(n, c)| json!({"node": n, "counter": c}))
                                                 .collect::<Vec<_>>())
@@ -3578,16 +3739,19 @@ fn main() {
                                     // foco (side-table ATN1) — "por que olhar isso agora".
                                     if let Ok(Some(att)) = db.attention_of(key) {
                                         let now = host_now();
-                                        obj.insert("attention".into(), json!({
-                                            "experimental": true,
-                                            "class": att.class.as_str(),
-                                            "state": att.state_at(now).as_str(),
-                                            "set_tick": att.set_tick,
-                                            "due_at": att.due_at,
-                                            "due_in_ms": att.due_in_ms(now),
-                                            "ack_tick": att.ack_tick,
-                                            "reason": att.reason,
-                                        }));
+                                        obj.insert(
+                                            "attention".into(),
+                                            json!({
+                                                "experimental": true,
+                                                "class": att.class.as_str(),
+                                                "state": att.state_at(now).as_str(),
+                                                "set_tick": att.set_tick,
+                                                "due_at": att.due_at,
+                                                "due_in_ms": att.due_in_ms(now),
+                                                "ack_tick": att.ack_tick,
+                                                "reason": att.reason,
+                                            }),
+                                        );
                                     }
                                 }
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -3633,7 +3797,9 @@ fn main() {
                     // tombstone falhar e o mesh RESSUSCITA a memória no sync.
                     "forget_purge" => {
                         let key = args["key"].as_str().unwrap_or("");
-                        let reason = args["reason"].as_str().unwrap_or("forget_purge (motivo nao declarado)");
+                        let reason = args["reason"]
+                            .as_str()
+                            .unwrap_or("forget_purge (motivo nao declarado)");
                         if key.is_empty() {
                             send(&error_response(&id, -32602, "parametro 'key' obrigatorio"));
                             continue;
@@ -3663,7 +3829,11 @@ fn main() {
                         let now = args["now"].as_u64().unwrap_or(0);
                         let reason = args["reason"].as_str().unwrap_or("HITL resolve");
                         if cid.is_empty() || winner.is_empty() {
-                            send(&error_response(&id, -32602, "parametros 'conflict_id' e 'winner_version_id' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'conflict_id' e 'winner_version_id' obrigatorios",
+                            ));
                             continue;
                         }
                         match db.audit_resolve(cid, winner, now, reason) {
@@ -3684,62 +3854,73 @@ fn main() {
                     // READ-ONLY: REPORTA as 4 classes (superseded sem
                     // sucessora / keys malformadas / entities órfãs / texto
                     // duplicado) — quem decide é o consumidor, ADD-only intacto.
-                    "hygiene" => {
-                        match db.hygiene() {
-                            Ok(r) => {
-                                let mut lines: Vec<String> = Vec::new();
-                                if !r.superseded_without_successor.is_empty() {
-                                    lines.push(format!("- superseded sem sucessora: {}",
-                                        fmt_key_list(&r.superseded_without_successor)));
-                                }
-                                if !r.malformed_keys.is_empty() {
-                                    lines.push(format!("- key com namespace de camada duplicado: {}",
-                                        fmt_key_list(&r.malformed_keys)));
-                                }
-                                if !r.orphan_entities.is_empty() {
-                                    let pairs: Vec<String> = r.orphan_entities.iter()
-                                        .map(|(e, k)| format!("{e} -> {k}")).collect();
-                                    lines.push(format!("- entity orfa: {}", fmt_key_list(&pairs)));
-                                }
-                                if !r.duplicate_texts.is_empty() {
-                                    let g: Vec<String> = r.duplicate_texts.iter()
-                                        .map(|grp| grp.join(" = ")).collect();
-                                    lines.push(format!("- {} grupo(s) de texto duplicado: {}",
-                                        g.len(), fmt_key_list(&g)));
-                                }
-                                let c_sup = r.superseded_without_successor.len();
-                                let c_mal = r.malformed_keys.len();
-                                let c_orp = r.orphan_entities.len();
-                                let c_dup = r.duplicate_texts.len();
-                                let total = c_sup + c_mal + c_orp + c_dup;
-                                let text = if lines.is_empty() {
-                                    "higiene limpa (0 problemas)".to_string()
-                                } else {
-                                    format!("higiene ({total} problema(s)):\n{}", lines.join("\n"))
-                                };
-                                let structured = json!({
-                                    "superseded_without_successor": r.superseded_without_successor,
-                                    "malformed_keys": r.malformed_keys,
-                                    "orphan_entities": r.orphan_entities.iter()
-                                        .map(|(e, k)| json!({"entity": e, "key": k}))
-                                        .collect::<Vec<_>>(),
-                                    "duplicate_texts": r.duplicate_texts,
-                                    "counts": {
-                                        "superseded_without_successor": c_sup,
-                                        "malformed_keys": c_mal,
-                                        "orphan_entities": c_orp,
-                                        "duplicate_texts": c_dup,
-                                    },
-                                    "clean": total == 0,
-                                    "note": "read-only: REPORTA, nao decide (ADD-only intacto)"
-                                });
-                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(
-                                    &text, structured, false)}));
+                    "hygiene" => match db.hygiene() {
+                        Ok(r) => {
+                            let mut lines: Vec<String> = Vec::new();
+                            if !r.superseded_without_successor.is_empty() {
+                                lines.push(format!(
+                                    "- superseded sem sucessora: {}",
+                                    fmt_key_list(&r.superseded_without_successor)
+                                ));
                             }
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                            if !r.malformed_keys.is_empty() {
+                                lines.push(format!(
+                                    "- key com namespace de camada duplicado: {}",
+                                    fmt_key_list(&r.malformed_keys)
+                                ));
+                            }
+                            if !r.orphan_entities.is_empty() {
+                                let pairs: Vec<String> = r
+                                    .orphan_entities
+                                    .iter()
+                                    .map(|(e, k)| format!("{e} -> {k}"))
+                                    .collect();
+                                lines.push(format!("- entity orfa: {}", fmt_key_list(&pairs)));
+                            }
+                            if !r.duplicate_texts.is_empty() {
+                                let g: Vec<String> = r
+                                    .duplicate_texts
+                                    .iter()
+                                    .map(|grp| grp.join(" = "))
+                                    .collect();
+                                lines.push(format!(
+                                    "- {} grupo(s) de texto duplicado: {}",
+                                    g.len(),
+                                    fmt_key_list(&g)
+                                ));
+                            }
+                            let c_sup = r.superseded_without_successor.len();
+                            let c_mal = r.malformed_keys.len();
+                            let c_orp = r.orphan_entities.len();
+                            let c_dup = r.duplicate_texts.len();
+                            let total = c_sup + c_mal + c_orp + c_dup;
+                            let text = if lines.is_empty() {
+                                "higiene limpa (0 problemas)".to_string()
+                            } else {
+                                format!("higiene ({total} problema(s)):\n{}", lines.join("\n"))
+                            };
+                            let structured = json!({
+                                "superseded_without_successor": r.superseded_without_successor,
+                                "malformed_keys": r.malformed_keys,
+                                "orphan_entities": r.orphan_entities.iter()
+                                    .map(|(e, k)| json!({"entity": e, "key": k}))
+                                    .collect::<Vec<_>>(),
+                                "duplicate_texts": r.duplicate_texts,
+                                "counts": {
+                                    "superseded_without_successor": c_sup,
+                                    "malformed_keys": c_mal,
+                                    "orphan_entities": c_orp,
+                                    "duplicate_texts": c_dup,
+                                },
+                                "clean": total == 0,
+                                "note": "read-only: REPORTA, nao decide (ADD-only intacto)"
+                            });
+                            send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(
+                                    &text, structured, false)}));
                         }
-                    }
+                        Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                                "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
+                    },
                     "audit_trail" => {
                         let key = args["key"].as_str().unwrap_or("");
                         let mut since = args["since"].as_u64().unwrap_or(0);
@@ -3780,13 +3961,34 @@ fn main() {
                                     "keys": e.snapshot.iter().map(|it| it.sk.clone()).collect::<Vec<_>>(),
                                     "states": e.snapshot.iter().map(|it| format!("{:?}", it.state)).collect::<Vec<_>>(),
                                 })).collect();
-                                let text = if es.is_empty() { "nenhum elo".to_string() }
-                                    else { es.iter().map(|e| format!("seq={} op={} ts={} digest={:016x} keys={}", e.seq, e.op, e.ts, e.digest, e.snapshot.len())).collect::<Vec<_>>().join("
-") };
-                                let mut result = mcp_tool_result(&text, json!({
-                                    "entries": items, "truncated": next.is_some(),
-                                    "nextCursor": next,
-                                }), false);
+                                let text = if es.is_empty() {
+                                    "nenhum elo".to_string()
+                                } else {
+                                    es.iter()
+                                        .map(|e| {
+                                            format!(
+                                                "seq={} op={} ts={} digest={:016x} keys={}",
+                                                e.seq,
+                                                e.op,
+                                                e.ts,
+                                                e.digest,
+                                                e.snapshot.len()
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(
+                                            "
+",
+                                        )
+                                };
+                                let mut result = mcp_tool_result(
+                                    &text,
+                                    json!({
+                                        "entries": items, "truncated": next.is_some(),
+                                        "nextCursor": next,
+                                    }),
+                                    false,
+                                );
                                 if let Some(n) = next {
                                     result["nextCursor"] = json!(n);
                                 }
@@ -3847,21 +4049,30 @@ fn main() {
                         } else {
                             None
                         };
-                        let items: Vec<Value> = recs.iter().map(|r| json!({
-                            "key": r.doc.key, "layer": r.doc.layer.as_str(),
-                            "state": format!("{:?}", r.state),
-                            "validity": r.validity,
-                            "payload_len": r.doc.payload.len(),
-                        })).collect();
+                        let items: Vec<Value> = recs
+                            .iter()
+                            .map(|r| {
+                                json!({
+                                    "key": r.doc.key, "layer": r.doc.layer.as_str(),
+                                    "state": format!("{:?}", r.state),
+                                    "validity": r.validity,
+                                    "payload_len": r.doc.payload.len(),
+                                })
+                            })
+                            .collect();
                         let text = format!(
                             "delta(node={node},since={since},skip={skip},page={page_size}): {} record(s) de {total}",
                             recs.len()
                         );
-                        let mut result = mcp_tool_result(&text, json!({
-                            "node": node, "since": since, "records": items,
-                            "page_size": page_size, "truncated": next.is_some(),
-                            "nextCursor": next,
-                        }), false);
+                        let mut result = mcp_tool_result(
+                            &text,
+                            json!({
+                                "node": node, "since": since, "records": items,
+                                "page_size": page_size, "truncated": next.is_some(),
+                                "nextCursor": next,
+                            }),
+                            false,
+                        );
                         if let Some(n) = next {
                             result["nextCursor"] = json!(n);
                         }
@@ -3878,14 +4089,21 @@ fn main() {
                             args["include_resolution"].as_bool().unwrap_or(false);
                         match db.changes_since_with(since, limit, include_resolution) {
                             Ok(page) => {
-                                let items: Vec<Value> = page.changes.iter().map(|c| json!({
-                                    "key": c.key, "tick": c.tick,
-                                    "memory_id": c.memory_id, "version_id": c.version_id,
-                                    "deleted": c.deleted,
-                                })).collect();
+                                let items: Vec<Value> = page
+                                    .changes
+                                    .iter()
+                                    .map(|c| {
+                                        json!({
+                                            "key": c.key, "tick": c.tick,
+                                            "memory_id": c.memory_id, "version_id": c.version_id,
+                                            "deleted": c.deleted,
+                                        })
+                                    })
+                                    .collect();
                                 let text = format!(
                                     "changes_since(since={since}): {} mudanca(s), next_cursor={}",
-                                    items.len(), page.next_cursor
+                                    items.len(),
+                                    page.next_cursor
                                 );
                                 // v1.7.0: `false` = mapa 1.6.x byte-identico (sem
                                 // a chave `resolutions`); `true` junta a cadeia no
@@ -3928,7 +4146,11 @@ fn main() {
                             continue;
                         }
                         let Some(authority) = authority.filter(|v| *v <= 255) else {
-                            send(&error_response(&id, -32602, "parametro 'authority' obrigatorio (0..=255)"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'authority' obrigatorio (0..=255)",
+                            ));
                             continue;
                         };
                         match db.set_authority(key, authority as u8) {
@@ -3970,7 +4192,10 @@ fn main() {
                             "contradicts" => neural_sgdb::RelationKind::Contradicts,
                             "derived_from" => neural_sgdb::RelationKind::DerivedFrom,
                             "supersedes" => neural_sgdb::RelationKind::Supersedes,
-                            _ => { send(&error_response(&id, -32602, "kind invalido")); continue; }
+                            _ => {
+                                send(&error_response(&id, -32602, "kind invalido"));
+                                continue;
+                            }
                         };
                         match db.associate(a, kind, b) {
                             Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -3986,8 +4211,14 @@ fn main() {
                             continue;
                         }
                         let rels = db.related_to(key);
-                        let text = if rels.is_empty() { "sem relacoes".into() }
-                            else { rels.iter().map(|(k, t)| format!("{k:?} -> {t}")).collect::<Vec<_>>().join("\n") };
+                        let text = if rels.is_empty() {
+                            "sem relacoes".into()
+                        } else {
+                            rels.iter()
+                                .map(|(k, t)| format!("{k:?} -> {t}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
                         send(&json!({"jsonrpc":"2.0","id":id,"result":{
                             "content":[{"type":"text","text":text}],"isError":false}}));
                     }
@@ -3998,8 +4229,11 @@ fn main() {
                             continue;
                         }
                         let cs = db.contradicts(key);
-                        let text = if cs.is_empty() { "sem contradicoes".into() }
-                            else { cs.join("\n") };
+                        let text = if cs.is_empty() {
+                            "sem contradicoes".into()
+                        } else {
+                            cs.join("\n")
+                        };
                         send(&json!({"jsonrpc":"2.0","id":id,"result":{
                             "content":[{"type":"text","text":text}],"isError":false}}));
                     }
@@ -4007,7 +4241,11 @@ fn main() {
                         let old = args["old"].as_str().unwrap_or("");
                         let new = args["new"].as_str().unwrap_or("");
                         if old.is_empty() || new.is_empty() {
-                            send(&error_response(&id, -32602, "parametros 'old' e 'new' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'old' e 'new' obrigatorios",
+                            ));
                             continue;
                         }
                         // Triagem #2 ISSUE 1 (P0): o core valida que AMBAS as
@@ -4016,10 +4254,12 @@ fn main() {
                         // devolve as KEYS no structuredContent — não o texto
                         // ecoado do parâmetro new.
                         match db.supersede(old, new) {
-                            Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(
+                            Ok(()) => {
+                                send(&json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(
                                 &format!("{old} superseded por {new}"),
                                 json!({"old": old, "new": new, "state": "superseded"}),
-                                false)})),
+                                false)}))
+                            }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
@@ -4038,7 +4278,11 @@ fn main() {
                             .as_str()
                             .and_then(|c| c.parse().ok())
                             .unwrap_or(0);
-                        let cs_all = if open_only { db.conflicts_open() } else { db.conflicts() };
+                        let cs_all = if open_only {
+                            db.conflicts_open()
+                        } else {
+                            db.conflicts()
+                        };
                         let total = cs_all.len();
                         let cs: Vec<_> = cs_all.into_iter().skip(skip).take(page_size).collect();
                         let next = if skip + cs.len() < total {
@@ -4046,22 +4290,45 @@ fn main() {
                         } else {
                             None
                         };
-                        let text = if cs.is_empty() { "nenhum conflito persistido".into() }
-                            else { cs.iter().map(|c| format!(
-                                "{} [{:?}] {} :: candidatos={} nodos={:?} records={}",
-                                c.conflict_id, c.status, c.subject,
-                                c.candidates.join(", "), c.nodes, c.records.len()))
-                                .collect::<Vec<_>>().join("
-") };
-                        let items: Vec<Value> = cs.iter().map(|c| json!({
-                            "conflict_id": c.conflict_id, "subject": c.subject,
-                            "status": format!("{:?}", c.status),
-                            "candidates": c.candidates.len(), "nodes": c.nodes,
-                        })).collect();
-                        let mut result = mcp_tool_result(&text, json!({
-                            "conflicts": items, "total": total,
-                            "truncated": next.is_some(), "nextCursor": next,
-                        }), false);
+                        let text = if cs.is_empty() {
+                            "nenhum conflito persistido".into()
+                        } else {
+                            cs.iter()
+                                .map(|c| {
+                                    format!(
+                                        "{} [{:?}] {} :: candidatos={} nodos={:?} records={}",
+                                        c.conflict_id,
+                                        c.status,
+                                        c.subject,
+                                        c.candidates.join(", "),
+                                        c.nodes,
+                                        c.records.len()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(
+                                    "
+",
+                                )
+                        };
+                        let items: Vec<Value> = cs
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "conflict_id": c.conflict_id, "subject": c.subject,
+                                    "status": format!("{:?}", c.status),
+                                    "candidates": c.candidates.len(), "nodes": c.nodes,
+                                })
+                            })
+                            .collect();
+                        let mut result = mcp_tool_result(
+                            &text,
+                            json!({
+                                "conflicts": items, "total": total,
+                                "truncated": next.is_some(), "nextCursor": next,
+                            }),
+                            false,
+                        );
                         if let Some(n) = next {
                             result["nextCursor"] = json!(n);
                         }
@@ -4071,7 +4338,11 @@ fn main() {
                         let cid = args["conflict_id"].as_str().unwrap_or("");
                         let winner = args["winner_version_id"].as_str().unwrap_or("");
                         if cid.is_empty() || winner.is_empty() {
-                            send(&error_response(&id, -32602, "parametros 'conflict_id' e 'winner_version_id' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'conflict_id' e 'winner_version_id' obrigatorios",
+                            ));
                             continue;
                         }
                         match db.resolve_conflict(cid, winner) {
@@ -4088,7 +4359,11 @@ fn main() {
                         let b = args["b"].as_str().unwrap_or("");
                         let target = args["target"].as_str().unwrap_or("");
                         if a.is_empty() || b.is_empty() {
-                            send(&error_response(&id, -32602, "parametros 'a' e 'b' obrigatorios"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametros 'a' e 'b' obrigatorios",
+                            ));
                             continue;
                         }
                         match db.merge_memories(a, b, target) {
@@ -4162,7 +4437,8 @@ fn main() {
                                         })).collect::<Vec<_>>(),
                                         "note": "read-only — curate manual (expire_ttl/decay/forget/supersede); nao auto-forget"
                                     });
-                                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                    let text =
+                                        serde_json::to_string_pretty(&payload).unwrap_or_default();
                                     send(&json!({"jsonrpc":"2.0","id":id,"result":
                                         mcp_tool_result(&text, payload, false)}));
                                 }
@@ -4201,7 +4477,8 @@ fn main() {
                                         "oldest_overdue_key": oldest_key,
                                         "oldest_overdue_ms": oldest_ms,
                                     });
-                                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                    let text =
+                                        serde_json::to_string_pretty(&payload).unwrap_or_default();
                                     send(&json!({"jsonrpc":"2.0","id":id,"result":
                                         mcp_tool_result(&text, payload, false)}));
                                 }
@@ -4216,15 +4493,21 @@ fn main() {
                         }
                     }
                     "diary" => {
-                        let node = args["node_id"].as_u64().map(|n| n as u8).unwrap_or(db.node_id());
+                        let node = args["node_id"]
+                            .as_u64()
+                            .map(|n| n as u8)
+                            .unwrap_or(db.node_id());
                         let limit = args["limit"].as_u64().unwrap_or(10) as usize;
                         match db.diary(node, limit) {
                             Ok(entries) => {
                                 let text = if entries.is_empty() {
                                     format!("sem episodios L2 do agente {node}")
                                 } else {
-                                    entries.iter().map(|(k, p)| format!("{} | {}", k, p))
-                                        .collect::<Vec<_>>().join("\n")
+                                    entries
+                                        .iter()
+                                        .map(|(k, p)| format!("{} | {}", k, p))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 };
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":text}],"isError":false}}));
@@ -4234,16 +4517,26 @@ fn main() {
                         }
                     }
                     "profile" => {
-                        let node = args["node_id"].as_u64().map(|n| n as u8).unwrap_or(db.node_id());
+                        let node = args["node_id"]
+                            .as_u64()
+                            .map(|n| n as u8)
+                            .unwrap_or(db.node_id());
                         let limit = args["limit"].as_u64().unwrap_or(10) as usize;
                         match db.profile(node, limit) {
                             Ok(facts) => {
                                 let text = if facts.is_empty() {
                                     format!("sem fatos estaveis do agente {node}")
                                 } else {
-                                    facts.iter().map(|(k, imp, conf, p)| {
-                                        format!("{} [imp={:.2} conf={:.2}] | {}", k, imp, conf, p)
-                                    }).collect::<Vec<_>>().join("\n")
+                                    facts
+                                        .iter()
+                                        .map(|(k, imp, conf, p)| {
+                                            format!(
+                                                "{} [imp={:.2} conf={:.2}] | {}",
+                                                k, imp, conf, p
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 };
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":text}],"isError":false}}));
@@ -4269,7 +4562,9 @@ fn main() {
                     "decay" => {
                         let now = args["now"].as_u64().unwrap_or(0);
                         let cfg = neural_sgdb::DecayConfig {
-                            half_life_ms: args["half_life_ms"].as_u64().unwrap_or(30 * 24 * 3600 * 1000),
+                            half_life_ms: args["half_life_ms"]
+                                .as_u64()
+                                .unwrap_or(30 * 24 * 3600 * 1000),
                             floor: args["floor"].as_f64().unwrap_or(0.05) as f32,
                             decay_state_at: args["decay_state_at"].as_f64().unwrap_or(0.05) as f32,
                             decay_confidence: args["decay_confidence"].as_bool().unwrap_or(true),
@@ -4348,12 +4643,12 @@ fn main() {
                                     r.entries, r.last_seq
                                 );
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "content":[{"type":"text","text":text}],"isError":false,
-                                    "structuredContent": json!({
-                                        "entries": r.entries, "chain_intact": r.chain_intact,
-                                        "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq,
-                                        "tail_truncated": r.tail_truncated, "anchor_ok": r.anchor_ok
-                                    })}}));
+                                "content":[{"type":"text","text":text}],"isError":false,
+                                "structuredContent": json!({
+                                    "entries": r.entries, "chain_intact": r.chain_intact,
+                                    "digest_matches_last": r.digest_matches_last, "last_seq": r.last_seq,
+                                    "tail_truncated": r.tail_truncated, "anchor_ok": r.anchor_ok
+                                })}}));
                             }
                             Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
@@ -4382,9 +4677,8 @@ fn main() {
                         let key = args["key"].as_str().unwrap_or("");
                         let class_s = args["class"].as_str().unwrap_or("");
                         let Some(class) = neural_sgdb::AttentionClass::from_label(class_s) else {
-                            let e = format!(
-                                "class invalida (critical|urgent|verify|watch): {class_s}"
-                            );
+                            let e =
+                                format!("class invalida (critical|urgent|verify|watch): {class_s}");
                             send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":e}],"isError":true,
                                 "structuredContent":{"error":{"code":"invalid_params","message":e}}}}));
@@ -4413,7 +4707,8 @@ fn main() {
                                 });
                                 let text = format!(
                                     "attention {key} -> {} (due_at={})",
-                                    rec.class.as_str(), rec.due_at
+                                    rec.class.as_str(),
+                                    rec.due_at
                                 );
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":
                                     mcp_tool_result(&text, payload, false)}));
@@ -4436,7 +4731,8 @@ fn main() {
                                     "key": key, "class": rec.class.as_str(),
                                     "ack_tick": rec.ack_tick, "state": "acknowledged",
                                 });
-                                let text = format!("attention {key} fechada (ack_tick={})", rec.ack_tick);
+                                let text =
+                                    format!("attention {key} fechada (ack_tick={})", rec.ack_tick);
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":
                                     mcp_tool_result(&text, payload, false)}));
                             }
@@ -4450,24 +4746,30 @@ fn main() {
                     }
                     "attention" => {
                         let now = args["now"].as_u64().unwrap_or_else(host_now);
-                        let class = args["class"].as_str().and_then(neural_sgdb::AttentionClass::from_label);
+                        let class = args["class"]
+                            .as_str()
+                            .and_then(neural_sgdb::AttentionClass::from_label);
                         let include_acknowledged =
                             args["include_acknowledged"].as_bool().unwrap_or(false);
                         let limit = args["limit"].as_u64().unwrap_or(20) as usize;
                         match db.list_attention(now, class, include_acknowledged, limit) {
                             Ok(page) => {
-                                let items: Vec<Value> = page.items.iter().map(|it| {
-                                    json!({
-                                        "key": it.key,
-                                        "class": it.record.class.as_str(),
-                                        "state": it.record.state_at(now).as_str(),
-                                        "set_tick": it.record.set_tick,
-                                        "due_at": it.record.due_at,
-                                        "due_in_ms": it.record.due_in_ms(now),
-                                        "ack_tick": it.record.ack_tick,
-                                        "reason": it.record.reason,
+                                let items: Vec<Value> = page
+                                    .items
+                                    .iter()
+                                    .map(|it| {
+                                        json!({
+                                            "key": it.key,
+                                            "class": it.record.class.as_str(),
+                                            "state": it.record.state_at(now).as_str(),
+                                            "set_tick": it.record.set_tick,
+                                            "due_at": it.record.due_at,
+                                            "due_in_ms": it.record.due_in_ms(now),
+                                            "ack_tick": it.record.ack_tick,
+                                            "reason": it.record.reason,
+                                        })
                                     })
-                                }).collect();
+                                    .collect();
                                 let payload = json!({
                                     "experimental": true,
                                     "now": now,
@@ -4500,7 +4802,10 @@ fn main() {
                         let key = args["key"].as_str().unwrap_or("");
                         // expires_at absoluto (ms) — contrato: o HOST decide quando expira;
                         // fallback "now" = expirar imediatamente (legado). NUNCA "seq" (rollback).
-                        let exp = args["expires_at"].as_u64().or(args["now"].as_u64()).unwrap_or(0);
+                        let exp = args["expires_at"]
+                            .as_u64()
+                            .or(args["now"].as_u64())
+                            .unwrap_or(0);
                         match db.set_ttl(key, exp) {
                             Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":format!("ttl {key} -> {exp}")}],"isError":false}})),
@@ -4524,7 +4829,9 @@ fn main() {
                     }
                     "set_event" => {
                         let key = args["key"].as_str().unwrap_or("");
-                        let state = args["target"].as_str().unwrap_or(args["new"].as_str().unwrap_or(""));
+                        let state = args["target"]
+                            .as_str()
+                            .unwrap_or(args["new"].as_str().unwrap_or(""));
                         let end = args["now"].as_u64().unwrap_or(0);
                         match db.set_event(key, state, end) {
                             Ok(()) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
@@ -4544,11 +4851,17 @@ fn main() {
                         }
                     }
                     "timeline" => {
-                        let state = args["target"].as_str().unwrap_or(args["key"].as_str().unwrap_or(""));
+                        let state = args["target"]
+                            .as_str()
+                            .unwrap_or(args["key"].as_str().unwrap_or(""));
                         let limit = args["limit"].as_u64().unwrap_or(20) as usize;
                         match db.recall_timeline(state, limit) {
                             Ok(tl) => {
-                                let text = tl.iter().map(|(k, w)| format!("- {k} valid={w:?}")).collect::<Vec<_>>().join("\n");
+                                let text = tl
+                                    .iter()
+                                    .map(|(k, w)| format!("- {k} valid={w:?}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":if text.is_empty() { "(vazio)".into() } else { text }}],"isError":false}}))
                             }
@@ -4607,12 +4920,19 @@ fn main() {
                     "recall_ann" => {
                         let k = args["limit"].as_u64().unwrap_or(5) as usize;
                         let emb = match args["embedding"].as_array() {
-                            Some(a) => a.iter().filter_map(|v| v.as_f64().map(|x| x as f32)).collect::<Vec<_>>(),
+                            Some(a) => a
+                                .iter()
+                                .filter_map(|v| v.as_f64().map(|x| x as f32))
+                                .collect::<Vec<_>>(),
                             None => Vec::new(),
                         };
                         match db.recall_ann_ivf(&emb, k, 0, 1) {
                             Ok(hits) => {
-                                let text = hits.iter().map(|h| format!("- {} | {} (d={:.3})", h.key, h.text, h.dist)).collect::<Vec<_>>().join("\n");
+                                let text = hits
+                                    .iter()
+                                    .map(|h| format!("- {} | {} (d={:.3})", h.key, h.text, h.dist))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":if text.is_empty() { "(vazio)".into() } else { text }}],"isError":false}}))
                             }
@@ -4620,19 +4940,19 @@ fn main() {
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
                     }
-                    "commit_run" => {
-                        match mcp_commit_run(&mut db, args) {
-                            Ok((text, structured)) => send(&json!({"jsonrpc":"2.0","id":id,"result":
+                    "commit_run" => match mcp_commit_run(&mut db, args) {
+                        Ok((text, structured)) => send(&json!({"jsonrpc":"2.0","id":id,"result":
                                 mcp_tool_result(&text, structured, false)})),
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                        Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":e}],"isError":true}})),
-                        }
-                    }
+                    },
                     "deprecate_run" => {
                         let filter = mcp_scope_filter(args);
                         let archive = args["archive_episodic"].as_bool().unwrap_or(true);
                         let now = args["now"].as_u64().unwrap_or(0);
-                        let ttl = args["ttl_episodic_ms"].as_u64().map(|ms| now.saturating_add(ms));
+                        let ttl = args["ttl_episodic_ms"]
+                            .as_u64()
+                            .map(|ms| now.saturating_add(ms));
                         match db.deprecate_run(&filter, archive, ttl) {
                             Ok(r) => {
                                 let text = format!(
@@ -4709,8 +5029,11 @@ fn main() {
                         let text = if issues.is_empty() {
                             "banco saudavel (nenhum issue de integridade)".into()
                         } else {
-                            issues.iter().map(|i| format!("[{}] {}", i.key, i.message))
-                                .collect::<Vec<_>>().join("\n")
+                            issues
+                                .iter()
+                                .map(|i| format!("[{}] {}", i.key, i.message))
+                                .collect::<Vec<_>>()
+                                .join("\n")
                         };
                         send(&json!({"jsonrpc":"2.0","id":id,"result":
                             mcp_tool_result(&text, structured, false)}));
@@ -4727,15 +5050,17 @@ fn main() {
                         let mut answers: Vec<Value> = Vec::new();
                         let questions = args["questions"].as_array().cloned().unwrap_or_default();
                         if questions.is_empty() {
-                            send(&error_response(&id, -32602,
-                                "decide requer questions[] (perguntas com espaços fechados)"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "decide requer questions[] (perguntas com espaços fechados)",
+                            ));
                             continue;
                         }
                         'outer: for (qi, q) in questions.iter().enumerate() {
                             let ask = q["ask"].as_str().unwrap_or("");
-                            let fail = |m: &str| -> Value {
-                                json!({"index": qi, "ask": ask, "error": m})
-                            };
+                            let fail =
+                                |m: &str| -> Value { json!({"index": qi, "ask": ask, "error": m}) };
                             let ans = match ask {
                                 // Suficiência de evidência (Eq. 21 do paper): o
                                 // probe do ADR-0012 vira resposta tipada, e o
@@ -4948,8 +5273,11 @@ fn main() {
                             .map(|a| a.iter().filter_map(|n| n.as_str()).collect())
                             .unwrap_or_default();
                         if namespaces.is_empty() {
-                            send(&error_response(&id, -32602,
-                                "parametro 'namespaces' obrigatorio (lista nao-vazia de entities)"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'namespaces' obrigatorio (lista nao-vazia de entities)",
+                            ));
                             continue;
                         }
                         match db.set_trigger(pattern, &namespaces) {
@@ -4968,7 +5296,11 @@ fn main() {
                     "forget_trigger" => {
                         let pattern = args["pattern"].as_str().unwrap_or("");
                         if pattern.is_empty() {
-                            send(&error_response(&id, -32602, "parametro 'pattern' obrigatorio"));
+                            send(&error_response(
+                                &id,
+                                -32602,
+                                "parametro 'pattern' obrigatorio",
+                            ));
                             continue;
                         }
                         match db.forget_trigger(pattern) {
@@ -4994,18 +5326,32 @@ fn main() {
                         };
                         match listed {
                             Ok(rules) => {
-                                let rows: Vec<Value> = rules.iter().map(|r| json!({
-                                    "pattern": r.pattern,
-                                    "namespaces": r.namespaces
-                                })).collect();
+                                let rows: Vec<Value> = rules
+                                    .iter()
+                                    .map(|r| {
+                                        json!({
+                                            "pattern": r.pattern,
+                                            "namespaces": r.namespaces
+                                        })
+                                    })
+                                    .collect();
                                 let text = if rules.is_empty() {
                                     match path {
                                         Some(p) => format!("nenhuma regra de ativacao casa com '{p}'"),
                                         None => "nenhuma regra de ativacao registrada (curate op=set_trigger)".into(),
                                     }
                                 } else {
-                                    rules.iter().map(|r| format!("- {} -> {}", r.pattern, r.namespaces.join(", ")))
-                                        .collect::<Vec<_>>().join("\n")
+                                    rules
+                                        .iter()
+                                        .map(|r| {
+                                            format!(
+                                                "- {} -> {}",
+                                                r.pattern,
+                                                r.namespaces.join(", ")
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 };
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                     "content":[{"type":"text","text":text}],
@@ -5022,8 +5368,13 @@ fn main() {
                     }
                     "recall_candidates" => {
                         let query = args["query"].as_str().unwrap_or("");
-                        let ents: Vec<String> = args["entities"].as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        let ents: Vec<String> = args["entities"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         let ent_refs: Vec<&str> = ents.iter().map(|s| s.as_str()).collect();
                         let at = args["at"].as_u64().unwrap_or_else(|| {
@@ -5044,9 +5395,19 @@ fn main() {
                                 let text = if cands.is_empty() {
                                     "nenhum candidato".into()
                                 } else {
-                                    cands.iter().map(|c| format!("- {} | lex={:.2} ents={} rrf={:.4}",
-                                        c.key, c.lex_overlap, c.shared_entities.join(","), c.rrf))
-                                        .collect::<Vec<_>>().join("\n")
+                                    cands
+                                        .iter()
+                                        .map(|c| {
+                                            format!(
+                                                "- {} | lex={:.2} ents={} rrf={:.4}",
+                                                c.key,
+                                                c.lex_overlap,
+                                                c.shared_entities.join(","),
+                                                c.rrf
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 };
                                 send(&json!({"jsonrpc":"2.0","id":id,"result":
                                     mcp_tool_result(&text, structured, false)}));
@@ -5055,14 +5416,12 @@ fn main() {
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
                     }
-                    "era_report" => {
-                        match db.era_report_lines() {
-                            Ok(lines) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                    "era_report" => match db.era_report_lines() {
+                        Ok(lines) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":lines.join("\n")}],"isError":false}})),
-                            Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                        Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
-                        }
-                    }
+                    },
                     _ => send(&unknown_tool_error(&id, &name)),
                 }
                 // v1.2.0 (d) — ADR-0009 §5: gatilho metrics-gated de
@@ -5075,8 +5434,9 @@ fn main() {
                 if snapshot_policy != IndexSnapshotPolicy::Off {
                     let writes_now = db.metrics().memory_writes;
                     let stale = writes_now.saturating_sub(writes_since_idx_persist);
-                    let threshold =
-                        idx_snapshot_stale_threshold(db.metrics().open_rebuild_ms_last.max(open_ms_at_start));
+                    let threshold = idx_snapshot_stale_threshold(
+                        db.metrics().open_rebuild_ms_last.max(open_ms_at_start),
+                    );
                     if stale >= threshold {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -5168,7 +5528,8 @@ mod tests {
         for i in 0..12 {
             let t = format!("memoria de teste numero {:02} {}", i, "overlap comum");
             texts.push(t.clone());
-            db.remember_semantic(&format!("k{:02}", i), &t, &[1.0, -1.0, 1.0, -1.0]).unwrap();
+            db.remember_semantic(&format!("k{:02}", i), &t, &[1.0, -1.0, 1.0, -1.0])
+                .unwrap();
         }
         let q = [1.0, -1.0, 1.0, -1.0];
         // "top-k completo" = o teto antigo (100); lazy = off+size+1 por página
@@ -5178,7 +5539,10 @@ mod tests {
         let mut cursor: Option<String> = None;
         let mut collected = Vec::new();
         for _ in 0..5 {
-            let off = cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+            let off = cursor
+                .as_deref()
+                .and_then(|c| c.parse::<usize>().ok())
+                .unwrap_or(0);
             let size = 3usize;
             let need = off.saturating_add(size).saturating_add(1);
             let all = db.recall(&q, need).unwrap();
@@ -5205,7 +5569,10 @@ mod tests {
     fn mcp_contract_tool_count() {
         assert_eq!(EXPECTED_MCP_TOOL_COUNT, 5);
         assert_eq!(mcp_listed_tools().as_array().map(|a| a.len()), Some(5));
-        assert_eq!(expand_tool("era_report", &serde_json::json!({})), "era_report");
+        assert_eq!(
+            expand_tool("era_report", &serde_json::json!({})),
+            "era_report"
+        );
         assert_eq!(
             expand_tool("health", &serde_json::json!({"view":"era"})),
             "era_report"
@@ -5219,10 +5586,7 @@ mod tests {
             "reinforce"
         );
         assert_eq!(
-            expand_tool(
-                "recall",
-                &serde_json::json!({"entities":["doc/protocol"]})
-            ),
+            expand_tool("recall", &serde_json::json!({"entities":["doc/protocol"]})),
             "recall_entities"
         );
         // v1.5.0: as ops de trigger sao curate ops (nao tools novas)
@@ -5250,13 +5614,22 @@ mod tests {
         };
         let curate = find("curate");
         for op in ["set_trigger", "forget_trigger", "triggers"] {
-            assert!(curate.contains(&format!("\"{op}\"")), "op {op} nao anunciada");
+            assert!(
+                curate.contains(&format!("\"{op}\"")),
+                "op {op} nao anunciada"
+            );
         }
         for arg in ["pattern", "namespaces"] {
-            assert!(curate.contains(&format!("\"{arg}\"")), "arg {arg} nao anunciado");
+            assert!(
+                curate.contains(&format!("\"{arg}\"")),
+                "arg {arg} nao anunciado"
+            );
         }
         let recall = find("recall");
-        assert!(recall.contains("\"path\""), "arg path nao anunciado no recall");
+        assert!(
+            recall.contains("\"path\""),
+            "arg path nao anunciado no recall"
+        );
     }
 
     /// A superficie de alias e uma TABELA, nao prosa. Antes isto era "os 23
@@ -5301,7 +5674,10 @@ mod tests {
         partition.sort_unstable();
         let mut surface: Vec<&str> = ALIAS_SURFACE.to_vec();
         surface.sort_unstable();
-        assert_eq!(partition, surface, "CORE+DEPRECATED diverge de ALIAS_SURFACE");
+        assert_eq!(
+            partition, surface,
+            "CORE+DEPRECATED diverge de ALIAS_SURFACE"
+        );
         assert!(
             CORE_ALIASES.iter().all(|t| !DEPRECATED_ALIASES.contains(t)),
             "alias em ambas as listas"
@@ -5320,10 +5696,16 @@ mod tests {
         assert!(f.contains(&format!("**{}** tools", EXPECTED_MCP_TOOL_COUNT)));
         assert!(f.contains(&format!("**{}** aliases", ALIAS_SURFACE.len())));
         for t in LISTED_TOOLS {
-            assert!(f.contains(&format!("`{t}`")), "tool {t} ausente do fragmento");
+            assert!(
+                f.contains(&format!("`{t}`")),
+                "tool {t} ausente do fragmento"
+            );
         }
         for t in ALIAS_SURFACE {
-            assert!(f.contains(&format!("`{t}`")), "alias {t} ausente do fragmento");
+            assert!(
+                f.contains(&format!("`{t}`")),
+                "alias {t} ausente do fragmento"
+            );
         }
         // a particao curada/deprecada cobre EXATAMENTE a surface
         assert_eq!(
@@ -5367,9 +5749,8 @@ mod tests {
     fn contract_json_is_pinned() {
         let doc: Value =
             serde_json::from_str(&contract_document()).expect("contract_document é JSON");
-        let disk = std::fs::read_to_string("contract.json").unwrap_or_else(|_| {
-            panic!("contract.json ausente — é a superfície pública P0.2")
-        });
+        let disk = std::fs::read_to_string("contract.json")
+            .unwrap_or_else(|_| panic!("contract.json ausente — é a superfície pública P0.2"));
         let disk: Value = serde_json::from_str(&disk).expect("contract.json é JSON");
         assert_eq!(doc, disk, "contract.json desatualizado vs o servidor");
     }
@@ -5385,7 +5766,9 @@ mod tests {
             "typo de 1 char deve ser corrigido"
         );
         assert!(
-            did_you_mean("remember_episodic").iter().any(|s| s == "remember_episodic"),
+            did_you_mean("remember_episodic")
+                .iter()
+                .any(|s| s == "remember_episodic"),
             "nome legado real e sugerido"
         );
         assert!(
@@ -5416,7 +5799,9 @@ mod tests {
         assert_eq!(v["error"]["data"]["tool"], "recal");
         assert_eq!(v["error"]["data"]["alias_count"], 40);
         assert_eq!(
-            v["error"]["data"]["listed_tools"].as_array().map(|a| a.len()),
+            v["error"]["data"]["listed_tools"]
+                .as_array()
+                .map(|a| a.len()),
             Some(5)
         );
         let hints = v["error"]["data"]["did_you_mean"].as_array().unwrap();
@@ -5441,7 +5826,11 @@ mod tests {
         let h = db.health();
         assert_eq!(h.open_rebuild_ms_max >= h.open_rebuild_ms_last, true);
         assert!(h.opens >= 1);
-        assert_ne!(db.index_fingerprint(), 0, "fingerprint de corpus nao-trivial");
+        assert_ne!(
+            db.index_fingerprint(),
+            0,
+            "fingerprint de corpus nao-trivial"
+        );
     }
 
     #[test]
@@ -5452,8 +5841,14 @@ mod tests {
             embedder_model_id_for("multilingual"),
             Some("paraphrase-multilingual-MiniLM-L12-v2-384")
         );
-        assert_eq!(embedder_model_id_for("candle"), embedder_model_id_for("multilingual"));
-        assert_eq!(embedder_model_id_for("onnx"), embedder_model_id_for("local"));
+        assert_eq!(
+            embedder_model_id_for("candle"),
+            embedder_model_id_for("multilingual")
+        );
+        assert_eq!(
+            embedder_model_id_for("onnx"),
+            embedder_model_id_for("local")
+        );
         assert_eq!(embedder_model_id_for("demo"), Some("demo-256"));
         assert_eq!(embedder_model_id_for("none"), None);
         assert_eq!(embedder_model_id_for(""), None);
@@ -5490,11 +5885,9 @@ mod tests {
         );
         assert!(denied.unwrap_err().contains("ADR-0008"));
         // demo conta como fonte para mode explicito.
-        let demo_host = resolve_retrieval_mode(
-            &serde_json::json!({"query": "x", "mode": "hybrid"}),
-            "demo",
-        )
-        .unwrap();
+        let demo_host =
+            resolve_retrieval_mode(&serde_json::json!({"query": "x", "mode": "hybrid"}), "demo")
+                .unwrap();
         assert_eq!(demo_host, "hybrid");
     }
 
@@ -5526,7 +5919,10 @@ mod tests {
         let curate = by_name("curate");
         let ops = enum_of(&curate, "inputSchema.properties.op.enum");
         for op in ["set_attention", "ack_attention", "attention"] {
-            assert!(ops.iter().any(|o| o == op), "curate nao anuncia {op}: {ops:?}");
+            assert!(
+                ops.iter().any(|o| o == op),
+                "curate nao anuncia {op}: {ops:?}"
+            );
             // o dispatcher de `curate` casa pelo NOME da op (expand_tool ->
             // arm); anunciar no enum e remapear para outra tool seria o bug.
             assert_eq!(
@@ -5536,12 +5932,18 @@ mod tests {
             );
         }
         let props = &curate["inputSchema"]["properties"];
-        assert!(props["include_resolution"].is_object(), "include_resolution ausente");
+        assert!(
+            props["include_resolution"].is_object(),
+            "include_resolution ausente"
+        );
         assert!(props["class"].is_object());
         assert!(props["include_acknowledged"].is_object());
 
         let health_views = enum_of(by_name("health"), "inputSchema.properties.view.enum");
-        assert!(health_views.iter().any(|v| v == "attention"), "{health_views:?}");
+        assert!(
+            health_views.iter().any(|v| v == "attention"),
+            "{health_views:?}"
+        );
 
         let rem = &by_name("remember")["inputSchema"]["properties"];
         assert!(rem["attention"].is_object());
@@ -5556,7 +5958,11 @@ mod tests {
         use neural_sgdb::attention::AttentionClass;
         let mut db = neural_sgdb::Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
         let out = db
-            .remember_text_with("att/a", "checar o patch", neural_sgdb::RememberOptions::default())
+            .remember_text_with(
+                "att/a",
+                "checar o patch",
+                neural_sgdb::RememberOptions::default(),
+            )
             .unwrap();
         db.set_attention(&out.storage_key, AttentionClass::Verify, 1_000, "teste")
             .unwrap();
@@ -5565,6 +5971,9 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         let acked = db.ack_attention(&out.storage_key, 600).unwrap();
         assert_eq!(acked.ack_tick, 600);
-        assert_eq!(db.list_attention(600, None, false, 10).unwrap().items.len(), 0);
+        assert_eq!(
+            db.list_attention(600, None, false, 10).unwrap().items.len(),
+            0
+        );
     }
 }

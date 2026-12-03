@@ -2,12 +2,15 @@
 //! Measures per-turn wall time (remember + recall + rag) and recall quality:
 //! exact-words vs paraphrase, canonical L2+L4 via demo embedder (trigram).
 
-use neural_sgdb::{Embedder, Sgdb, FileStorage};
-use std::time::Instant;
+use neural_sgdb::{Embedder, FileStorage, Sgdb};
 use std::env::temp_dir;
+use std::time::Instant;
 
 fn main() {
-    let n: usize = std::env::var("N").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+    let n: usize = std::env::var("N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
     let dir = temp_dir().join("nsgdb_agent_sim");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("agent.db");
@@ -40,7 +43,8 @@ fn main() {
                 model_id: None,
                 index_key: false,
             },
-        ).unwrap();
+        )
+        .unwrap();
         // episódico verbatim
         db.remember_episodic(&user, &asst, 1000 + i as u64).unwrap();
         // L4 semântico (era demo 256-dim)
@@ -56,7 +60,8 @@ fn main() {
                 model_id: None,
                 index_key: false,
             },
-        ).unwrap();
+        )
+        .unwrap();
         let t1 = Instant::now();
 
         // recall lexical (default MCP)
@@ -79,36 +84,72 @@ fn main() {
     let p = |f: f64| turn_ms[((f * (n - 1) as f64) as usize).min(n - 1)];
     println!("agent loop n={n} (FileStorage, scope=user/ana)");
     println!("  turn total   P50={:.2}ms P99={:.2}ms", p(0.50), p(0.99));
-    println!("    remember     avg={:.2}ms (L3+L2episodic+L4 per turn)", remember_ms / n as f64);
-    println!("    recall x2    avg={:.2}ms (lexical+semantic)", recall_ms / n as f64);
+    println!(
+        "    remember     avg={:.2}ms (L3+L2episodic+L4 per turn)",
+        remember_ms / n as f64
+    );
+    println!(
+        "    recall x2    avg={:.2}ms (lexical+semantic)",
+        recall_ms / n as f64
+    );
     println!("    rag_context  avg={:.2}ms", rag_ms / n as f64);
 
     // ── qualidade de recall: exato vs paráfrase ────────────────────────────
     // target: memória 42
     let target_words = "service-42 staging pipeline deploy-42";
-    let exact = db.recall_lexical_scoped(target_words, 3, "user/ana").unwrap();
+    let exact = db
+        .recall_lexical_scoped(target_words, 3, "user/ana")
+        .unwrap();
     let top_exact = exact.first().map(|h| h.key.clone()).unwrap_or_default();
-    println!("recall exact-words: top1={} ({})", top_exact, if top_exact.contains("42") {"HIT"} else {"MISS"});
+    println!(
+        "recall exact-words: top1={} ({})",
+        top_exact,
+        if top_exact.contains("42") {
+            "HIT"
+        } else {
+            "MISS"
+        }
+    );
 
     // paráfrase com palavras DIFERENTES (o caso real do agente)
     let para = "what was the deployment procedure for that one service in the test environment";
     let hits_para = db.recall_lexical_scoped(para, 3, "user/ana").unwrap();
     let top_para = hits_para.first().map(|h| h.key.clone()).unwrap_or_default();
-    println!("recall paraphrase : top1={} ({}), lexical não cobre paráfrase (esperado)", top_para, if top_para.contains("42") {"HIT"} else {"MISS"});
+    println!(
+        "recall paraphrase : top1={} ({}), lexical não cobre paráfrase (esperado)",
+        top_para,
+        if top_para.contains("42") {
+            "HIT"
+        } else {
+            "MISS"
+        }
+    );
     let hits_sem_para = db.recall_scoped(&e(para), 3, "user/ana").unwrap();
-    let top_sem = hits_sem_para.first().map(|h| h.key.clone()).unwrap_or_default();
-    println!("semantic paraphrase: top1={} (demo trigram: sem modelo real, MISS esperado)", top_sem);
+    let top_sem = hits_sem_para
+        .first()
+        .map(|h| h.key.clone())
+        .unwrap_or_default();
+    println!(
+        "semantic paraphrase: top1={} (demo trigram: sem modelo real, MISS esperado)",
+        top_sem
+    );
 
     // contaminação de scope: recall GLOBAL não deve trazer memória de user/ana
     db.set_default_scope(None);
     let leaked = db.recall_lexical(target_words, 5).unwrap();
     let any_leak = leaked.iter().any(|h| h.key.contains("deploy"));
-    println!("scope isolation (global recall, sem scope): {} memórias user/ana no top5 — {}",
+    println!(
+        "scope isolation (global recall, sem scope): {} memórias user/ana no top5 — {}",
         leaked.iter().filter(|h| h.key.contains("deploy")).count(),
-        if any_leak {"VAZAMENTO"} else {"isolado"});
+        if any_leak { "VAZAMENTO" } else { "isolado" }
+    );
 
     let bytes = std::fs::metadata(&path).unwrap().len();
-    println!("  log final: {:.1} MiB ({} turnos)", bytes as f64/1048576.0, n);
+    println!(
+        "  log final: {:.1} MiB ({} turnos)",
+        bytes as f64 / 1048576.0,
+        n
+    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }

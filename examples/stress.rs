@@ -16,9 +16,9 @@
 
 use std::time::Instant;
 
-use neural_sgdb::{FileStorage, InMemory, BqFlatIndex, Sgdb};
 use neural_sgdb::hamming_kernel_name;
 use neural_sgdb::Storage;
+use neural_sgdb::{BqFlatIndex, FileStorage, InMemory, Sgdb};
 
 fn emb(seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_mul(1103515245).wrapping_add(12345);
@@ -73,7 +73,11 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 fn report(name: &str, n: usize, t: std::time::Duration) {
-    let per = if n > 0 { t.as_secs_f64() * 1e9 / n as f64 } else { 0.0 };
+    let per = if n > 0 {
+        t.as_secs_f64() * 1e9 / n as f64
+    } else {
+        0.0
+    };
     println!(
         "  {name:<30} n={n:<8} total={:>9.3}s  {:>7.0} ns/op  {:>10.0} ops/s",
         t.as_secs_f64(),
@@ -106,7 +110,11 @@ fn main() {
                 .unwrap();
         }
         report("remember_semantic", n, t_put.elapsed());
-        assert_eq!(db.scan_prefix("md/L4/").unwrap().len(), n, "L4 indexou tudo");
+        assert_eq!(
+            db.scan_prefix("md/L4/").unwrap().len(),
+            n,
+            "L4 indexou tudo"
+        );
         let bytes = std::fs::metadata(&path).unwrap().len();
         println!(
             "  log file (append-only, sem compact) : {:.1} MiB",
@@ -141,8 +149,15 @@ fn main() {
             }
         }
         let samples = (0..n).step_by(1000).count();
-        report("integridade recall(k=256) amostra", samples, t_integr.elapsed());
-        assert_eq!(found, samples, "match exato deveria ser recuperável com k=256");
+        report(
+            "integridade recall(k=256) amostra",
+            samples,
+            t_integr.elapsed(),
+        );
+        assert_eq!(
+            found, samples,
+            "match exato deveria ser recuperável com k=256"
+        );
         println!("  match exato recuperado            : {found}/{samples}");
     }
 
@@ -152,7 +167,8 @@ fn main() {
         let mut db = Sgdb::open(FileStorage::open(&path).unwrap()).unwrap();
         let t_ex = Instant::now();
         for i in 0..n {
-            db.remember_exchange(&format!("user {i}"), &format!("ai {i}")).unwrap();
+            db.remember_exchange(&format!("user {i}"), &format!("ai {i}"))
+                .unwrap();
         }
         report("remember_exchange (L1 RAM+L2)", n, t_ex.elapsed());
         let t_ck = Instant::now();
@@ -171,10 +187,16 @@ fn main() {
         assert!(db.scan_prefix("md/L4/").unwrap().len() >= n);
         assert!(db.scan_prefix("md/L2/").unwrap().len() >= n);
         let hits = db.recall(&emb(42), 256).unwrap();
-        assert!(hits.iter().any(|h| h.text == "mem-000042"), "reopen perdeu memória");
+        assert!(
+            hits.iter().any(|h| h.text == "mem-000042"),
+            "reopen perdeu memória"
+        );
         assert!(hits.iter().any(|h| h.dist == 0.0));
     }
-    println!("  reopen + rebuild índices        : {:.3}s", t_r.elapsed().as_secs_f64());
+    println!(
+        "  reopen + rebuild índices        : {:.3}s",
+        t_r.elapsed().as_secs_f64()
+    );
     report("seção A+B", 2 * n, t0.elapsed());
     println!();
 
@@ -212,7 +234,8 @@ fn main() {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     let t_im = Instant::now();
     for i in 0..n {
-        db.remember_semantic(&format!("m/{i:06}"), "x", &emb(i as u64)).unwrap();
+        db.remember_semantic(&format!("m/{i:06}"), "x", &emb(i as u64))
+            .unwrap();
     }
     report("InMemory remember_semantic", n, t_im.elapsed());
     assert_eq!(db.bq_len(), n);
@@ -298,7 +321,8 @@ fn main() {
             hits.iter().any(|h| h.text == "de-A-0007"),
             "B não leu a inferência de A"
         );
-        b.remember_semantic("b/resp-1", "de-B-resposta", &emb(0xCAFE)).unwrap();
+        b.remember_semantic("b/resp-1", "de-B-resposta", &emb(0xCAFE))
+            .unwrap();
         b.checkpoint().unwrap();
     }
     {

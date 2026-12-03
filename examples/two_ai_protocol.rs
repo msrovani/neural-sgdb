@@ -34,17 +34,21 @@
 //! rel, embedding da era.
 //! Seção 3 — AI-B usa: parseia JSON verbatim, segue rel, consome o binário cru.
 
-use neural_sgdb::{ContentType, InMemory, MemoryLayer, MemoryDoc, Sgdb};
+use neural_sgdb::{ContentType, InMemory, MemoryDoc, MemoryLayer, Sgdb};
 
 // ── reporter minimal (PASS/FAIL) ────────────────────────────────────────────
 struct Rep {
     checks: Vec<(String, bool, String)>,
 }
 impl Rep {
-    fn new() -> Rep { Rep { checks: Vec::new() } }
+    fn new() -> Rep {
+        Rep { checks: Vec::new() }
+    }
     fn check(&mut self, name: &str, ok: bool, detail: String) {
         println!("{} {}", if ok { "PASS" } else { "FAIL" }, name);
-        if !ok { println!("      {detail}"); }
+        if !ok {
+            println!("      {detail}");
+        }
         self.checks.push((name.to_string(), ok, detail));
     }
     fn done(&self) -> bool {
@@ -110,8 +114,12 @@ fn main() {
 
     // 3. datum BINÁRIO cru (payload não-UTF8 em L3) + entidade p/ recuperar
     let blob: Vec<u8> = vec![0x00, 0xFF, 0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF];
-    db.put(MemoryDoc::new(MemoryLayer::L3EpisodicLong, "bin/checksum", blob.clone()))
-        .unwrap();
+    db.put(MemoryDoc::new(
+        MemoryLayer::L3EpisodicLong,
+        "bin/checksum",
+        blob.clone(),
+    ))
+    .unwrap();
     let sk_bin = "md/L3/bin/checksum";
     db.set_content_type(sk_bin, "binary").unwrap();
     db.set_entities(sk_bin, &["datum/checksum"]).unwrap();
@@ -122,7 +130,8 @@ fn main() {
     );
 
     // 4. datum EMBEDDING da era (o vetor em si — text suprimido na projeção)
-    db.remember_semantic("vec/era", "vetor da era neural-sgdb", &emb_vec).unwrap();
+    db.remember_semantic("vec/era", "vetor da era neural-sgdb", &emb_vec)
+        .unwrap();
     let sk_vec = "md/L4/vec/era";
     db.set_content_type(sk_vec, "embedding").unwrap();
     rep.check(
@@ -141,7 +150,10 @@ fn main() {
 
     // ── Seção 2: IA-B LÊ (hits TIPADOS no recall — itens 1/3/4) ─────────────
     let hits = db.recall(&emb_intent, 4).unwrap();
-    let h_intent = hits.iter().find(|h| h.key == sk_intent).expect("hit da intenção");
+    let h_intent = hits
+        .iter()
+        .find(|h| h.key == sk_intent)
+        .expect("hit da intenção");
     rep.check(
         "AI-B: recall semântico tipa o datum (content_type=Json, texto verbatim)",
         h_intent.content_type == ContentType::Json && h_intent.text.contains("query_status"),
@@ -166,11 +178,17 @@ fn main() {
             && h_num.text == "42"
             && !parse_json("42") // JSON válido que o detector não pega
             && h_num.payload_type == ContentType::Embedding(8),
-        format!("ct={:?} payload={:?}", h_num.content_type, h_num.payload_type),
+        format!(
+            "ct={:?} payload={:?}",
+            h_num.content_type, h_num.payload_type
+        ),
     );
 
     let hits = db.recall_entities(&["datum/checksum"], 4).unwrap();
-    let h_bin = hits.iter().find(|h| h.key == sk_bin).expect("hit do binário");
+    let h_bin = hits
+        .iter()
+        .find(|h| h.key == sk_bin)
+        .expect("hit do binário");
     rep.check(
         "AI-B: recall_entities expõe o binário como type=Binary com text VAZIO",
         h_bin.content_type == ContentType::Binary && h_bin.text.is_empty(),
@@ -188,13 +206,19 @@ fn main() {
     );
 
     let hits = db.recall_lexical("42", 4).unwrap();
-    let h_lex = hits.iter().find(|h| h.rel.as_deref() == Some(sk_num)).expect("companion do '42'");
+    let h_lex = hits
+        .iter()
+        .find(|h| h.rel.as_deref() == Some(sk_num))
+        .expect("companion do '42'");
     rep.check(
         "AI-B: lexical do companion herda a declaração (type=Json) e resolve rel=",
         h_lex.content_type == ContentType::Json
             && h_lex.rel.as_deref() == Some(sk_num)
             && h_lex.payload_type == ContentType::Embedding(8),
-        format!("ct={:?} rel={:?} payload={:?}", h_lex.content_type, h_lex.rel, h_lex.payload_type),
+        format!(
+            "ct={:?} rel={:?} payload={:?}",
+            h_lex.content_type, h_lex.rel, h_lex.payload_type
+        ),
     );
     rep.check(
         "AI-B: hit lexical expõe matched_terms (o porquê do casamento)",
@@ -212,7 +236,10 @@ fn main() {
     );
 
     // 11. segue rel= para o primário e re-usa o vetor com a MESMA dim (era)
-    let prim = db.get(MemoryLayer::L4Semantic, "json/numero").unwrap().unwrap();
+    let prim = db
+        .get(MemoryLayer::L4Semantic, "json/numero")
+        .unwrap()
+        .unwrap();
     rep.check(
         "AI-B: segue rel= e lê o payload do primário (8 floats f32 do modelo)",
         prim.payload.len() == 8 * 4,
@@ -220,7 +247,10 @@ fn main() {
     );
 
     // 12. consome o binário CRU pela key (nunca from_utf8_lossy — bytes exatos)
-    let raw = db.get(MemoryLayer::L3EpisodicLong, "bin/checksum").unwrap().unwrap();
+    let raw = db
+        .get(MemoryLayer::L3EpisodicLong, "bin/checksum")
+        .unwrap()
+        .unwrap();
     rep.check(
         "AI-B: binário consumido cru — bytes idênticos aos que AI-A gravou",
         raw.payload == blob,

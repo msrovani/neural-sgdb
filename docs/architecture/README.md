@@ -5,7 +5,7 @@
 > hits landed in **v1.1.6**; MCP is lexical-first (**ADR-0008**); recall quality
 > ADC-lite + state-first landed in **v1.1.17**; the derived-index oracle
 > (**ADR-0011**, v1.1.21) and adaptive recall (**ADR-0012**, v1.1.22) came after.
-> Feature releases through **v1.7.6** are documented in `CHANGELOG.md` and
+> Feature releases through **v1.7.8** are documented in `CHANGELOG.md` and
 > `docs/api.md`. Sections marked **implemented** reflect code + tests; **remaining**
 > marks honest gaps or deliberate non-goals.
 

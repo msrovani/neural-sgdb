@@ -48,7 +48,9 @@ use crate::crdt::{CrdtState, MemoryDelta, MemorySnapshot, MemoryVersion, SignedE
 
 /// LCG determinístico (mesmo gerador dos demais harnesses P1-4).
 fn lcg(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     *state >> 32
 }
 
@@ -115,7 +117,11 @@ fn sample_meta(state: &mut u64) -> MemoryMeta {
     let mut entities = Vec::with_capacity(nent);
     for _ in 0..nent {
         let elen = 1 + (lcg(state) % 8) as usize;
-        entities.push((0..elen).map(|_| (b'a' + (lcg(state) % 26) as u8) as char).collect());
+        entities.push(
+            (0..elen)
+                .map(|_| (b'a' + (lcg(state) % 26) as u8) as char)
+                .collect(),
+        );
     }
     MemoryMeta {
         memory_id: id.clone(),
@@ -157,7 +163,9 @@ fn sample_audit(state: &mut u64) -> AuditEntry {
     let mut snapshot: Vec<AuditSnapshotItem> = Vec::with_capacity(nsnap);
     for _ in 0..nsnap {
         let sklen = 1 + (lcg(state) % 12) as usize;
-        let sk: String = (0..sklen).map(|_| (b'a' + (lcg(state) % 26) as u8) as char).collect();
+        let sk: String = (0..sklen)
+            .map(|_| (b'a' + (lcg(state) % 26) as u8) as char)
+            .collect();
         let validity = if lcg(state).is_multiple_of(2) {
             Some((lcg(state), lcg(state)))
         } else {
@@ -189,7 +197,9 @@ fn sample_audit(state: &mut u64) -> AuditEntry {
 /// dentro; os testes de bounds cobrem o resto).
 fn lcg_str(state: &mut u64, max: usize) -> String {
     let n = 1 + (lcg(state) % max as u64) as usize;
-    (0..n).map(|_| (b'a' + (lcg(state) % 26) as u8) as char).collect()
+    (0..n)
+        .map(|_| (b'a' + (lcg(state) % 26) as u8) as char)
+        .collect()
 }
 
 fn sample_idx(state: &mut u64) -> IndexSnapshot {

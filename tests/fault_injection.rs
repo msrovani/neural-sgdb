@@ -70,7 +70,9 @@ fn failed_put_preserves_tombstone_and_corpus_mean() {
     let (storage, fail) = flaky();
     let mut db = Sgdb::open(storage).unwrap();
 
-    assert!(db.put(doc(MemoryLayer::L3EpisodicLong, "fx/001", b"ab")).is_ok());
+    assert!(db
+        .put(doc(MemoryLayer::L3EpisodicLong, "fx/001", b"ab"))
+        .is_ok());
     assert!(db.delete("md/L3/fx/001").is_ok());
 
     // Toda escrita de doc falha a partir daqui.
@@ -96,7 +98,9 @@ fn failed_put_never_leaves_doc_unindexed() {
     let (storage, fail) = flaky();
     let mut db = Sgdb::open(storage).unwrap();
 
-    assert!(db.put(doc(MemoryLayer::L4Semantic, "fx/002", b"ab")).is_ok());
+    assert!(db
+        .put(doc(MemoryLayer::L4Semantic, "fx/002", b"ab"))
+        .is_ok());
 
     // A resolucao (side-table) falha DEPOIS de doc/meta/indice.
     *fail.lock().unwrap() = Some(b"sys/resolution/".to_vec());
@@ -107,7 +111,6 @@ fn failed_put_never_leaves_doc_unindexed() {
     let got = db.get(MemoryLayer::L4Semantic, "fx/002").unwrap().unwrap();
     assert_eq!(got.payload, b"cd".to_vec());
     assert!(db.validate().is_empty(), "{:?}", db.validate());
-
 }
 
 // ─── AUD-W3-05: crash-consistency (queda no MEIO da operacao) ─────────────
@@ -203,7 +206,9 @@ fn crash_at_doc_put_leaves_consistent_state() {
     db.put(doc(MemoryLayer::L3EpisodicLong, "fx/c1/001", b"antes"))
         .unwrap();
     *key.lock().unwrap() = Some(b"md/L3/fx/c1/002".to_vec());
-    assert!(db.put(doc(MemoryLayer::L3EpisodicLong, "fx/c1/002", b"novo")).is_err());
+    assert!(db
+        .put(doc(MemoryLayer::L3EpisodicLong, "fx/c1/002", b"novo"))
+        .is_err());
     drop(db);
 
     let mut db = reopen(&map);
@@ -232,7 +237,10 @@ fn crash_at_meta_put_leaves_consistent_state() {
     let mut db = reopen(&map);
     assert!(db.validate().is_empty(), "{:?}", db.validate());
     let hits = db.recall_lexical("texto meta", 5).unwrap();
-    assert!(!hits.is_empty(), "doc do write interrompido sobrevive: {hits:?}");
+    assert!(
+        !hits.is_empty(),
+        "doc do write interrompido sobrevive: {hits:?}"
+    );
 }
 
 #[test]

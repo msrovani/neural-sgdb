@@ -67,7 +67,10 @@ fn bench_writes(n: usize) {
     for i in 0..n {
         db.remember_text_with(
             &format!("w/{i:06}"),
-            &format!("doc {i} v2 rust memory database agent recall token{}", i % 97),
+            &format!(
+                "doc {i} v2 rust memory database agent recall token{}",
+                i % 97
+            ),
             opts(),
         )
         .unwrap();

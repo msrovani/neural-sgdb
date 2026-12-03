@@ -19,7 +19,9 @@ const K: usize = 10;
 const QUERIES: usize = 50;
 
 fn lcg(st: &mut u64) -> f32 {
-    *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *st = st
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     ((*st >> 33) as i32 % 2000) as f32 / 1000.0 - 1.0
 }
 
@@ -60,12 +62,19 @@ fn main() {
     let exact: Vec<Vec<usize>> = queries
         .iter()
         .map(|q| {
-            let mut s: Vec<(usize, f64)> = vectors.iter().enumerate().map(|(i, v)| (i, cosine(q, v))).collect();
+            let mut s: Vec<(usize, f64)> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i, cosine(q, v)))
+                .collect();
             s.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             s.iter().take(K).map(|(i, _)| *i).collect()
         })
         .collect();
-    println!("ground truth exato: {} ms ({QUERIES} queries × {N} vetores)", t.elapsed().as_millis());
+    println!(
+        "ground truth exato: {} ms ({QUERIES} queries × {N} vetores)",
+        t.elapsed().as_millis()
+    );
 
     // Média do corpus + ADC-lite baseline.
     let mut cmean = vec![0f64; DIM];
@@ -97,16 +106,29 @@ fn main() {
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
-            cand.extend(bq.top_k_f32_minus_mean(q, &cmean, K * ov).into_iter().map(|(id, _)| id));
+            cand.extend(
+                bq.top_k_f32_minus_mean(q, &cmean, K * ov)
+                    .into_iter()
+                    .map(|(id, _)| id),
+            );
             cand.sort_unstable();
             cand.dedup();
-            let mut scored: Vec<(u64, f64)> = cand.iter().map(|id| (*id, cosine(q, &vectors[*id as usize]))).collect();
+            let mut scored: Vec<(u64, f64)> = cand
+                .iter()
+                .map(|id| (*id, cosine(q, &vectors[*id as usize])))
+                .collect();
             scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             let top: Vec<u64> = scored.iter().take(K).map(|(i, _)| *i).collect();
-            hit += exact[qi].iter().filter(|i| top.contains(&(**i as u64))).count();
+            hit += exact[qi]
+                .iter()
+                .filter(|i| top.contains(&(**i as u64)))
+                .count();
         }
         let us = t.elapsed().as_nanos() as f64 / QUERIES as f64 / 1000.0;
-        println!("ADC-lite ov={ov:<2}  recall@{K}={:>3.0}%  {us:>8.1} µs/query", hit as f64 * 100.0 / total as f64);
+        println!(
+            "ADC-lite ov={ov:<2}  recall@{K}={:>3.0}%  {us:>8.1} µs/query",
+            hit as f64 * 100.0 / total as f64
+        );
     }
 
     // ── RaBitQ + rerank FP32 dos candidatos ───────────────────────────────
@@ -119,15 +141,25 @@ fn main() {
         let mut hit = 0usize;
         for (qi, q) in queries.iter().enumerate() {
             let rqq = rabitq::prepare_query(q, &cmean);
-            let mut est: Vec<(usize, f32)> = rq.iter().enumerate().map(|(j, e)| (j, rabitq::estimate_cosine(&rqq, e, DIM))).collect();
+            let mut est: Vec<(usize, f32)> = rq
+                .iter()
+                .enumerate()
+                .map(|(j, e)| (j, rabitq::estimate_cosine(&rqq, e, DIM)))
+                .collect();
             est.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             est.truncate(rk);
-            let mut scored: Vec<(usize, f64)> = est.iter().map(|(j, _)| (*j, cosine(q, &vectors[*j]))).collect();
+            let mut scored: Vec<(usize, f64)> = est
+                .iter()
+                .map(|(j, _)| (*j, cosine(q, &vectors[*j])))
+                .collect();
             scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             let top: Vec<usize> = scored.iter().take(K).map(|(j, _)| *j).collect();
             hit += exact[qi].iter().filter(|i| top.contains(i)).count();
         }
-        println!("RaBitQ+rerank ASC   k_rr={rk:<3} recall@{K}={:>3.0}%", hit as f64 * 100.0 / total as f64);
+        println!(
+            "RaBitQ+rerank ASC   k_rr={rk:<3} recall@{K}={:>3.0}%",
+            hit as f64 * 100.0 / total as f64
+        );
     }
 
     for (corr, rk) in [(false, 50usize), (true, 50), (true, 100), (true, 200)] {
@@ -136,10 +168,17 @@ fn main() {
         let t = Instant::now();
         for (qi, q) in queries.iter().enumerate() {
             let rqq = rabitq::prepare_query(q, &cmean);
-            let mut est: Vec<(usize, f32)> = rq.iter().enumerate().map(|(j, e)| (j, rabitq::estimate_cosine(&rqq, e, DIM))).collect();
+            let mut est: Vec<(usize, f32)> = rq
+                .iter()
+                .enumerate()
+                .map(|(j, e)| (j, rabitq::estimate_cosine(&rqq, e, DIM)))
+                .collect();
             est.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             est.truncate(rk);
-            let mut scored: Vec<(usize, f64)> = est.iter().map(|(j, _)| (*j, cosine(q, &vectors[*j]))).collect();
+            let mut scored: Vec<(usize, f64)> = est
+                .iter()
+                .map(|(j, _)| (*j, cosine(q, &vectors[*j])))
+                .collect();
             scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             let top: Vec<usize> = scored.iter().take(K).map(|(j, _)| *j).collect();
             hit += exact[qi].iter().filter(|i| top.contains(i)).count();
@@ -182,9 +221,16 @@ fn main() {
     let truth: Vec<Vec<String>> = queries
         .iter()
         .map(|q| {
-            let mut s: Vec<(usize, f64)> = vectors.iter().enumerate().map(|(i, v)| (i, l2(q, v))).collect();
+            let mut s: Vec<(usize, f64)> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i, l2(q, v)))
+                .collect();
             s.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-            s.iter().take(K).map(|(i, _)| format!("md/L4/v/{i:05}")).collect()
+            s.iter()
+                .take(K)
+                .map(|(i, _)| format!("md/L4/v/{i:05}"))
+                .collect()
         })
         .collect();
     let total = QUERIES * K;
@@ -197,7 +243,10 @@ fn main() {
             hit += truth[qi].iter().filter(|k| got.contains(k)).count();
         }
         let us = t.elapsed().as_nanos() as f64 / QUERIES as f64 / 1000.0;
-        println!("IVF-Flat nprobe={nprobe:<2} recall@{K}={:>3.0}%  {us:>8.1} µs/query (retreino+scan)", hit as f64 * 100.0 / total as f64);
+        println!(
+            "IVF-Flat nprobe={nprobe:<2} recall@{K}={:>3.0}%  {us:>8.1} µs/query (retreino+scan)",
+            hit as f64 * 100.0 / total as f64
+        );
     }
 
     // ── A API do core que já faz exatamente isto: `recall_oversampled` ────
@@ -212,14 +261,25 @@ fn main() {
         let q = &queries[0];
         let hits = db.recall_oversampled(q, K, 128).unwrap();
         println!("query0 exato:  {:?}", truth_keys[0]);
-        println!("query0 core:   {:?}", hits.iter().map(|h| (h.key.clone(), h.dist)).collect::<Vec<_>>());
+        println!(
+            "query0 core:   {:?}",
+            hits.iter()
+                .map(|h| (h.key.clone(), h.dist))
+                .collect::<Vec<_>>()
+        );
         for k in &truth_keys[0] {
             println!(
                 "  exato {k}: cos={:.6}",
-                cosine(q, &vectors[k.rsplit('/').next().unwrap().parse::<usize>().unwrap()])
+                cosine(
+                    q,
+                    &vectors[k.rsplit('/').next().unwrap().parse::<usize>().unwrap()]
+                )
             );
         }
-        println!("  core hits: {:?}", hits.iter().map(|h| (h.score, h.path)).collect::<Vec<_>>());
+        println!(
+            "  core hits: {:?}",
+            hits.iter().map(|h| (h.score, h.path)).collect::<Vec<_>>()
+        );
     }
     for ov in [1usize, 4, 16, 32, 64, 128] {
         let mut hit = 0usize;

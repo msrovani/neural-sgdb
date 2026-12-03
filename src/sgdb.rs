@@ -13,16 +13,15 @@ use crate::ctype::{
     payload_content_type, renders_prose, ContentType, RecallPath, FACT_LAYER_PREFIXES,
 };
 use crate::engine::AiosDatabaseEngine;
-use crate::era::{estimate_era_migration, era_report_lines, EraReport};
+use crate::era::{era_report_lines, estimate_era_migration, EraReport};
 use crate::math::{exp_f32, sqrt_f32};
 use crate::memory_doc::{
     LineageEntry, MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState, RelationKind,
-    ScopeDims, ScopeFilter,
-    ResolutionRecord,
+    ResolutionRecord, ScopeDims, ScopeFilter,
 };
-use crate::trigger::{glob_match, trigger_key, TriggerRule, TRIGGER_PREFIX};
 use crate::negative::AbsenceEntry;
-use crate::storage::{Storage, SgdbError};
+use crate::storage::{SgdbError, Storage};
+use crate::trigger::{glob_match, trigger_key, TriggerRule, TRIGGER_PREFIX};
 
 /// Resolve o tipo de conteúdo do hit (v1.1.6 item 2 — seam de WRITE): a
 /// DECLARAÇÃO do writer (MDM1 v6, `set_content_type`) vence o detector
@@ -466,11 +465,8 @@ pub trait CognitiveOps {
     /// Esquecimento PURGATIVO: tombstone → delete físico → elo FORGET.
     fn forget(&mut self, key: &str, reason: &str) -> Result<ForgetOutcome, SgdbError>;
     /// Decisão HITL sobre um conflito CRDT.
-    fn resolve(
-        &mut self,
-        conflict_id: &str,
-        winner_vid: &str,
-    ) -> Result<ResolveOutcome, SgdbError>;
+    fn resolve(&mut self, conflict_id: &str, winner_vid: &str)
+        -> Result<ResolveOutcome, SgdbError>;
     /// Registro da decisão na hash-chain (o PORQUÊ sobrevive).
     fn audit_decision(
         &mut self,
@@ -628,7 +624,13 @@ pub struct RecallWeights {
 impl RecallWeights {
     /// Pesos legados do `recall_weighted` (confiança/fonte desligados).
     pub fn legacy(w_sem: f32, w_rec: f32, w_imp: f32) -> Self {
-        Self { w_sem, w_rec, w_imp, w_conf: 0.0, w_src: 0.0 }
+        Self {
+            w_sem,
+            w_rec,
+            w_imp,
+            w_conf: 0.0,
+            w_src: 0.0,
+        }
     }
 }
 
@@ -709,7 +711,9 @@ pub enum ConditionalWrite {
     /// Boxado: `RememberOutcome` carrega 6 strings e sem o box a variante
     /// dominava o tamanho do enum (`clippy::large_enum_variant`).
     Written(alloc::boxed::Box<RememberOutcome>),
-    Conflict { current_version: Option<String> },
+    Conflict {
+        current_version: Option<String>,
+    },
 }
 
 /// Pesos por stream na fusão RRF (v1.5.12).
@@ -726,14 +730,20 @@ pub struct RrfWeights {
 
 impl Default for RrfWeights {
     fn default() -> Self {
-        Self { semantic: 1.0, lexical: 1.0 }
+        Self {
+            semantic: 1.0,
+            lexical: 1.0,
+        }
     }
 }
 
 impl RrfWeights {
     /// 1.0/1.0 — o RRF clássico.
     pub const fn uniform() -> Self {
-        Self { semantic: 1.0, lexical: 1.0 }
+        Self {
+            semantic: 1.0,
+            lexical: 1.0,
+        }
     }
 
     /// Rejeita peso não-finito/negativo e a fusão sem nenhum stream.
@@ -745,7 +755,9 @@ impl RrfWeights {
             return Err(SgdbError::Invalid("RrfWeights: weights must be >= 0"));
         }
         if self.semantic == 0.0 && self.lexical == 0.0 {
-            return Err(SgdbError::Invalid("RrfWeights: at least one stream must be > 0"));
+            return Err(SgdbError::Invalid(
+                "RrfWeights: at least one stream must be > 0",
+            ));
         }
         Ok(())
     }
@@ -1077,9 +1089,7 @@ impl Sgdb {
         // cold start do agente (~94% do `open` — ver BENCHMARKS §open cost).
         let (rebuild, rebuild_ms) = timed_ms(|| engine.rebuild_indices_from_storage());
         let recovered = rebuild?;
-        crate::sgdb_log!(
-            "Sgdb open: {recovered} docs reindexados (ART/BQ) em {rebuild_ms} ms"
-        );
+        crate::sgdb_log!("Sgdb open: {recovered} docs reindexados (ART/BQ) em {rebuild_ms} ms");
         let metrics = crate::metrics::Metrics {
             storage_recoveries: 1,
             index_rebuilds: 1,
@@ -1244,7 +1254,9 @@ impl Sgdb {
                 continue;
             }
             let label = m.scope_dims.label();
-            let e = map.entry(label).or_insert_with(|| (m.scope_dims.clone(), 0));
+            let e = map
+                .entry(label)
+                .or_insert_with(|| (m.scope_dims.clone(), 0));
             e.1 += 1;
         }
         Ok(map
@@ -1547,22 +1559,25 @@ impl Sgdb {
     }
 
     /// Retrieves the resolution chain for a given memory key.
-    /// 
+    ///
     /// Returns the latest tick and the full evolution history of ResolutionRecords
     /// stored at `sys/resolution/<memory_id>` for this key's memory identifier.
     /// The append-only design means each concurrent write generates a new
     /// ResolutionRecord that documents the resolution outcome without overwriting
     /// previous records.
-    /// 
+    ///
     /// # Arguments
     /// * `key` - The memory key to look up the resolution chain for
-    /// 
+    ///
     /// # Returns
     /// * `Ok((tick, records))` - A tuple of the latest tick and a vector of
     ///   ResolutionRecords in chronological order (oldest first)
     /// * `Err(SgdbError::Invalid)` - If the key doesn't exist or has no
     ///   resolution records
-    pub fn resolution_chain(&mut self, key: &str) -> Result<(u64, Vec<ResolutionRecord>), SgdbError> {
+    pub fn resolution_chain(
+        &mut self,
+        key: &str,
+    ) -> Result<(u64, Vec<ResolutionRecord>), SgdbError> {
         // Convert the memory key to a storage key using resolve_known_key
         // then read the meta to get the memory_id
         let sk = self.resolve_known_key(key);
@@ -1572,7 +1587,7 @@ impl Sgdb {
             Err(e) => return Err(e),
         };
         let memory_id = meta.memory_id.clone();
-        
+
         // v1.7.0: os records vivem na SIDE-TABLE (`sys/resolution/<id>/<tick>`,
         // nunca na ART — a varredura antiga pela ART devolvia vazio). A storage
         // e a fonte; a ordem das keys hex e a ordem cronologica.
@@ -1613,7 +1628,10 @@ impl Sgdb {
             }
             match self.engine.get_by_storage_key(&sk) {
                 Ok(Some(doc)) => {
-                    matches.push((sk.clone(), String::from_utf8_lossy(&doc.payload).into_owned()));
+                    matches.push((
+                        sk.clone(),
+                        String::from_utf8_lossy(&doc.payload).into_owned(),
+                    ));
                 }
                 _ => continue,
             }
@@ -1631,7 +1649,11 @@ impl Sgdb {
     /// ("o que sabemos sobre este agente"). Filtro via `sys/meta/`. Para L4/L5
     /// o payload é o embedding — o texto legível é lido do companion L2
     /// (`md/L2/<key>`, mesma convenção do recall).
-    pub fn profile(&mut self, node_id: u8, limit: usize) -> Result<Vec<(String, f32, f32, String)>, SgdbError> {
+    pub fn profile(
+        &mut self,
+        node_id: u8,
+        limit: usize,
+    ) -> Result<Vec<(String, f32, f32, String)>, SgdbError> {
         let mut facts = Vec::new();
         for layer in FACT_LAYER_PREFIXES {
             for (sk, _) in self.engine.art.scan_prefix(layer) {
@@ -1660,8 +1682,11 @@ impl Sgdb {
             }
         }
         // importância desc (tie-break: chave, determinístico)
-        facts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0)));
+        facts.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(core::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         facts.truncate(limit);
         Ok(facts)
     }
@@ -1691,7 +1716,9 @@ impl Sgdb {
         }
         let key = crate::negative::negative_key(scope, &norm);
         let mut e = match self.engine.storage_get(key.as_bytes())? {
-            Some(bytes) => AbsenceEntry::decode(&bytes).map(|(e, _)| e).unwrap_or_default(),
+            Some(bytes) => AbsenceEntry::decode(&bytes)
+                .map(|(e, _)| e)
+                .unwrap_or_default(),
             None => AbsenceEntry::default(),
         };
         if e.probes == 0 {
@@ -1731,7 +1758,9 @@ impl Sgdb {
         scope: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AbsenceEntry>, SgdbError> {
-        let rows = self.engine.scan_prefix_storage(crate::negative::NEGATIVE_PREFIX)?;
+        let rows = self
+            .engine
+            .scan_prefix_storage(crate::negative::NEGATIVE_PREFIX)?;
         let mut out: Vec<AbsenceEntry> = Vec::new();
         for (_, bytes) in rows {
             let Some((e, _)) = AbsenceEntry::decode(&bytes) else {
@@ -1837,7 +1866,9 @@ impl Sgdb {
         if max_age_ticks == 0 {
             return Ok(0);
         }
-        let rows = self.engine.scan_prefix_storage(crate::negative::NEGATIVE_PREFIX)?;
+        let rows = self
+            .engine
+            .scan_prefix_storage(crate::negative::NEGATIVE_PREFIX)?;
         let mut removed = 0usize;
         for (key, bytes) in rows {
             if max_remove != 0 && removed >= max_remove {
@@ -2042,11 +2073,15 @@ impl Sgdb {
         let current = self.version_of(key)?;
         if create_only {
             if current.is_some() {
-                return Ok(ConditionalWrite::Conflict { current_version: current });
+                return Ok(ConditionalWrite::Conflict {
+                    current_version: current,
+                });
             }
         } else if let Some(exp) = expect_version {
             if current.as_deref() != Some(exp) {
-                return Ok(ConditionalWrite::Conflict { current_version: current });
+                return Ok(ConditionalWrite::Conflict {
+                    current_version: current,
+                });
             }
         }
         let out = self.remember_text_with(key, text, opts)?;
@@ -2162,9 +2197,7 @@ impl Sgdb {
         if let Some(doc) = self.engine.get_by_storage_key(&sk)? {
             if matches!(
                 doc.layer,
-                MemoryLayer::L2EpisodicShort
-                    | MemoryLayer::L3EpisodicLong
-                    | MemoryLayer::L1Working
+                MemoryLayer::L2EpisodicShort | MemoryLayer::L3EpisodicLong | MemoryLayer::L1Working
             ) {
                 return Ok(String::from_utf8_lossy(&doc.payload).into_owned());
             }
@@ -2224,7 +2257,11 @@ impl Sgdb {
     /// Lê o `model_id` declarado (vazio = pré-v7).
     pub fn model_id_of(&mut self, key: &str) -> Result<String, SgdbError> {
         let sk = self.resolve_known_key(key);
-        Ok(self.engine.meta(&sk)?.map(|m| m.model_id).unwrap_or_default())
+        Ok(self
+            .engine
+            .meta(&sk)?
+            .map(|m| m.model_id)
+            .unwrap_or_default())
     }
 
     /// Entidades nomeadas da memória (v1.1.4 item 10, 1-hop): lista de strings
@@ -2249,7 +2286,11 @@ impl Sgdb {
     /// Conveniência explícita para o 1-hop (`meta()` já expõe o campo).
     pub fn entities_of(&mut self, key: &str) -> Result<Vec<String>, SgdbError> {
         let sk = self.resolve_known_key(key);
-        Ok(self.engine.meta(&sk)?.map(|m| m.entities).unwrap_or_default())
+        Ok(self
+            .engine
+            .meta(&sk)?
+            .map(|m| m.entities)
+            .unwrap_or_default())
     }
     // ---- Trigger rules (Ruflo: ativação condicional por caminho de arquivo) ----
 
@@ -2280,7 +2321,9 @@ impl Sgdb {
         }
         for comp in pattern.split('/') {
             if comp == "." || comp == ".." {
-                return Err(SgdbError::Invalid("path traversal component in trigger pattern"));
+                return Err(SgdbError::Invalid(
+                    "path traversal component in trigger pattern",
+                ));
             }
         }
         // namespaces repetidos nao mudam a ativacao (a lista iria repetir a
@@ -2296,8 +2339,10 @@ impl Sgdb {
             pattern: pattern.to_string(),
             namespaces: uniq,
         };
-        self.engine
-            .storage_put(sk.as_bytes(), &rule.try_encode().map_err(SgdbError::Invalid)?)?;
+        self.engine.storage_put(
+            sk.as_bytes(),
+            &rule.try_encode().map_err(SgdbError::Invalid)?,
+        )?;
         Ok(())
     }
 
@@ -2480,8 +2525,6 @@ impl Sgdb {
         Ok(self.engine.meta(&sk)?.map(|m| m.authority).unwrap_or(0))
     }
 
-    
-
     /// Recall por entidades (item 10, 1-hop): candidatos = docs que declaram
     /// PELO MENOS UMA das entidades consultadas, ranqueados por número de
     /// entidades em comum (desc) e, em empate, por importância (desc) e
@@ -2558,9 +2601,7 @@ impl Sgdb {
                     Entry::Vacant(e) => {
                         // item 7 — scope DENTRO do pool. `enforce_legacy_scope=false`
                         // para o pool de `recall_entities_dims` (filtro multi-dim depois).
-                        if enforce_legacy_scope
-                            && !self.allows_scope_filter_checked(sk, scope)?
-                        {
+                        if enforce_legacy_scope && !self.allows_scope_filter_checked(sk, scope)? {
                             continue;
                         }
                         // active-only — estado POR DOC (companions não são indexados)
@@ -2575,8 +2616,7 @@ impl Sgdb {
         }
         let n_ents = entities.len().max(1);
         // rank: overlap desc → importância desc → key asc (determinístico)
-        let mut ranked: Vec<(usize, f32, String, MemoryState)> =
-            Vec::with_capacity(pool.len());
+        let mut ranked: Vec<(usize, f32, String, MemoryState)> = Vec::with_capacity(pool.len());
         for (sk, (overlap, state)) in pool {
             let imp = self
                 .engine
@@ -2600,51 +2640,56 @@ impl Sgdb {
             // provenance: layer do doc + estado + meta (v1.1.6: + reinforce/scope/entities)
             // Audit-triade A-16: o estado vem do POOL (lido 1×) — a releitura
             // por hit morreu.
-            let (prov, ct_fallback, declared, type_scores) = match self.engine.get_by_storage_key(&sk)? {
-                Some(doc) => {
-                    // v1.1.25: a camada decide se o payload é vetor — um L3 de
-                    // prosa com len % 4 == 0 NÃO é Embedding(len/4).
-                    let ct = payload_content_type(&sk, &doc.payload, doc.bitvec.is_some());
-                    let declared = doc
-                        .meta
-                        .as_ref()
-                        .and_then(|m| m.content_type.as_deref())
-                        .and_then(parse_stable_label);
-                    let ts = doc
-                        .meta
-                        .as_ref()
-                        .map(|m| TypeScores::derive(doc.layer, &m.entities));
-                    (
-                        doc.meta.as_ref().map(|m| HitProvenance {
-                            memory_id: m.memory_id.clone(),
-                            version_id: m.version_id.clone(),
-                            layer: doc.layer,
-                            state: st,
-                            source: m.source,
-                            confidence: m.confidence,
-                            importance: m.importance,
-                            created_tick: m.created_tick,
-                            parent_ids: m.parent_ids.clone(),
-                            last_reinforced: m.last_reinforced,
-                            scope: m.scope.clone(),
-                            entities: m.entities.clone(),
-                            scope_dims: m.scope_dims.clone(),
-                            model_id: m.model_id.clone(),
-                        }),
-                        ct,
-                        declared,
-                        ts,
-                    )
-                }
-                None => return Err(SgdbError::Corrupt),
-            };
+            let (prov, ct_fallback, declared, type_scores) =
+                match self.engine.get_by_storage_key(&sk)? {
+                    Some(doc) => {
+                        // v1.1.25: a camada decide se o payload é vetor — um L3 de
+                        // prosa com len % 4 == 0 NÃO é Embedding(len/4).
+                        let ct = payload_content_type(&sk, &doc.payload, doc.bitvec.is_some());
+                        let declared = doc
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.content_type.as_deref())
+                            .and_then(parse_stable_label);
+                        let ts = doc
+                            .meta
+                            .as_ref()
+                            .map(|m| TypeScores::derive(doc.layer, &m.entities));
+                        (
+                            doc.meta.as_ref().map(|m| HitProvenance {
+                                memory_id: m.memory_id.clone(),
+                                version_id: m.version_id.clone(),
+                                layer: doc.layer,
+                                state: st,
+                                source: m.source,
+                                confidence: m.confidence,
+                                importance: m.importance,
+                                created_tick: m.created_tick,
+                                parent_ids: m.parent_ids.clone(),
+                                last_reinforced: m.last_reinforced,
+                                scope: m.scope.clone(),
+                                entities: m.entities.clone(),
+                                scope_dims: m.scope_dims.clone(),
+                                model_id: m.model_id.clone(),
+                            }),
+                            ct,
+                            declared,
+                            ts,
+                        )
+                    }
+                    None => return Err(SgdbError::Corrupt),
+                };
             let text = texts.get(&companion_keys[i]).cloned().unwrap_or_default();
             let content_type = resolve_content_type(declared, &text, ct_fallback);
-            let text = if renders_prose(content_type) { text } else { String::new() };
+            let text = if renders_prose(content_type) {
+                text
+            } else {
+                String::new()
+            };
             let validity = self.engine.validity_window_checked(&sk)?;
-                // item 3 — primário L4/L5/L3: payload_type = Embedding(dim);
-                // companion `/L2/` (raro no índice de entidades): tipo do primário.
-                let (rel, payload_type) = if sk.starts_with("md/L2/") {
+            // item 3 — primário L4/L5/L3: payload_type = Embedding(dim);
+            // companion `/L2/` (raro no índice de entidades): tipo do primário.
+            let (rel, payload_type) = if sk.starts_with("md/L2/") {
                 match self.primary_of(&sk) {
                     Some((pk, pct)) => (Some(pk), pct),
                     None => (None, ct_fallback),
@@ -2864,7 +2909,11 @@ impl Sgdb {
             let imp = 1.0 - p.map(|p| p.importance).unwrap_or(0.0);
             let conf = 1.0 - p.map(|p| p.confidence).unwrap_or(1.0);
             let src = p.map(|p| p.source).unwrap_or(0);
-            let t = trust.iter().find(|(n, _)| *n == src).map(|(_, t)| *t).unwrap_or(0.5);
+            let t = trust
+                .iter()
+                .find(|(n, _)| *n == src)
+                .map(|(_, t)| *t)
+                .unwrap_or(0.5);
             let pen = w.w_imp * imp + w.w_conf * conf + w.w_src * (1.0 - t);
             buckets.entry(bucket).or_default().push((pen, h));
         }
@@ -2952,8 +3001,7 @@ impl Sgdb {
         // com o doc, e um peer com a versão antiga reintroduzia a memória.
         let memory_id = self.engine.ensure_meta(&sk)?.memory_id;
         let tick = self.engine.own_counter();
-        self.engine
-            .write_forgotten(&memory_id, &sk, tick, 0)?;
+        self.engine.write_forgotten(&memory_id, &sk, tick, 0)?;
         // 1. tombstone lógico (o estado viaja nos records de replicação)
         self.engine.set_state(&sk, MemoryState::Superseded)?;
         // 2. delete físico (tombstone de storage + side-tables + índices)
@@ -2976,10 +3024,7 @@ impl Sgdb {
     /// (`sys/forgotten/`). `None` = nunca esquecida neste nó. O marcador
     /// carrega o `storage_key` apagado, o tick local e o seq do elo
     /// `AUDIT_OP_FORGET` na cadeia — insumo para reconciliação do host.
-    pub fn forgotten(
-        &mut self,
-        memory_id: &str,
-    ) -> Result<Option<ForgottenMarker>, SgdbError> {
+    pub fn forgotten(&mut self, memory_id: &str) -> Result<Option<ForgottenMarker>, SgdbError> {
         let Some((tick, audit_seq, storage_key)) = self.engine.read_forgotten(memory_id)? else {
             return Ok(None);
         };
@@ -3054,7 +3099,8 @@ impl Sgdb {
         self.engine.put(doc)?;
         let new_sk = alloc::format!("md/{}/{}", to_layer.as_str(), rec.doc.key);
         self.engine.add_parents(&new_sk, &[origin_vid])?;
-        self.engine.associate(&new_sk, RelationKind::DerivedFrom, &sk)?;
+        self.engine
+            .associate(&new_sk, RelationKind::DerivedFrom, &sk)?;
         self.engine.set_state(&sk, MemoryState::Archived)?;
         Ok(new_sk)
     }
@@ -3064,12 +3110,7 @@ impl Sgdb {
     /// importância/confiança = máximo das fontes. A e B ficam INTACTAS
     /// (história preservada). O alvo `target` deve ser uma chave NOVA;
     /// vazio → gerada de `a--b`.
-    pub fn merge_memories(
-        &mut self,
-        a: &str,
-        b: &str,
-        target: &str,
-    ) -> Result<String, SgdbError> {
+    pub fn merge_memories(&mut self, a: &str, b: &str, target: &str) -> Result<String, SgdbError> {
         let sk_a = self.resolve_known_key(a);
         let sk_b = self.resolve_known_key(b);
         let Some(ra) = self.engine.export_record(&sk_a)? else {
@@ -3229,7 +3270,10 @@ impl Sgdb {
     ///
     /// Métricas: `open_rebuild_ms_last` mede o MOUNT (o custo que o host vê);
     /// `index_rebuilds` NÃO incrementa (não houve rebuild).
-    pub fn open_with_snapshot(node_id: u8, backend: impl Storage + 'static) -> Result<Self, SgdbError> {
+    pub fn open_with_snapshot(
+        node_id: u8,
+        backend: impl Storage + 'static,
+    ) -> Result<Self, SgdbError> {
         let mut engine = AiosDatabaseEngine::new(node_id, Box::new(backend));
         let (mounted, ms) = timed_ms(|| engine.try_mount_index_snapshot());
         let metrics = match mounted? {
@@ -3253,9 +3297,7 @@ impl Sgdb {
             None => {
                 let (rebuild, ms) = timed_ms(|| engine.rebuild_indices_from_storage());
                 let recovered = rebuild?;
-                crate::sgdb_log!(
-                    "Sgdb open (fallback rebuild): {recovered} docs em {ms} ms"
-                );
+                crate::sgdb_log!("Sgdb open (fallback rebuild): {recovered} docs em {ms} ms");
                 crate::metrics::Metrics {
                     storage_recoveries: 1,
                     index_rebuilds: 1,
@@ -3310,7 +3352,11 @@ impl Sgdb {
         let ts_a = format!("{}/a", ts);
 
         // L1/L2 constant keys (prompt_slice compat)
-        let u = MemoryDoc::new(MemoryLayer::L1Working, "last_user", user.as_bytes().to_vec());
+        let u = MemoryDoc::new(
+            MemoryLayer::L1Working,
+            "last_user",
+            user.as_bytes().to_vec(),
+        );
         let _ = self.engine.put(u)?;
         let a = MemoryDoc::new(
             MemoryLayer::L2EpisodicShort,
@@ -3344,12 +3390,27 @@ impl Sgdb {
     /// mesma dos L2 — lexical (`recall_lexical`) e recall semântico via
     /// companions. Útil quando a extração perderia contexto (o banco nunca
     /// decide o que esquecer). Devolve as storage keys (`md/L2/<ts>/u`, `/a`).
-    pub fn remember_episodic(&mut self, user: &str, response: &str, now: u64) -> Result<(String, String), SgdbError> {
+    pub fn remember_episodic(
+        &mut self,
+        user: &str,
+        response: &str,
+        now: u64,
+    ) -> Result<(String, String), SgdbError> {
         let ts = MemoryDoc::sortable_ts_key(now);
         let ts_u = format!("{ts}/u");
         let ts_a = format!("{ts}/a");
-        let _ = crate::engine::remember_text(&mut self.engine, MemoryLayer::L2EpisodicShort, &ts_u, user)?;
-        let _ = crate::engine::remember_text(&mut self.engine, MemoryLayer::L2EpisodicShort, &ts_a, response)?;
+        let _ = crate::engine::remember_text(
+            &mut self.engine,
+            MemoryLayer::L2EpisodicShort,
+            &ts_u,
+            user,
+        )?;
+        let _ = crate::engine::remember_text(
+            &mut self.engine,
+            MemoryLayer::L2EpisodicShort,
+            &ts_a,
+            response,
+        )?;
         Ok((format!("md/L2/{ts_u}"), format!("md/L2/{ts_a}")))
     }
 
@@ -3429,11 +3490,7 @@ impl Sgdb {
         opts: RememberOptions<'_>,
     ) -> Result<RememberOutcome, SgdbError> {
         validate_written(key)?;
-        let doc = MemoryDoc::new(
-            MemoryLayer::L3EpisodicLong,
-            key,
-            text.as_bytes().to_vec(),
-        );
+        let doc = MemoryDoc::new(MemoryLayer::L3EpisodicLong, key, text.as_bytes().to_vec());
         let _ = self.engine.put(doc)?;
         self.metrics.memory_writes += 1;
         self.metrics.clock_changes += 1;
@@ -3564,23 +3621,15 @@ impl Sgdb {
     /// Audit-triade A-15: `scratch` reusa o buffer de decode do payload entre
     /// candidatos — o rescore roda até `cand` vezes por recall e alocava um
     /// `Vec<f32>` novo por candidato.
-    fn fp32_dist_u32_scratch(
-        query: &[f32],
-        payload: &[u8],
-        scratch: &mut Vec<f32>,
-    ) -> Option<u32> {
+    fn fp32_dist_u32_scratch(query: &[f32], payload: &[u8], scratch: &mut Vec<f32>) -> Option<u32> {
         let n = payload.len() / 4;
         scratch.clear();
         scratch.reserve(n);
         let mut doc_finite = true;
         for i in 0..n {
             let o = i * 4;
-            let x = f32::from_le_bytes([
-                payload[o],
-                payload[o + 1],
-                payload[o + 2],
-                payload[o + 3],
-            ]);
+            let x =
+                f32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
             if !x.is_finite() {
                 doc_finite = false;
             }
@@ -3668,20 +3717,24 @@ impl Sgdb {
     }
 
     /// Recall adaptativo default — usado quando `embedding=` é fornecido.
-    /// 
+    ///
     /// Usa escalonamento adaptativo começando em 1× de oversample e
     /// escalando via RecallProbe até a fronteira top-k ficar ambígua.
     /// Isso melhora a qualidade de recall@k para embeddings sem mudar o
     /// comportamento padrão do método `recall`.
-    /// 
+    ///
     /// # Arguments
     /// * `query` - The query vector (embedding)
     /// * `k` - Number of hits to return
-    /// 
+    ///
     /// # Returns
     /// * `Ok(Vec<Hit>)` - The recalled hits
     /// * `Err(SgdbError)` - If the query fails
-    pub fn recall_adaptive_default(&mut self, query: &[f32], k: usize) -> Result<Vec<Hit>, SgdbError> {
+    pub fn recall_adaptive_default(
+        &mut self,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<Hit>, SgdbError> {
         // v1.7.0: `max_oversample = 1` degradava para o recall plano (nunca
         // escalava) — o helper nao fazia o que o nome promete. Teto 8 como o
         // exposto no MCP; `recall` default continua intocado.
@@ -3978,7 +4031,11 @@ impl Sgdb {
         active_only: bool,
         scope: Option<&str>,
     ) -> Result<AdaptiveRecall, SgdbError> {
-        let cap = if max_oversample == 0 { 1 } else { max_oversample };
+        let cap = if max_oversample == 0 {
+            1
+        } else {
+            max_oversample
+        };
         let mut out = AdaptiveRecall {
             hits: Vec::new(),
             oversample_used: 1,
@@ -4088,8 +4145,7 @@ impl Sgdb {
         // o embedding f32 em payload → dim = payload.len()/4), o recall nunca
         // achará a memória — 4-dim ≠ 256-dim (contrato P4: mesmo modelo na
         // gravação e na busca). Avisar é melhor que devolver ruído de hamming.
-        if !self.engine.indexed_dims.is_empty()
-            && !self.engine.indexed_dims.contains(&query.len())
+        if !self.engine.indexed_dims.is_empty() && !self.engine.indexed_dims.contains(&query.len())
         {
             return Err(SgdbError::Invalid(
                 "query dimensionality does not match any indexed embedding \
@@ -4129,85 +4185,90 @@ impl Sgdb {
             let (score, dist, provenance, ct_fallback, declared, type_scores) =
                 match self.engine.get_by_storage_key(&sk) {
                     Ok(Some(doc)) => {
-                    let (score, dist) = match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
-                        Some(d) => (d, d as f32 / 10_000.0),
-                        None => (ham, (ham as f32 / ham_max).min(1.0)),
-                    };
-                    // v0.8 — estado lido UMA vez e filtrado ANTES do ranking:
-                    // memória inativa não compete por vagas do top-k
-                    let state = self.engine.get_state_checked(&sk)?;
-                    if active_only && state != MemoryState::Active {
-                        continue;
-                    }
-                    // v1.1.4 item 7 — filtro de SCOPE dentro do pool de
-                    // candidatos (memória de outro user/agent/projeto não
-                    // compete por vagas do top-k do scope corrente). None =
-                    // GLOBAL (filtro implícito mem0: busca sem scope não
-                    // vaza de scopes escopados). v1.1.20: também ScopeDims.
-                    // v1.6.0-fix (auditoria, S3): a meta JÁ VEIO anexada ao doc
-                    // (`attach_meta_checked`) — derivar o escopo dela custa
-                    // zero leituras; o caminho antigo re-lia a meta DUAS vezes
-                    // do storage por candidato (`effective_scope_checked` +
-                    // `effective_scope_dims_checked`). Candidatos de BQ são
-                    // primários (L4/L5), então o fallback de companion do
-                    // `resolve_scope_meta_checked` nunca se aplica — réplica
-                    // exata do primeiro ramo.
-                    let scope_ok = {
-                        let (doc_scope, doc_dims) = scope_view_of_meta(doc.meta.as_ref());
-                        match scope {
-                            Some(s) => doc_scope == s || doc_dims.user == s,
-                            None => doc_scope.is_empty() && doc_dims.is_global(),
+                        let (score, dist) = match Self::fp32_dist_u32_scratch(
+                            query,
+                            &doc.payload,
+                            &mut rescore_scratch,
+                        ) {
+                            Some(d) => (d, d as f32 / 10_000.0),
+                            None => (ham, (ham as f32 / ham_max).min(1.0)),
+                        };
+                        // v0.8 — estado lido UMA vez e filtrado ANTES do ranking:
+                        // memória inativa não compete por vagas do top-k
+                        let state = self.engine.get_state_checked(&sk)?;
+                        if active_only && state != MemoryState::Active {
+                            continue;
                         }
-                    };
-                    if !scope_ok {
-                        continue;
+                        // v1.1.4 item 7 — filtro de SCOPE dentro do pool de
+                        // candidatos (memória de outro user/agent/projeto não
+                        // compete por vagas do top-k do scope corrente). None =
+                        // GLOBAL (filtro implícito mem0: busca sem scope não
+                        // vaza de scopes escopados). v1.1.20: também ScopeDims.
+                        // v1.6.0-fix (auditoria, S3): a meta JÁ VEIO anexada ao doc
+                        // (`attach_meta_checked`) — derivar o escopo dela custa
+                        // zero leituras; o caminho antigo re-lia a meta DUAS vezes
+                        // do storage por candidato (`effective_scope_checked` +
+                        // `effective_scope_dims_checked`). Candidatos de BQ são
+                        // primários (L4/L5), então o fallback de companion do
+                        // `resolve_scope_meta_checked` nunca se aplica — réplica
+                        // exata do primeiro ramo.
+                        let scope_ok = {
+                            let (doc_scope, doc_dims) = scope_view_of_meta(doc.meta.as_ref());
+                            match scope {
+                                Some(s) => doc_scope == s || doc_dims.user == s,
+                                None => doc_scope.is_empty() && doc_dims.is_global(),
+                            }
+                        };
+                        if !scope_ok {
+                            continue;
+                        }
+                        // v0.6 — provenance exposta (Phase 9 parcial): quem/quando/
+                        // quão confiável/estado — memórias superseded não se fingem
+                        // de ativas no resultado. v1.1.6: + last_reinforced/scope/
+                        // entities (o "protocolo" entre IAs está em `meta`).
+                        let prov = doc.meta.as_ref().map(|m| HitProvenance {
+                            memory_id: m.memory_id.clone(),
+                            version_id: m.version_id.clone(),
+                            layer: doc.layer,
+                            state,
+                            source: m.source,
+                            confidence: m.confidence,
+                            importance: m.importance,
+                            created_tick: m.created_tick,
+                            parent_ids: m.parent_ids.clone(),
+                            last_reinforced: m.last_reinforced,
+                            scope: m.scope.clone(),
+                            entities: m.entities.clone(),
+                            scope_dims: m.scope_dims.clone(),
+                            model_id: m.model_id.clone(),
+                        });
+                        // v1.1.6 — tipo do datum: o payload L4/L5 é o embedding
+                        // (floats NÃO viram prosa); o companion fornece o texto
+                        // (projeção prosa) e então o tipo é o do TEXTO.
+                        // v1.1.25: `payload_content_type` honra a CAMADA (só
+                        // L4/L5 rendem Embedding) — candidatos do BQ já são L4/L5,
+                        // mas a regra fica nomeada num lugar só.
+                        let ct_fallback =
+                            payload_content_type(&sk, &doc.payload, doc.bitvec.is_some());
+                        // v1.1.6 item 2 — seam de WRITE: a declaração do writer
+                        // (MDM1 v6) vence o detector na hora de tipar o hit.
+                        let declared = doc
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.content_type.as_deref())
+                            .and_then(parse_stable_label);
+                        let ts = doc
+                            .meta
+                            .as_ref()
+                            .map(|m| TypeScores::derive(doc.layer, &m.entities));
+                        (score, dist, prov, ct_fallback, declared, ts)
                     }
-                    // v0.6 — provenance exposta (Phase 9 parcial): quem/quando/
-                    // quão confiável/estado — memórias superseded não se fingem
-                    // de ativas no resultado. v1.1.6: + last_reinforced/scope/
-                    // entities (o "protocolo" entre IAs está em `meta`).
-                    let prov = doc.meta.as_ref().map(|m| HitProvenance {
-                        memory_id: m.memory_id.clone(),
-                        version_id: m.version_id.clone(),
-                        layer: doc.layer,
-                        state,
-                        source: m.source,
-                        confidence: m.confidence,
-                        importance: m.importance,
-                        created_tick: m.created_tick,
-                        parent_ids: m.parent_ids.clone(),
-                        last_reinforced: m.last_reinforced,
-                        scope: m.scope.clone(),
-                        entities: m.entities.clone(),
-                        scope_dims: m.scope_dims.clone(),
-                        model_id: m.model_id.clone(),
-                    });
-                    // v1.1.6 — tipo do datum: o payload L4/L5 é o embedding
-                    // (floats NÃO viram prosa); o companion fornece o texto
-                    // (projeção prosa) e então o tipo é o do TEXTO.
-                    // v1.1.25: `payload_content_type` honra a CAMADA (só
-                    // L4/L5 rendem Embedding) — candidatos do BQ já são L4/L5,
-                    // mas a regra fica nomeada num lugar só.
-                    let ct_fallback = payload_content_type(&sk, &doc.payload, doc.bitvec.is_some());
-                    // v1.1.6 item 2 — seam de WRITE: a declaração do writer
-                    // (MDM1 v6) vence o detector na hora de tipar o hit.
-                    let declared = doc
-                        .meta
-                        .as_ref()
-                        .and_then(|m| m.content_type.as_deref())
-                        .and_then(parse_stable_label);
-                    let ts = doc
-                        .meta
-                        .as_ref()
-                        .map(|m| TypeScores::derive(doc.layer, &m.entities));
-                    (score, dist, prov, ct_fallback, declared, ts)
-                }
-                // doc sumiu (delete físico) ou corrompeu: o BQ é índice
-                // DERIVADO — candidato sem doc vivo NUNCA vira hit (não
-                // ressuscita memória deletada nem mostra lixo, item 17/21)
-                Ok(None) => continue,
-                Err(e) => return Err(e),
-            };
+                    // doc sumiu (delete físico) ou corrompeu: o BQ é índice
+                    // DERIVADO — candidato sem doc vivo NUNCA vira hit (não
+                    // ressuscita memória deletada nem mostra lixo, item 17/21)
+                    Ok(None) => continue,
+                    Err(e) => return Err(e),
+                };
             // v1.1.6 — janela de validade bi-temporal (antes de mover `sk`)
             let validity = self.engine.validity_window_checked(&sk)?;
             // L2 companion text: L4 E L5 apontam para o companion `md/L2/<id>`
@@ -4277,10 +4338,7 @@ impl Sgdb {
         };
         let mut ranked: Vec<(u32, Hit)> = best.into_values().collect();
         rank_hits_by_score_state(&mut ranked, self.tie_margin_effective());
-        Ok((
-            ranked.into_iter().take(k).map(|(_, h)| h).collect(),
-            probe,
-        ))
+        Ok((ranked.into_iter().take(k).map(|(_, h)| h).collect(), probe))
     }
 
     /// Recall com **scoring ponderado** (#3, padrão Mem0/MemGPT):
@@ -4300,7 +4358,13 @@ impl Sgdb {
         w_imp: f32,
         now: u64,
     ) -> Result<Vec<Hit>, SgdbError> {
-        self.recall_weighted_full(query, k, &RecallWeights::legacy(w_sem, w_rec, w_imp), &[], now)
+        self.recall_weighted_full(
+            query,
+            k,
+            &RecallWeights::legacy(w_sem, w_rec, w_imp),
+            &[],
+            now,
+        )
     }
 
     /// `recall_weighted` completo (v1.1.10 item 3): pesos por sinal —
@@ -4369,9 +4433,7 @@ impl Sgdb {
             });
             scored.truncate(k);
         }
-        scored.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key))
-        });
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
         Ok(scored.into_iter().map(|(_, h)| h).collect())
     }
 
@@ -4491,7 +4553,11 @@ impl Sgdb {
                 continue;
             }
             let anchor = String::from_utf8_lossy(
-                &self.engine.get_by_storage_key(&items[0])?.map(|d| d.payload).unwrap_or_default(),
+                &self
+                    .engine
+                    .get_by_storage_key(&items[0])?
+                    .map(|d| d.payload)
+                    .unwrap_or_default(),
             )
             .into_owned();
             if anchor.len() < cfg.min_len {
@@ -4595,14 +4661,12 @@ impl Sgdb {
             ts,
             op: crate::audit::AUDIT_OP_FORGET,
             digest: crate::audit::audit_hash(reason.as_bytes()),
-            snapshot: alloc::vec::Vec::from([
-                crate::audit::AuditSnapshotItem {
-                    sk: sk.into(),
-                    state: crate::memory_doc::MemoryState::Superseded,
-                    validity: None,
-                    meta: reason.as_bytes().to_vec(),
-                },
-            ]),
+            snapshot: alloc::vec::Vec::from([crate::audit::AuditSnapshotItem {
+                sk: sk.into(),
+                state: crate::memory_doc::MemoryState::Superseded,
+                validity: None,
+                meta: reason.as_bytes().to_vec(),
+            }]),
         };
         self.write_audit_elo(&e)?;
         Ok(seq)
@@ -4637,14 +4701,12 @@ impl Sgdb {
             ts,
             op: crate::audit::AUDIT_OP_RESOLVE,
             digest: crate::audit::audit_hash(reason.as_bytes()),
-            snapshot: alloc::vec::Vec::from([
-                crate::audit::AuditSnapshotItem {
-                    sk: conflict_id.into(),
-                    state: crate::memory_doc::MemoryState::Active,
-                    validity: None,
-                    meta: winner_vid.as_bytes().to_vec(),
-                },
-            ]),
+            snapshot: alloc::vec::Vec::from([crate::audit::AuditSnapshotItem {
+                sk: conflict_id.into(),
+                state: crate::memory_doc::MemoryState::Active,
+                validity: None,
+                meta: winner_vid.as_bytes().to_vec(),
+            }]),
         };
         self.write_audit_elo(&e)?;
         Ok(seq)
@@ -4693,7 +4755,10 @@ impl Sgdb {
             // "...xk1" — a barra e o que separa a key do resto do storage key.
             it.sk == key || it.sk.ends_with(&needle)
         };
-        Ok(all.into_iter().filter(|e| e.snapshot.iter().any(matches)).collect())
+        Ok(all
+            .into_iter()
+            .filter(|e| e.snapshot.iter().any(matches))
+            .collect())
     }
 
     /// Verifica a hash-chain e o drift do estado (tamper-evidence): caminha
@@ -4870,10 +4935,7 @@ impl Sgdb {
         let last = self.engine.audit_last_seq()?;
         let marker_seq = last.map(|l| l.saturating_add(1)).unwrap_or(0);
         let prev_hash = match last {
-            Some(l) => match self
-                .engine
-                .storage_get(&crate::audit::audit_key(l))?
-            {
+            Some(l) => match self.engine.storage_get(&crate::audit::audit_key(l))? {
                 Some(b) => crate::audit::audit_hash(&b),
                 None => 0,
             },
@@ -4921,7 +4983,9 @@ impl Sgdb {
     }
 
     /// Snapshot das side-tables cognitivas (`sys/meta/` + estado + validade).
-    fn state_snapshot(&mut self) -> Result<alloc::vec::Vec<crate::audit::AuditSnapshotItem>, SgdbError> {
+    fn state_snapshot(
+        &mut self,
+    ) -> Result<alloc::vec::Vec<crate::audit::AuditSnapshotItem>, SgdbError> {
         let rows = self.engine.scan_prefix_storage(b"sys/meta/")?;
         let mut out: alloc::vec::Vec<crate::audit::AuditSnapshotItem> =
             alloc::vec::Vec::with_capacity(rows.len());
@@ -4972,7 +5036,8 @@ impl Sgdb {
                 continue;
             }
             let until = u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
             ]);
             if until > now {
                 continue; // ainda válida
@@ -5028,8 +5093,7 @@ impl Sgdb {
         };
         if matches!(
             doc.layer,
-            crate::memory_doc::MemoryLayer::L0Sensory
-                | crate::memory_doc::MemoryLayer::L1Working
+            crate::memory_doc::MemoryLayer::L0Sensory | crate::memory_doc::MemoryLayer::L1Working
         ) {
             return Err(SgdbError::Invalid(
                 "attention requires a persisted layer (L2..L7)",
@@ -5062,8 +5126,8 @@ impl Sgdb {
                 "no attention record for key (use curate op=set_attention first)",
             ));
         };
-        let mut rec = crate::attention::AttentionRecord::decode(&bytes)
-            .map_err(SgdbError::Invalid)?;
+        let mut rec =
+            crate::attention::AttentionRecord::decode(&bytes).map_err(SgdbError::Invalid)?;
         if rec.ack_tick == 0 {
             rec.ack_tick = now;
             let blob = rec.encode().map_err(SgdbError::Invalid)?;
@@ -5106,10 +5170,8 @@ impl Sgdb {
             let Ok(rec) = crate::attention::AttentionRecord::decode(&bytes) else {
                 continue;
             };
-            let key = String::from_utf8_lossy(
-                &stored[crate::attention::KEY_PREFIX.len()..],
-            )
-            .into_owned();
+            let key =
+                String::from_utf8_lossy(&stored[crate::attention::KEY_PREFIX.len()..]).into_owned();
             let state = rec.state_at(now);
             if state != AttentionState::Acknowledged {
                 match rec.class {
@@ -5198,9 +5260,7 @@ impl Sgdb {
         scope: Option<&str>,
         cfg: &crate::staleness::StalenessConfig,
     ) -> Result<Vec<crate::staleness::StalenessHit>, SgdbError> {
-        use crate::staleness::{
-            StalenessHit, StalenessLevel, StalenessReason,
-        };
+        use crate::staleness::{StalenessHit, StalenessLevel, StalenessReason};
         let rows = self.engine.scan_prefix_storage(b"md/")?;
         let mut out: Vec<StalenessHit> = Vec::new();
         for (sk_bytes, _) in rows {
@@ -5261,10 +5321,7 @@ impl Sgdb {
                     level = StalenessLevel::Stale;
                 }
             }
-            if level == StalenessLevel::Fresh
-                && cfg.aging_after > 0
-                && age > cfg.aging_after
-            {
+            if level == StalenessLevel::Fresh && cfg.aging_after > 0 && age > cfg.aging_after {
                 // Skip Aging when `now` is wall-clock ms and `last` is a
                 // vector-clock tick (own_counter) — incommensurate units.
                 let wall_vs_tick = now > 1_000_000_000_000 && last < 1_000_000_000;
@@ -5289,11 +5346,7 @@ impl Sgdb {
                 recommendation: StalenessHit::recommendation_for(level),
             });
         }
-        out.sort_by(|a, b| {
-            b.level
-                .cmp(&a.level)
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        out.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
         if limit > 0 && out.len() > limit {
             out.truncate(limit);
         }
@@ -5527,7 +5580,10 @@ impl Sgdb {
         // dos filtros — antes, `search(k)` devolvia só o top-k do BM25 e os
         // filtros de estado/scope encolhiam o resultado SEM reabastecer
         // (k=3 podia devolver 2 mesmo com 8 matches válidos além do rank 3).
-        let scored = self.engine.lexical.search(query_text, k.max(1).saturating_mul(4));
+        let scored = self
+            .engine
+            .lexical
+            .search(query_text, k.max(1).saturating_mul(4));
         let max = scored.first().map(|(_, s, _)| *s).unwrap_or(0.0).max(1e-6);
         let mut out = Vec::with_capacity(scored.len());
         for (sk, score, matched_terms) in scored {
@@ -5622,10 +5678,7 @@ impl Sgdb {
         self.primary_of_checked(sk).ok().flatten()
     }
 
-    fn primary_of_checked(
-        &mut self,
-        sk: &str,
-    ) -> Result<Option<(String, ContentType)>, SgdbError> {
+    fn primary_of_checked(&mut self, sk: &str) -> Result<Option<(String, ContentType)>, SgdbError> {
         let Some(rest) = sk.strip_prefix("md/L2/") else {
             return Ok(None);
         };
@@ -5736,13 +5789,17 @@ impl Sgdb {
         let mut items: Vec<(u64, String, ChangeEntry)> = Vec::new();
         for (t, sk) in rows {
             if let Some(m) = self.engine.meta(&sk)? {
-                items.push((t, sk.clone(), ChangeEntry {
-                    key: sk,
-                    tick: t,
-                    memory_id: m.memory_id,
-                    version_id: m.version_id,
-                    deleted: false,
-                }));
+                items.push((
+                    t,
+                    sk.clone(),
+                    ChangeEntry {
+                        key: sk,
+                        tick: t,
+                        memory_id: m.memory_id,
+                        version_id: m.version_id,
+                        deleted: false,
+                    },
+                ));
             }
         }
         let mut merged: Vec<(u64, u8, String, FeedItem)> = items
@@ -5814,12 +5871,17 @@ impl Sgdb {
         while i < merged.len() {
             let tick = merged[i].0;
             let mut j = i;
-            while j < merged.len() && merged[j].0 == tick { j += 1; }
+            while j < merged.len() && merged[j].0 == tick {
+                j += 1;
+            }
             let group_len = j - i;
             let delivered = changes.len() + resolutions.len();
             // O grupo INTEIRO de um tick entra ou nao: o cursor e o tick, e
             // parar no meio dele perderia as mudancas restantes para sempre.
-            if delivered > 0 && delivered + group_len > cap { more = true; break; }
+            if delivered > 0 && delivered + group_len > cap {
+                more = true;
+                break;
+            }
             for (_, _, _, item) in &merged[i..j] {
                 match item {
                     FeedItem::Change(c) => changes.push(c.clone()),
@@ -5828,9 +5890,17 @@ impl Sgdb {
             }
             next_cursor = tick;
             i = j;
-            if delivered + group_len >= cap && i < merged.len() { more = true; break; }
+            if delivered + group_len >= cap && i < merged.len() {
+                more = true;
+                break;
+            }
         }
-        Ok(ChangePage { changes, resolutions, next_cursor, more })
+        Ok(ChangePage {
+            changes,
+            resolutions,
+            next_cursor,
+            more,
+        })
     }
 
     /// Identidade de FUSAO de um hit (v1.5.10): a MEMORIA, nao a storage key.
@@ -5849,7 +5919,11 @@ impl Sgdb {
     /// Peso inválido não tem significado físico no RRF: negativo/NaN/inf viram
     /// 0 (o recall validado recusa antes; a fusão pura não mente).
     fn sanitize_rrf_weight(w: f32) -> f32 {
-        if w.is_finite() && w > 0.0 { w } else { 0.0 }
+        if w.is_finite() && w > 0.0 {
+            w
+        } else {
+            0.0
+        }
     }
 
     pub fn rrf_fuse(semantic: Vec<Hit>, lexical: Vec<Hit>, k: usize, k_rrf: f32) -> Vec<Hit> {
@@ -5922,7 +5996,10 @@ impl Sgdb {
                     score: s,
                     hit: h,
                     br: RrfBreakdown {
-                        semantic: Some(RrfContribution { rank: rank as u32 + 1, weight: s }),
+                        semantic: Some(RrfContribution {
+                            rank: rank as u32 + 1,
+                            weight: s,
+                        }),
                         lexical: None,
                         k_rrf,
                         weights,
@@ -5933,7 +6010,10 @@ impl Sgdb {
         }
         for (rank, h) in lexical.into_iter().enumerate() {
             let s = w_lex / (k_rrf + (rank as f32 + 1.0));
-            let c = RrfContribution { rank: rank as u32 + 1, weight: s };
+            let c = RrfContribution {
+                rank: rank as u32 + 1,
+                weight: s,
+            };
             acc.entry(Self::fusion_key(&h))
                 .and_modify(|a| {
                     a.score += s;
@@ -6090,11 +6170,15 @@ impl Sgdb {
         }
         for (rank, h) in lex.into_iter().enumerate() {
             let s = 1.0 / (60.0 + (rank as f32 + 1.0));
-            acc.entry(h.key.clone()).and_modify(|e| e.0 += s).or_insert((s, h));
+            acc.entry(h.key.clone())
+                .and_modify(|e| e.0 += s)
+                .or_insert((s, h));
         }
         for (rank, h) in ent_pool.into_iter().enumerate() {
             let s = 1.0 / (60.0 + (rank as f32 + 1.0));
-            acc.entry(h.key.clone()).and_modify(|e| e.0 += s).or_insert((s, h));
+            acc.entry(h.key.clone())
+                .and_modify(|e| e.0 += s)
+                .or_insert((s, h));
         }
         let mut ranked: Vec<(f32, Hit)> = acc.into_values().collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -6113,11 +6197,7 @@ impl Sgdb {
                             .filter(|c| c.len() == 4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
-                        let dot: f32 = query_emb
-                            .iter()
-                            .zip(docv.iter())
-                            .map(|(a, b)| a * b)
-                            .sum();
+                        let dot: f32 = query_emb.iter().zip(docv.iter()).map(|(a, b)| a * b).sum();
                         let nq: f32 = query_emb.iter().map(|a| a * a).sum::<f32>();
                         let nd: f32 = docv.iter().map(|b| b * b).sum::<f32>();
                         if nq > 0.0 && nd > 0.0 {
@@ -6143,10 +6223,7 @@ impl Sgdb {
                 0.0
             } else {
                 let hay = h.text.to_lowercase();
-                let hit = q_tokens
-                    .iter()
-                    .filter(|t| hay.contains(t.as_str()))
-                    .count();
+                let hit = q_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
                 hit as f32 / q_tokens.len() as f32
             };
             let shared_entities = match self.engine.meta(&h.key) {
@@ -6306,19 +6383,16 @@ impl Sgdb {
             let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
                 continue;
             };
-            let (score, dist) = match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
-                Some(d) => (d, d as f32 / 10_000.0),
-                None => (ham, (ham as f32 / ham_max).min(1.0)),
-            };
+            let (score, dist) =
+                match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
+                    Some(d) => (d, d as f32 / 10_000.0),
+                    None => (ham, (ham as f32 / ham_max).min(1.0)),
+                };
             let state = self.engine.get_state_checked(&sk)?;
             if active_only && state != MemoryState::Active {
                 continue;
             }
-            let tick = doc
-                .meta
-                .as_ref()
-                .map(|m| m.created_tick)
-                .unwrap_or(0);
+            let tick = doc.meta.as_ref().map(|m| m.created_tick).unwrap_or(0);
             pending.push((score, sk.clone(), dist, state, tick));
             // companion L2 para projeção prosa (mesma regra do recall_impl)
             companion_keys.push(companion_key(&sk));
@@ -6485,9 +6559,7 @@ impl Sgdb {
             let s = w_sem as f64 * h.dist as f64 + w_time as f64 * tpen;
             scored.push((s, h));
         }
-        scored.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key))
-        });
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
         Ok(scored.into_iter().take(k).map(|(_, h)| h).collect())
     }
 
@@ -6606,14 +6678,23 @@ impl Sgdb {
                         .unwrap_or(core::cmp::Ordering::Equal)
                 })
         });
-        let shown = ranked.iter().take(k).filter(|(h, _)| !h.text.is_empty()).count();
+        let shown = ranked
+            .iter()
+            .take(k)
+            .filter(|(h, _)| !h.text.is_empty())
+            .count();
         let mut out = alloc::format!("[SGDB-RAG top-{}]\n", shown);
         for (i, (h, anchors)) in ranked.iter().take(k).enumerate() {
             if h.text.is_empty() {
                 continue;
             }
-            let line =
-                alloc::format!("  #{}) d={:.4} anchors={} {}\n", i + 1, h.dist, anchors, clamp(&h.text, 200));
+            let line = alloc::format!(
+                "  #{}) d={:.4} anchors={} {}\n",
+                i + 1,
+                h.dist,
+                anchors,
+                clamp(&h.text, 200)
+            );
             if max_bytes != 0 && out.len() + line.len() > max_bytes {
                 break;
             }
@@ -6637,21 +6718,13 @@ impl Sgdb {
     /// Fato L3 (ART) com timestamp explícito (`now` — clock do caller).
     pub fn remember_fact(&mut self, fact: &str, now: u64) -> Result<(), SgdbError> {
         let key = MemoryDoc::sortable_ts_key(now);
-        let doc = MemoryDoc::new(
-            MemoryLayer::L3EpisodicLong,
-            &key,
-            fact.as_bytes().to_vec(),
-        );
+        let doc = MemoryDoc::new(MemoryLayer::L3EpisodicLong, &key, fact.as_bytes().to_vec());
         let _ = self.engine.put(doc)?;
         Ok(())
     }
 
     /// Load por camada + chave (ex: `db.get(MemoryLayer::L1Working, "last_user")`).
-    pub fn get(
-        &mut self,
-        layer: MemoryLayer,
-        key: &str,
-    ) -> Result<Option<MemoryDoc>, SgdbError> {
+    pub fn get(&mut self, layer: MemoryLayer, key: &str) -> Result<Option<MemoryDoc>, SgdbError> {
         self.engine.get(layer, key)
     }
 
@@ -6759,8 +6832,7 @@ impl Sgdb {
             // O texto NÃO cabe no payload (ele é o vetor): companion `/L2/`,
             // o MESMO que `remember_semantic` grava. `put_companion` reusa o
             // watermark do relógio — o write segue sem autoria causal.
-            let tdoc =
-                MemoryDoc::new(MemoryLayer::L2EpisodicShort, key, text.as_bytes().to_vec());
+            let tdoc = MemoryDoc::new(MemoryLayer::L2EpisodicShort, key, text.as_bytes().to_vec());
             self.engine.put_companion(tdoc)?;
             companion = format!("md/L2/{key}");
         }
@@ -6870,7 +6942,10 @@ impl Sgdb {
     /// recusa com `Invalid` acionavel; use `merge_remote_verified` (envelope
     /// assinado + signer do transporte) ou `merge_remote_trusted` (o proprio
     /// host, replicacao interna/restauracao).
-    pub fn merge_remote(&mut self, rec: MemoryRecord) -> Result<crate::crdt::MergeVerdict, SgdbError> {
+    pub fn merge_remote(
+        &mut self,
+        rec: MemoryRecord,
+    ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
         let _ = rec;
         self.metrics.replication_rejected += 1;
         Err(SgdbError::Invalid(
@@ -6961,17 +7036,8 @@ impl Sgdb {
             // causal — memória HITL-approved (authority > learned) não é
             // antecipada por escrita learned de peer, mesmo causalmente
             // posterior. O core REPORTA (StaleByAuthority); o HITL decide.
-            let local_auth = local
-                .meta
-                .as_ref()
-                .map(|m| m.authority)
-                .unwrap_or(0);
-            let remote_auth = rec
-                .doc
-                .meta
-                .as_ref()
-                .map(|m| m.authority)
-                .unwrap_or(0);
+            let local_auth = local.meta.as_ref().map(|m| m.authority).unwrap_or(0);
+            let remote_auth = rec.doc.meta.as_ref().map(|m| m.authority).unwrap_or(0);
             if local_auth > remote_auth {
                 self.metrics.replication_rejected += 1;
                 return Ok(MergeVerdict::RejectedByAuthority);
@@ -7017,7 +7083,10 @@ impl Sgdb {
             .and_then(|r| r.doc.meta.as_ref())
             .map(|m| m.source)
             .unwrap_or(self.engine.node_id);
-        for n in [local_author, rec.doc.meta.as_ref().map(|m| m.source).unwrap_or(0)] {
+        for n in [
+            local_author,
+            rec.doc.meta.as_ref().map(|m| m.source).unwrap_or(0),
+        ] {
             if !nodes.contains(&n) {
                 nodes.push(n);
             }
@@ -7157,7 +7226,9 @@ impl Sgdb {
             // v1.7.0: atencao e side-table — morre com a memoria (sem orfa).
             let _ = self.engine.delete_side_key(b"sys/attention/", &sk);
             let tick = self.engine.bump_local_tick();
-            let (mid, vid) = meta.map(|m| (m.memory_id, m.version_id)).unwrap_or_default();
+            let (mid, vid) = meta
+                .map(|m| (m.memory_id, m.version_id))
+                .unwrap_or_default();
             self.engine.put_delete_tombstone(&sk, tick, &mid, &vid)?;
             // v1.1.3 S4 — recuperação proativa: delete físico deixa o id no BQ
             // (append-only); quando os órfãos passam do limiar, reempacota na hora.
@@ -7240,13 +7311,15 @@ impl Sgdb {
 
     /// `contradicts(key)` → alvos de `key --contradicts--> *`.
     pub fn contradicts(&self, key: &str) -> Vec<String> {
-        self.engine.relations_outgoing(RelationKind::Contradicts, key)
+        self.engine
+            .relations_outgoing(RelationKind::Contradicts, key)
     }
 
     /// `derived_from(key)` → alvos de `key --derived_from--> *` (linhagem
     /// semântica; a consolidação escreve esta relação ao derivar).
     pub fn derived_from(&self, key: &str) -> Vec<String> {
-        self.engine.relations_outgoing(RelationKind::DerivedFrom, key)
+        self.engine
+            .relations_outgoing(RelationKind::DerivedFrom, key)
     }
 
     /// Lookup ART por prefixo de storage key (ex: "md/L1/").
@@ -7297,10 +7370,7 @@ impl Sgdb {
     /// Formato do item: (storage_key `md/Lx/<key>`, NMD1 encoded). Falha é
     /// atômica por item conforme o backend (contrato de `put_many`).
     pub fn put_many_raw(&mut self, items: &[(&str, &[u8])]) -> Result<(), SgdbError> {
-        let owned: Vec<(&[u8], &[u8])> = items
-            .iter()
-            .map(|(k, v)| (k.as_bytes(), *v))
-            .collect();
+        let owned: Vec<(&[u8], &[u8])> = items.iter().map(|(k, v)| (k.as_bytes(), *v)).collect();
         self.engine.storage_put_many(&owned)
     }
 
@@ -7336,8 +7406,12 @@ impl Sgdb {
         let mut scope_dim_labels = self.scope_dim_descriptors().unwrap_or_default();
         scope_dim_labels.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
         scope_dim_labels.truncate(8);
-        let global_memory_count = self.scope_distribution().map(|d| d.global_count).unwrap_or(0);
-        let mut indexed_embedding_dims: Vec<usize> = self.engine.indexed_dims.iter().copied().collect();
+        let global_memory_count = self
+            .scope_distribution()
+            .map(|d| d.global_count)
+            .unwrap_or(0);
+        let mut indexed_embedding_dims: Vec<usize> =
+            self.engine.indexed_dims.iter().copied().collect();
         indexed_embedding_dims.sort_unstable();
         let mut indexed_model_ids = self.indexed_model_ids();
         indexed_model_ids.sort();
@@ -7444,17 +7518,20 @@ impl Sgdb {
         // que só contava md/L4/). A CAMADA vem do helper (`key_carries_embedding`,
         // a mesma fonte do put_inner); o que ainda espelha o index_doc é a
         // aritmética do payload (bitvec OU ≥4 bytes como f32).
-        let bq_doc_count = md.iter().filter(|(sk, bytes)| {
-            // Mesma regra do `engine::index_doc`: quem carrega vetor é a CAMADA
-            // (L4/L5), não a aritmética do payload — `key_carries_embedding`.
-            if !core::str::from_utf8(sk).is_ok_and(key_carries_embedding) {
-                return false;
-            }
-            match MemoryDoc::decode(bytes) {
-                Ok(d) => d.bitvec.is_some(),
-                Err(_) => false, // já flaggado em 1 — não conta
-            }
-        }).count();
+        let bq_doc_count = md
+            .iter()
+            .filter(|(sk, bytes)| {
+                // Mesma regra do `engine::index_doc`: quem carrega vetor é a CAMADA
+                // (L4/L5), não a aritmética do payload — `key_carries_embedding`.
+                if !core::str::from_utf8(sk).is_ok_and(key_carries_embedding) {
+                    return false;
+                }
+                match MemoryDoc::decode(bytes) {
+                    Ok(d) => d.bitvec.is_some(),
+                    Err(_) => false, // já flaggado em 1 — não conta
+                }
+            })
+            .count();
         // AUD-W1-08: `bq_len()` inclui ids mortos (orfaos de delete/overwrite
         // ate a recompacção) — comparar o total com os docs vivos acusava
         // drift para sempre, em ambos os sentidos. O invariante honesto e
@@ -7484,7 +7561,7 @@ impl Sgdb {
                         continue; // side-table não-doc (reservada) — fora do check
                     }
                     match self.engine.doc_exists(&target) {
-                        Ok(true) => {}                 // doc existe (storage OU tier RAM) — ok
+                        Ok(true) => {} // doc existe (storage OU tier RAM) — ok
                         Ok(false) => {
                             issues.push(ValidateIssue {
                                 key: target,
@@ -7713,8 +7790,7 @@ fn sanitize_remote_record(
         // amplificacao O(turnos^2) nem falhar no `try_encode` logo depois.
         crate::engine::trim_parent_ids(m);
         m.try_encode().map_err(SgdbError::Invalid)?;
-        let hex32 =
-            |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let hex32 = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
         if !hex32(&m.memory_id) || !hex32(&m.version_id) {
             return Err(SgdbError::Invalid("remote meta ids must be 32 hex"));
         }
@@ -7758,7 +7834,9 @@ fn validate_written(s: &str) -> Result<(), SgdbError> {
     }
     for comp in s.split('/') {
         if comp == ".." || comp == "." {
-            return Err(SgdbError::Invalid("path traversal component in written string"));
+            return Err(SgdbError::Invalid(
+                "path traversal component in written string",
+            ));
         }
     }
     Ok(())
@@ -7767,9 +7845,9 @@ fn validate_written(s: &str) -> Result<(), SgdbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::InMemory;
     use alloc::string::ToString; // no_std test build
     use alloc::vec; // no_std test build: `vec!` não está no prelude
-    use crate::storage::InMemory;
 
     /// Regra unica do companion de texto (S3 / bugfix v1.1.6): L4 E L5 apontam
     /// para `md/L2/<id>`; qualquer outra key retorna ela mesma. Antes esta regra
@@ -7784,7 +7862,10 @@ mod tests {
         assert_eq!(companion_key("md/L3/agent/x"), "md/L3/agent/x");
         assert_eq!(companion_key("md/L2/agent/x"), "md/L2/agent/x");
         // idempotente: o companion nao vira um novo companion
-        assert_eq!(companion_key(&companion_key("md/L5/agent/x")), "md/L2/agent/x");
+        assert_eq!(
+            companion_key(&companion_key("md/L5/agent/x")),
+            "md/L2/agent/x"
+        );
     }
 
     #[test]
@@ -7803,21 +7884,40 @@ mod tests {
         // L2 timestamped, sem extração — e devolve as storage keys completas
         // (md/L2/<ts>/u e /a) para follow-up (explain/reinforce/etc).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        let (ku, ka) = db.remember_episodic("qual e o capital?", "e Roma", 1700000000000u64).unwrap();
+        let (ku, ka) = db
+            .remember_episodic("qual e o capital?", "e Roma", 1700000000000u64)
+            .unwrap();
         assert!(ku.starts_with("md/L2/"), "chave user deve ser md/L2/<ts>/u");
         assert!(ku.ends_with("/u"));
         assert!(ka.starts_with("md/L2/"));
         assert!(ka.ends_with("/a"));
         // texto cru recuperável por chave (verbatim — nada foi resumido)
-        let u = db.get(MemoryLayer::L2EpisodicShort, ku.trim_start_matches("md/L2/")).unwrap().unwrap();
-        let a = db.get(MemoryLayer::L2EpisodicShort, ka.trim_start_matches("md/L2/")).unwrap().unwrap();
+        let u = db
+            .get(
+                MemoryLayer::L2EpisodicShort,
+                ku.trim_start_matches("md/L2/"),
+            )
+            .unwrap()
+            .unwrap();
+        let a = db
+            .get(
+                MemoryLayer::L2EpisodicShort,
+                ka.trim_start_matches("md/L2/"),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&u.payload), "qual e o capital?");
         assert_eq!(String::from_utf8_lossy(&a.payload), "e Roma");
         // lexical (BM25) sobre L2 encontra o verbatim
         let lex = db.recall_lexical("capital", 5).unwrap();
-        assert!(lex.iter().any(|h| h.text == "qual e o capital?"), "lexical deve achar episodio verbatim");
+        assert!(
+            lex.iter().any(|h| h.text == "qual e o capital?"),
+            "lexical deve achar episodio verbatim"
+        );
         // episódios distintos não colidem (ts diferentes)
-        let (ku2, _) = db.remember_episodic("e a populacao?", "600 mil", 1700000001000u64).unwrap();
+        let (ku2, _) = db
+            .remember_episodic("e a populacao?", "600 mil", 1700000001000u64)
+            .unwrap();
         assert_ne!(ku, ku2);
     }
 
@@ -7826,8 +7926,10 @@ mod tests {
         // v1.1.4 item 4 (mempalace): diary(node_id) devolve SÓ as L2 do agente,
         // mais recentes primeiro (keys ts sortable revertidas).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_episodic("pergunta antiga", "resposta antiga", 1000).unwrap();
-        db.remember_episodic("pergunta nova", "resposta nova", 2000).unwrap();
+        db.remember_episodic("pergunta antiga", "resposta antiga", 1000)
+            .unwrap();
+        db.remember_episodic("pergunta nova", "resposta nova", 2000)
+            .unwrap();
         let me = db.node_id();
         // todas escritas por mim (source == node_id local); 2 episódios × 2 docs (u+a)
         let d = db.diary(me, 10).unwrap();
@@ -7836,8 +7938,14 @@ mod tests {
         assert!(d[0].0.ends_with("/u") || d[0].0.ends_with("/a"));
         // o par novo (ts 2000) deve vir antes do par antigo (ts 1000)
         let ts_new: Vec<&String> = d.iter().map(|(k, _)| k).collect();
-        let pos_new = ts_new.iter().position(|k| k.contains("00000000000007d0")).unwrap(); // 2000
-        let pos_old = ts_new.iter().position(|k| k.contains("00000000000003e8")).unwrap(); // 1000
+        let pos_new = ts_new
+            .iter()
+            .position(|k| k.contains("00000000000007d0"))
+            .unwrap(); // 2000
+        let pos_old = ts_new
+            .iter()
+            .position(|k| k.contains("00000000000003e8"))
+            .unwrap(); // 1000
         assert!(pos_new < pos_old, "mais recente primeiro");
         // limit respeitado
         let d1 = db.diary(me, 1).unwrap();
@@ -7852,8 +7960,10 @@ mod tests {
         // v1.1.4 item 5 (supermemory): profile(node_id) agrega fatos L3/L4/L5
         // do agente, ordenados por importância desc, truncados ao limit.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("kFatoA", "gosta de Rust", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("kFatoB", "trabalha com IAs", &[1.0, 1.0, 1.0, 1.0]).unwrap();
+        db.remember_semantic("kFatoA", "gosta de Rust", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("kFatoB", "trabalha com IAs", &[1.0, 1.0, 1.0, 1.0])
+            .unwrap();
         db.reinforce("kFatoA", 0.6).unwrap(); // A mais importante
         let me = db.node_id();
         let p = db.profile(me, 10).unwrap();
@@ -7877,21 +7987,40 @@ mod tests {
         // memórias cuja janela fechou em now — recall default (active-only)
         // as ignora; história preservada via recall_historical. Idempotente.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("kPermanente", "regra fixa", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("kTemporaria", "noticia de hoje", &[1.0, 1.0, 1.0, 1.0]).unwrap();
+        db.remember_semantic("kPermanente", "regra fixa", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("kTemporaria", "noticia de hoje", &[1.0, 1.0, 1.0, 1.0])
+            .unwrap();
         // janela da temporária fecha em 2000
         db.set_validity("kTemporaria", 1000, 2000).unwrap();
         assert_eq!(db.expire_old(1500).unwrap(), 0, "nada expirou ainda");
-        assert_eq!(db.expire_old(2000).unwrap(), 1, "a temporária expirou em now=2000");
+        assert_eq!(
+            db.expire_old(2000).unwrap(),
+            1,
+            "a temporária expirou em now=2000"
+        );
         assert_eq!(db.expire_old(3000).unwrap(), 0, "idempotente: não re-marca");
-        assert_eq!(db.get_state("kTemporaria").unwrap(), MemoryState::Invalidated);
-        assert_eq!(db.get_state("kPermanente").unwrap(), MemoryState::Active, "sem janela = sempre válida");
+        assert_eq!(
+            db.get_state("kTemporaria").unwrap(),
+            MemoryState::Invalidated
+        );
+        assert_eq!(
+            db.get_state("kPermanente").unwrap(),
+            MemoryState::Active,
+            "sem janela = sempre válida"
+        );
         // recall_at com now após o fim exclui a expirada
         let q = [1.0, 1.0, 1.0, 1.0];
         let at_future = db.recall_at(&q, 10, 3000).unwrap();
-        assert!(at_future.iter().all(|h| h.key != "md/L4/kTemporaria"), "expirada fora do recall_at");
+        assert!(
+            at_future.iter().all(|h| h.key != "md/L4/kTemporaria"),
+            "expirada fora do recall_at"
+        );
         let hist = db.recall_historical(&q, 10).unwrap();
-        assert!(hist.iter().any(|h| h.key == "md/L4/kTemporaria"), "história preservada (recall_historical)");
+        assert!(
+            hist.iter().any(|h| h.key == "md/L4/kTemporaria"),
+            "história preservada (recall_historical)"
+        );
     }
 
     #[test]
@@ -7900,9 +8029,12 @@ mod tests {
         // user/agent/projeto. Filtro DENTRO do pool de candidatos — a memória
         // do tenant A nunca compete por vagas do top-k do tenant B.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("kA", "preferencia da ana: cafe", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("kB", "preferencia do bruno: cha", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("kG", "fato global compartilhado", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("kA", "preferencia da ana: cafe", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("kB", "preferencia do bruno: cha", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("kG", "fato global compartilhado", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.set_scope("kA", "user/ana").unwrap();
         db.set_scope("kB", "user/bruno").unwrap();
         let q = [1.0, -1.0, 1.0, -1.0];
@@ -7939,47 +8071,95 @@ mod tests {
             "kA",
             "ana prefere cafe torrado",
             &e,
-            RememberOptions { scope: Some("user/ana"), entities: &ea, content_type: None, scope_dims: None, model_id: None, index_key: false },
+            RememberOptions {
+                scope: Some("user/ana"),
+                entities: &ea,
+                content_type: None,
+                scope_dims: None,
+                model_id: None,
+                index_key: false,
+            },
         )
         .unwrap();
         db.remember_semantic_with(
             "kB",
             "bruno prefere cha verde",
             &e,
-            RememberOptions { scope: Some("user/bruno"), entities: &eb, content_type: None, scope_dims: None, model_id: None, index_key: false },
+            RememberOptions {
+                scope: Some("user/bruno"),
+                entities: &eb,
+                content_type: None,
+                scope_dims: None,
+                model_id: None,
+                index_key: false,
+            },
         )
         .unwrap();
         db.remember_semantic_with(
             "kG",
             "a loja abre as nove",
             &e,
-            RememberOptions { scope: None, entities: &eg, content_type: None, scope_dims: None, model_id: None, index_key: false },
+            RememberOptions {
+                scope: None,
+                entities: &eg,
+                content_type: None,
+                scope_dims: None,
+                model_id: None,
+                index_key: false,
+            },
         )
         .unwrap();
         // semântico: pertinência por scope
         let keys = |hits: Vec<Hit>| -> Vec<String> { hits.into_iter().map(|h| h.key).collect() };
-        assert_eq!(keys(db.recall_scoped(&e, 10, "user/ana").unwrap()), vec!["md/L4/kA"]);
-        assert_eq!(keys(db.recall_scoped(&e, 10, "user/bruno").unwrap()), vec!["md/L4/kB"]);
-        assert_eq!(keys(db.recall(&e, 10).unwrap()), vec!["md/L4/kG"], "global não vaza de scopes");
+        assert_eq!(
+            keys(db.recall_scoped(&e, 10, "user/ana").unwrap()),
+            vec!["md/L4/kA"]
+        );
+        assert_eq!(
+            keys(db.recall_scoped(&e, 10, "user/bruno").unwrap()),
+            vec!["md/L4/kB"]
+        );
+        assert_eq!(
+            keys(db.recall(&e, 10).unwrap()),
+            vec!["md/L4/kG"],
+            "global não vaza de scopes"
+        );
         // lexical: "prefere" casa A e B por texto — o filtro decide. O hit
         // lexical de um doc L4 é o companion de texto `md/L2/<id>`.
         let lex_a = db.recall_lexical_scoped("prefere", 10, "user/ana").unwrap();
         assert_eq!(lex_a.len(), 1, "lexical escopado não vaza o outro tenant");
-        assert!(lex_a[0].key.ends_with("/kA"), "hit do tenant certo: {}", lex_a[0].key);
-        let lex_b = db.recall_lexical_scoped("prefere", 10, "user/bruno").unwrap();
-        assert_eq!(lex_b.len(), 1);
-        assert!(lex_b[0].key.ends_with("/kB"), "hit do tenant certo: {}", lex_b[0].key);
         assert!(
-            keys(db.recall_lexical("prefere", 10).unwrap()).iter().all(|k| k != "md/L4/kA" && k != "md/L4/kB"),
+            lex_a[0].key.ends_with("/kA"),
+            "hit do tenant certo: {}",
+            lex_a[0].key
+        );
+        let lex_b = db
+            .recall_lexical_scoped("prefere", 10, "user/bruno")
+            .unwrap();
+        assert_eq!(lex_b.len(), 1);
+        assert!(
+            lex_b[0].key.ends_with("/kB"),
+            "hit do tenant certo: {}",
+            lex_b[0].key
+        );
+        assert!(
+            keys(db.recall_lexical("prefere", 10).unwrap())
+                .iter()
+                .all(|k| k != "md/L4/kA" && k != "md/L4/kB"),
             "lexical global não vaza de scopes"
         );
         // entidades: mesma entidade, scopes distintos
         assert_eq!(
-            keys(db.recall_entities_scoped(&["bev/cafe"], 10, "user/ana").unwrap()),
+            keys(
+                db.recall_entities_scoped(&["bev/cafe"], 10, "user/ana")
+                    .unwrap()
+            ),
             vec!["md/L4/kA"]
         );
         assert!(
-            db.recall_entities_scoped(&["bev/cafe"], 10, "user/bruno").unwrap().is_empty(),
+            db.recall_entities_scoped(&["bev/cafe"], 10, "user/bruno")
+                .unwrap()
+                .is_empty(),
             "entidade de outro tenant não atravessa scope"
         );
         assert!(
@@ -8015,7 +8195,10 @@ mod tests {
             .unwrap()
             .expect("meta persistida");
         let m = MemoryMeta::decode(&raw).unwrap();
-        assert_eq!(m.scope, m.scope_dims.user, "invariante: scope é alias de user");
+        assert_eq!(
+            m.scope, m.scope_dims.user,
+            "invariante: scope é alias de user"
+        );
         assert_eq!(
             MemoryMeta::encode(&m),
             raw,
@@ -8024,7 +8207,9 @@ mod tests {
         // (3) recall multi-dim acha; distribuição legada conta o escopo.
         let f = ScopeFilter::single("user/ana");
         assert_eq!(
-            db.recall_scoped_dims(&[1.0, -1.0, 1.0, -1.0], 10, &f).unwrap().len(),
+            db.recall_scoped_dims(&[1.0, -1.0, 1.0, -1.0], 10, &f)
+                .unwrap()
+                .len(),
             1
         );
         assert_eq!(
@@ -8049,13 +8234,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(db.scope_of("kB").unwrap(), "user/bruno", "user espelha o legado");
+        assert_eq!(
+            db.scope_of("kB").unwrap(),
+            "user/bruno",
+            "user espelha o legado"
+        );
         let raw_b = db
             .engine
             .storage_get(b"sys/meta/md/L4/kB")
             .unwrap()
             .unwrap();
-        assert_eq!(MemoryMeta::encode(&MemoryMeta::decode(&raw_b).unwrap()), raw_b);
+        assert_eq!(
+            MemoryMeta::encode(&MemoryMeta::decode(&raw_b).unwrap()),
+            raw_b
+        );
         // (5) limpar o legado limpa o user (e vice-versa) — sem escopo órfão.
         db.set_scope("kB", "").unwrap();
         assert_eq!(db.scope_of("kB").unwrap(), "");
@@ -8083,10 +8275,8 @@ mod tests {
             .unwrap();
         let issues = db.validate();
         assert!(
-            issues
-                .iter()
-                .any(|i| i.key == "md/L4/kC"
-                    && i.message == "legacy scope disagrees with scope_dims.user"),
+            issues.iter().any(|i| i.key == "md/L4/kC"
+                && i.message == "legacy scope disagrees with scope_dims.user"),
             "validate deveria flaggar o desacordo de escopo: {issues:?}"
         );
         assert!(
@@ -8113,7 +8303,10 @@ mod tests {
         let r2 = db.recall_with_ledger("cha verde", 5, None, 200).unwrap();
         assert_eq!(db.absence_count().unwrap(), 1, "não duplica entrada");
         assert_eq!(r2.absences[0].probes, 2);
-        assert_eq!(r2.absences[0].first_tick, 100, "first_tick é o do 1º registro");
+        assert_eq!(
+            r2.absences[0].first_tick, 100,
+            "first_tick é o do 1º registro"
+        );
         assert_eq!(r2.absences[0].last_tick, 200);
         // (3) a identidade é NORMALIZADA (mesmos tokens ⇒ mesma entrada)
         db.note_absence("CHA, verde!", "", 250).unwrap();
@@ -8139,7 +8332,11 @@ mod tests {
         // (5) query vazia é erro; e o ledger não gera falso positivo no validate
         assert!(db.note_absence("   ", "", 1).is_err());
         db.note_absence("nunca escrito", "", 400).unwrap();
-        assert!(db.validate().is_empty(), "side-table do ledger não é órfã: {:?}", db.validate());
+        assert!(
+            db.validate().is_empty(),
+            "side-table do ledger não é órfã: {:?}",
+            db.validate()
+        );
     }
 
     #[test]
@@ -8148,9 +8345,14 @@ mod tests {
         // null-scoping do recall): sem scope, só as globais aparecem.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         db.note_absence("fato compartilhado", "", 10).unwrap();
-        db.note_absence("fato compartilhado", "user/ana", 11).unwrap();
+        db.note_absence("fato compartilhado", "user/ana", 11)
+            .unwrap();
         db.note_absence("segredo", "user/ana", 12).unwrap();
-        assert_eq!(db.absence_count().unwrap(), 3, "a MESMA query em escopos distintos são entradas distintas");
+        assert_eq!(
+            db.absence_count().unwrap(),
+            3,
+            "a MESMA query em escopos distintos são entradas distintas"
+        );
         let g = db.recall_absences(None, 10).unwrap();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].query, "fato compartilhado");
@@ -8158,7 +8360,10 @@ mod tests {
         let a = db.recall_absences(Some("user/ana"), 10).unwrap();
         assert_eq!(a.len(), 2, "recentes primeiro: {:?}", a);
         assert_eq!(a[0].query, "segredo", "last_tick desc");
-        assert!(db.recall_absences(Some("user/bruno"), 10).unwrap().is_empty());
+        assert!(db
+            .recall_absences(Some("user/bruno"), 10)
+            .unwrap()
+            .is_empty());
         // recall_with_ledger escopado não vê a memória global nem vice-versa
         db.remember_text_with(
             "global-x",
@@ -8171,15 +8376,25 @@ mod tests {
             },
         )
         .unwrap();
-        let rg = db.recall_with_ledger("chave global do sistema", 5, None, 20).unwrap();
+        let rg = db
+            .recall_with_ledger("chave global do sistema", 5, None, 20)
+            .unwrap();
         assert!(!rg.hits.is_empty(), "o probe global acha a memória global");
         let ra = db
             .recall_with_ledger("chave global do sistema", 5, Some("user/ana"), 21)
             .unwrap();
-        assert!(ra.hits.is_empty(), "escopado não vê a global: {:?}", ra.hits);
+        assert!(
+            ra.hits.is_empty(),
+            "escopado não vê a global: {:?}",
+            ra.hits
+        );
         assert!(ra.recorded, "e registra a ausência NO escopo");
         assert_eq!(db.recall_absences(Some("user/ana"), 10).unwrap().len(), 3);
-        assert_eq!(db.recall_absences(None, 10).unwrap().len(), 1, "a global intacta");
+        assert_eq!(
+            db.recall_absences(None, 10).unwrap().len(),
+            1,
+            "a global intacta"
+        );
     }
 
     #[test]
@@ -8201,7 +8416,11 @@ mod tests {
             .all(|e| e.query != "velha"));
         // max_remove limita a passada (determinístico: varre em ordem de chave)
         assert_eq!(db.prune_absences(10_000, 1, 1).unwrap(), 1);
-        assert_eq!(db.absence_count().unwrap(), 1, "a passada removeu exatamente 1");
+        assert_eq!(
+            db.absence_count().unwrap(),
+            1,
+            "a passada removeu exatamente 1"
+        );
         // forget explícito: true na primeira vez, false depois (idempotente)
         let sobra = db.recall_absences(None, 10).unwrap()[0].query.clone();
         assert!(db.forget_absence(&sobra, "").unwrap());
@@ -8221,7 +8440,11 @@ mod tests {
         // episódico-long é TAMBM semântico parcial (verbatims consolidados
         // são fatos) — categoria exclusiva destruiria essa informação.
         let l3 = TypeScores::derive(MemoryLayer::L3EpisodicLong, &[]);
-        assert!(l3.episodic > 0.0 && l3.semantic > 0.0, "L3 pontua em 2 eixos: {:?}", l3);
+        assert!(
+            l3.episodic > 0.0 && l3.semantic > 0.0,
+            "L3 pontua em 2 eixos: {:?}",
+            l3
+        );
         // L2 puro episódico; L4 semântico com leve procedural (um fato
         // declarativo embute know-how mínimo); L5 procedural com leve
         // semântico.
@@ -8242,7 +8465,15 @@ mod tests {
         assert_eq!(l7.preference, 0.8);
         // camadas não cognitivas: tudo zero (determinístico, nunca NaN)
         let l0 = TypeScores::derive(MemoryLayer::L0Sensory, &[]);
-        assert_eq!(l0, TypeScores { episodic: 0.0, semantic: 0.0, procedural: 0.0, preference: 0.0 });
+        assert_eq!(
+            l0,
+            TypeScores {
+                episodic: 0.0,
+                semantic: 0.0,
+                procedural: 0.0,
+                preference: 0.0
+            }
+        );
         // vocabulary estável: ordem e nomes são o contrato do serializador
         let names: Vec<&str> = l4.fields().iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["episodic", "semantic", "procedural", "preference"]);
@@ -8255,15 +8486,28 @@ mod tests {
         db.remember_text_with(
             "fato do projeto",
             "o deploy roda no ring",
-            RememberOptions { scope: None, entities: &["pref/lang"], content_type: None, scope_dims: None, model_id: None, index_key: false },
+            RememberOptions {
+                scope: None,
+                entities: &["pref/lang"],
+                content_type: None,
+                scope_dims: None,
+                model_id: None,
+                index_key: false,
+            },
         )
         .unwrap();
         let hits = db.recall_lexical("deploy ring", 3).unwrap();
         assert!(!hits.is_empty());
-        let ts = hits[0].type_scores.as_ref().expect("type_scores presente com meta");
+        let ts = hits[0]
+            .type_scores
+            .as_ref()
+            .expect("type_scores presente com meta");
         assert_eq!(ts.preference, 1.0, "entidade pref/* => preference=1.0");
         assert_eq!(ts.semantic, 0.4, "L3 => semantic parcial (0.4)");
-        assert!(ts.episodic > 0.0, "L3 também é episódico — sobreposto, não exclusivo");
+        assert!(
+            ts.episodic > 0.0,
+            "L3 também é episódico — sobreposto, não exclusivo"
+        );
         // MUTAÇÃO: se a derivação sumir (todos zeros), o teste acima falha
         // na primeira asserção. Este assert é o que prova que o campo NÃO é
         // decorativo: sem a regra, preference não seria 1.0.
@@ -8287,7 +8531,10 @@ mod tests {
         db.set_tie_margin(Some(0));
         assert_eq!(db.tie_margin_of(), Some(0));
         let hits = db.recall(&q, 2).unwrap();
-        assert_eq!(hits[0].key, "md/L4/v1", "margem 0: score domina (v1 é mais próximo)");
+        assert_eq!(
+            hits[0].key, "md/L4/v1",
+            "margem 0: score domina (v1 é mais próximo)"
+        );
         // None = volta ao default
         db.set_tie_margin(None);
         assert_eq!(db.tie_margin_of(), None);
@@ -8359,12 +8606,21 @@ mod tests {
             },
         )
         .unwrap();
-        db.associate_checked("a", RelationKind::Supports, "b").unwrap();
+        db.associate_checked("a", RelationKind::Supports, "b")
+            .unwrap();
         // baseline: tudo visível e validate limpo
         assert!(db.validate().is_empty(), "baseline validate limpo");
         assert!(db.related_to("md/L3/b").iter().any(|(_, t)| t == "md/L3/a"));
-        assert!(db.recall_lexical("quasar", 5).unwrap().iter().any(|h| h.key == "md/L3/a"));
-        assert!(db.recall_entities(&["svc/auth"], 5).unwrap().iter().any(|h| h.key == "md/L3/a"));
+        assert!(db
+            .recall_lexical("quasar", 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.key == "md/L3/a"));
+        assert!(db
+            .recall_entities(&["svc/auth"], 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.key == "md/L3/a"));
         // delete físico
         assert!(db.delete("md/L3/a").unwrap());
         // invariantes pós-delete: nada ressuscita, nada órfão
@@ -8374,15 +8630,25 @@ mod tests {
             "aresta some com o doc deletado"
         );
         assert!(
-            !db.recall_lexical("quasar", 5).unwrap().iter().any(|h| h.key == "md/L3/a"),
+            !db.recall_lexical("quasar", 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.key == "md/L3/a"),
             "lexical não ressuscita deletado"
         );
         assert!(
-            !db.recall_entities(&["svc/auth"], 5).unwrap().iter().any(|h| h.key == "md/L3/a"),
+            !db.recall_entities(&["svc/auth"], 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.key == "md/L3/a"),
             "entidade não ressuscita deletado"
         );
         // vizinho intacto
-        assert!(db.recall_lexical("ledger", 5).unwrap().iter().any(|h| h.key == "md/L3/b"));
+        assert!(db
+            .recall_lexical("ledger", 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.key == "md/L3/b"));
     }
 
     #[test]
@@ -8391,23 +8657,38 @@ mod tests {
         // cru (calado); lixo cru em `sys/rel/` e ART derivada faltando são
         // acusados. Mutação: remover o §8 deixa o lixo invisível.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.associate("md/L4/ghost-a", RelationKind::Supports, "md/L4/ghost-b").unwrap();
-        assert!(db.validate().is_empty(), "fantasma por design não é corrupção");
+        db.associate("md/L4/ghost-a", RelationKind::Supports, "md/L4/ghost-b")
+            .unwrap();
+        assert!(
+            db.validate().is_empty(),
+            "fantasma por design não é corrupção"
+        );
         // lixo cru (só via escrita manual — o associate valida na escrita)
-        db.engine.storage_put_raw(b"sys/rel/nonsense", &[0]).unwrap();
+        db.engine
+            .storage_put_raw(b"sys/rel/nonsense", &[0])
+            .unwrap();
         let issues = db.validate();
         assert!(
-            issues.iter().any(|i| i.key == "sys/rel/nonsense" && i.message == "malformed relation key"),
+            issues
+                .iter()
+                .any(|i| i.key == "sys/rel/nonsense" && i.message == "malformed relation key"),
             "lixo acusado: {issues:?}"
         );
         // ART derivada faltando numa aresta legítima
-        let fwd: Vec<String> =
-            db.engine.art.scan_prefix("rel/").into_iter().map(|(k, _)| k).collect();
+        let fwd: Vec<String> = db
+            .engine
+            .art
+            .scan_prefix("rel/")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         assert!(!fwd.is_empty());
         db.engine.art.delete(&fwd[0]);
         let issues = db.validate();
         assert!(
-            issues.iter().any(|i| i.message == "relation missing derived ART entry"),
+            issues
+                .iter()
+                .any(|i| i.message == "relation missing derived ART entry"),
             "paridade ART acusada: {issues:?}"
         );
     }
@@ -8431,7 +8712,10 @@ mod tests {
             },
         )
         .unwrap();
-        let rec = db1.export_record("md/L3/x").unwrap().expect("record existe");
+        let rec = db1
+            .export_record("md/L3/x")
+            .unwrap()
+            .expect("record existe");
         let id1 = db1.memory_id("md/L3/x").unwrap().unwrap();
         let mut db2 = Sgdb::open(InMemory::new()).unwrap();
         db2.import_record(rec).unwrap();
@@ -8448,7 +8732,10 @@ mod tests {
             "identidade do autor preservada no import"
         );
         assert!(
-            db2.recall_entities(&["eq/valvula"], 5).unwrap().iter().any(|h| h.key == "md/L3/x"),
+            db2.recall_entities(&["eq/valvula"], 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.key == "md/L3/x"),
             "entidades viajam no record"
         );
     }
@@ -8461,7 +8748,8 @@ mod tests {
         // 0..1 ("1 = idêntico") para QUALQUER norma — embeddings reais
         // (MiniLM, etc.) não são unitários. Morre sem o fix (0.5 ≠ 1.0).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("doc", "deploy ring", &[2.0, 0.0]).unwrap();
+        db.remember_semantic("doc", "deploy ring", &[2.0, 0.0])
+            .unwrap();
         let cands = db
             .recall_candidates(&[1.0, 0.0], "deploy ring", &[], 5, 0)
             .unwrap();
@@ -8495,17 +8783,24 @@ mod tests {
         )
         .unwrap();
         let q = crate::demo_embed("deploy ring");
-        let cands = db.recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 0).unwrap();
+        let cands = db
+            .recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 0)
+            .unwrap();
         assert!(!cands.is_empty(), "pool híbrido acha o fato");
         let c = &cands[0];
         assert!(c.lex_overlap > 0.0, "overlap lexical decomposto");
         assert!(c.sim_vec.is_some(), "similaridade vetorial decomposta");
-        assert!(!c.shared_entities.is_empty(), "entidades compartilhadas decompostas");
+        assert!(
+            !c.shared_entities.is_empty(),
+            "entidades compartilhadas decompostas"
+        );
         assert!(c.rrf > 0.0);
         // as_of = 0 → sem sinal temporal (None, não fake 0)
         assert!(c.recency.is_none());
         // com as_of, o recency é (0,1] e decai com o tempo
-        let c2 = db.recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 100).unwrap();
+        let c2 = db
+            .recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 100)
+            .unwrap();
         let r = c2[0].recency.unwrap();
         assert!(r > 0.0 && r <= 1.0);
         let c3 = db
@@ -8513,7 +8808,9 @@ mod tests {
             .unwrap();
         assert!(c3[0].recency.unwrap() < r, "recency decai com a idade");
         // determinismo: mesma query ⇒ mesma ordem de keys
-        let again = db.recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 0).unwrap();
+        let again = db
+            .recall_candidates(&q, "deploy ring", &["pref/lang"], 5, 0)
+            .unwrap();
         assert_eq!(
             cands.iter().map(|c| c.key.clone()).collect::<Vec<_>>(),
             again.iter().map(|c| c.key.clone()).collect::<Vec<_>>()
@@ -8617,29 +8914,55 @@ mod tests {
             }
             v
         };
-        db.remember_semantic("kA", "ana prefere cafe", &emb(1)).unwrap();
-        db.remember_semantic("kB", "bruno prefere cha", &emb(2)).unwrap();
-        db.remember_semantic("kG", "fato global: cafe eh bebida", &emb(3)).unwrap();
+        db.remember_semantic("kA", "ana prefere cafe", &emb(1))
+            .unwrap();
+        db.remember_semantic("kB", "bruno prefere cha", &emb(2))
+            .unwrap();
+        db.remember_semantic("kG", "fato global: cafe eh bebida", &emb(3))
+            .unwrap();
         db.set_scope("kA", "user/ana").unwrap();
         db.set_scope("kB", "user/bruno").unwrap();
         // lexical global não vaza de scopes
         let lg = db.recall_lexical("cafe", 10).unwrap();
-        assert!(lg.iter().all(|h| !h.key.contains("/kA") && !h.key.contains("/kB")),
-            "lexical global vazou de scopes: {:?}", lg);
-        assert!(lg.iter().any(|h| h.key.contains("/kG")), "lexical global deveria achar o fato global");
+        assert!(
+            lg.iter()
+                .all(|h| !h.key.contains("/kA") && !h.key.contains("/kB")),
+            "lexical global vazou de scopes: {:?}",
+            lg
+        );
+        assert!(
+            lg.iter().any(|h| h.key.contains("/kG")),
+            "lexical global deveria achar o fato global"
+        );
         // lexical escopado isola o tenant
         let la = db.recall_lexical_scoped("cafe", 10, "user/ana").unwrap();
         assert_eq!(la.len(), 1, "só ana tem 'cafe' marcada: {:?}", la);
         assert!(la[0].key.contains("/kA"));
         // híbrido global também não vaza
         let hg = db.recall_hybrid(&emb(1), "cafe", 10).unwrap();
-        assert!(hg.iter().all(|h| !h.key.contains("/kB")), "híbrido global vazou de scopes: {:?}", hg);
+        assert!(
+            hg.iter().all(|h| !h.key.contains("/kB")),
+            "híbrido global vazou de scopes: {:?}",
+            hg
+        );
         // híbrido escopado isola
-        let ha = db.recall_hybrid_scoped(&emb(1), "cafe", 10, "user/ana").unwrap();
-        assert!(ha.iter().all(|h| h.key.contains("/kA")), "híbrido escopado vazou: {:?}", ha);
+        let ha = db
+            .recall_hybrid_scoped(&emb(1), "cafe", 10, "user/ana")
+            .unwrap();
+        assert!(
+            ha.iter().all(|h| h.key.contains("/kA")),
+            "híbrido escopado vazou: {:?}",
+            ha
+        );
         // histórico escopado inclui inativas do tenant (não outras)
-        let hist = db.recall_lexical_scoped_historical("cha", 10, "user/bruno").unwrap();
-        assert!(hist.iter().all(|h| h.key.contains("/kB")), "histórico escopado vazou: {:?}", hist);
+        let hist = db
+            .recall_lexical_scoped_historical("cha", 10, "user/bruno")
+            .unwrap();
+        assert!(
+            hist.iter().all(|h| h.key.contains("/kB")),
+            "histórico escopado vazou: {:?}",
+            hist
+        );
     }
 
     #[test]
@@ -8650,27 +8973,43 @@ mod tests {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let q = [1.0, -1.0, 1.0, -1.0];
         // mesma query, mesma dimensão — só a temporalidade difere
-        db.remember_semantic("cafe-p1", "preco do cafe: 5 reais", &q).unwrap();
-        db.remember_semantic("cafe-p2", "preco do cafe: 6 reais", &q).unwrap();
+        db.remember_semantic("cafe-p1", "preco do cafe: 5 reais", &q)
+            .unwrap();
+        db.remember_semantic("cafe-p2", "preco do cafe: 6 reais", &q)
+            .unwrap();
         db.set_validity("cafe-p1", 1000, 2000).unwrap();
         db.set_validity("cafe-p2", 3000, 4000).unwrap();
         // intenção "qual era o preço em 1500?" → só a primeira janela cobre
         let hits = db.recall_temporal(&q, 10, 1500, 1.0, 10.0).unwrap();
-        assert!(hits[0].key.ends_with("/cafe-p1"),
-            "em 1500 a memória vigente é cafe-p1, veio {:?}", hits.iter().map(|h| &h.key).collect::<Vec<_>>());
+        assert!(
+            hits[0].key.ends_with("/cafe-p1"),
+            "em 1500 a memória vigente é cafe-p1, veio {:?}",
+            hits.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
         // intenção "qual era o preço em 3500?" → vira para cafe-p2
         let hits2 = db.recall_temporal(&q, 10, 3500, 1.0, 10.0).unwrap();
-        assert!(hits2[0].key.ends_with("/cafe-p2"),
-            "em 3500 a memória vigente é cafe-p2, veio {:?}", hits2.iter().map(|h| &h.key).collect::<Vec<_>>());
+        assert!(
+            hits2[0].key.ends_with("/cafe-p2"),
+            "em 3500 a memória vigente é cafe-p2, veio {:?}",
+            hits2.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
         // sem peso temporal, o pool é só semântico (ambos empatam) — o peso
         // temporal decide a ordem por intenção
         let hits0 = db.recall_temporal(&q, 10, 1500, 1.0, 0.0).unwrap();
         assert_eq!(hits0.len(), 2, "sem peso temporal ambos entram");
         // escopado: intenção temporal não vaza de scope (item 9 + item 7)
         db.set_scope("cafe-p2", "user/ana").unwrap();
-        let sc = db.recall_temporal_scoped(&q, 10, 3500, 1.0, 10.0, "user/ana").unwrap();
-        assert!(sc.iter().all(|h| h.key.ends_with("/cafe-p2")), "escopado só cafe-p2: {:?}", sc.iter().map(|h| &h.key).collect::<Vec<_>>());
-        let sc_other = db.recall_temporal_scoped(&q, 10, 1500, 1.0, 10.0, "user/bruno").unwrap();
+        let sc = db
+            .recall_temporal_scoped(&q, 10, 3500, 1.0, 10.0, "user/ana")
+            .unwrap();
+        assert!(
+            sc.iter().all(|h| h.key.ends_with("/cafe-p2")),
+            "escopado só cafe-p2: {:?}",
+            sc.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
+        let sc_other = db
+            .recall_temporal_scoped(&q, 10, 1500, 1.0, 10.0, "user/bruno")
+            .unwrap();
         assert!(sc_other.is_empty(), "bruno não tem nada: {:?}", sc_other);
     }
 
@@ -8681,30 +9020,62 @@ mod tests {
         // empate, importância desc, key asc). O core nunca extrai entidade
         // de texto — quem fornece é a camada superior (set_entities).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("proj-x", "especificacao do projeto x", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("proj-y", "especificacao do projeto y", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("gp-xy", "nota da reuniao do grupo xy", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("outro", "fato sem entidades", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.set_entities("proj-x", &["projeto/x", "empresa/acme"]).unwrap();
-        db.set_entities("proj-y", &["projeto/y", "empresa/acme"]).unwrap();
-        db.set_entities("gp-xy", &["projeto/x", "projeto/y"]).unwrap();
+        db.remember_semantic(
+            "proj-x",
+            "especificacao do projeto x",
+            &[1.0, -1.0, 1.0, -1.0],
+        )
+        .unwrap();
+        db.remember_semantic(
+            "proj-y",
+            "especificacao do projeto y",
+            &[1.0, -1.0, 1.0, -1.0],
+        )
+        .unwrap();
+        db.remember_semantic(
+            "gp-xy",
+            "nota da reuniao do grupo xy",
+            &[1.0, -1.0, 1.0, -1.0],
+        )
+        .unwrap();
+        db.remember_semantic("outro", "fato sem entidades", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.set_entities("proj-x", &["projeto/x", "empresa/acme"])
+            .unwrap();
+        db.set_entities("proj-y", &["projeto/y", "empresa/acme"])
+            .unwrap();
+        db.set_entities("gp-xy", &["projeto/x", "projeto/y"])
+            .unwrap();
         // busca por projeto/x → proj-x (1) empata com gp-xy (1); overlap decide
         let h1 = db.recall_entities(&["projeto/x"], 10).unwrap();
-        assert_eq!(h1.len(), 2, "dois docs declaram projeto/x: {:?}", h1.iter().map(|h| &h.key).collect::<Vec<_>>());
+        assert_eq!(
+            h1.len(),
+            2,
+            "dois docs declaram projeto/x: {:?}",
+            h1.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
         assert!(h1.iter().any(|h| h.key.ends_with("/proj-x")));
         assert!(h1.iter().any(|h| h.key.ends_with("/gp-xy")));
         // "outro" não aparece (sem entidades declaradas)
         assert!(h1.iter().all(|h| !h.key.ends_with("/outro")));
         // busca por 2 entidades → gp-xy casa as duas (overlap 2) > proj-x (1)
         let h2 = db.recall_entities(&["projeto/x", "projeto/y"], 10).unwrap();
-        assert_eq!(h2[0].key, "md/L4/gp-xy", "overlap 2 vence: {:?}", h2.iter().map(|h| &h.key).collect::<Vec<_>>());
+        assert_eq!(
+            h2[0].key,
+            "md/L4/gp-xy",
+            "overlap 2 vence: {:?}",
+            h2.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
         assert_eq!(h2[0].dist, 0.0, "casa todas as entidades → dist 0");
         // dist de quem casa só metade = 0.5
         assert!((h2[1].dist - 0.5).abs() < 1e-6);
         // entidade inexistente → vazio
         assert!(db.recall_entities(&["projeto/z"], 10).unwrap().is_empty());
         // entities_of / meta expõem o campo
-        assert_eq!(db.entities_of("proj-x").unwrap(), vec!["projeto/x".to_string(), "empresa/acme".to_string()]);
+        assert_eq!(
+            db.entities_of("proj-x").unwrap(),
+            vec!["projeto/x".to_string(), "empresa/acme".to_string()]
+        );
         assert!(db.entities_of("outro").unwrap().is_empty());
         // texto vem do companion L2 (payload é embedding)
         assert!(h1[0].text.contains("projeto") || h1[1].text.contains("projeto"));
@@ -8715,8 +9086,10 @@ mod tests {
         // item 10 + item 7: recall_entities escopado isola tenants e o filtro
         // active-only esconde memórias inativas (histórico as inclui).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("ka", "dados da ana", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("kb", "dados do bruno", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("ka", "dados da ana", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("kb", "dados do bruno", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.set_entities("ka", &["empresa/acme"]).unwrap();
         db.set_entities("kb", &["empresa/acme"]).unwrap();
         db.set_scope("ka", "user/ana").unwrap();
@@ -8725,19 +9098,35 @@ mod tests {
         let g = db.recall_entities(&["empresa/acme"], 10).unwrap();
         assert!(g.is_empty(), "global não vaza de scopes: {:?}", g);
         // escopado isola cada tenant
-        let a = db.recall_entities_scoped(&["empresa/acme"], 10, "user/ana").unwrap();
+        let a = db
+            .recall_entities_scoped(&["empresa/acme"], 10, "user/ana")
+            .unwrap();
         assert_eq!(a.len(), 1);
         assert!(a[0].key.ends_with("/ka"));
-        let b = db.recall_entities_scoped(&["empresa/acme"], 10, "user/bruno").unwrap();
+        let b = db
+            .recall_entities_scoped(&["empresa/acme"], 10, "user/bruno")
+            .unwrap();
         assert_eq!(b.len(), 1);
         assert!(b[0].key.ends_with("/kb"));
         // inativa some do recall default, aparece no histórico
         db.set_state("md/L4/kb", MemoryState::Superseded).unwrap();
-        assert!(db.recall_entities_scoped(&["empresa/acme"], 10, "user/bruno").unwrap().is_empty());
-        let hist = db.recall_entities_scoped_historical(&["empresa/acme"], 10, "user/bruno").unwrap();
-        assert!(hist.iter().any(|h| h.key.ends_with("/kb")), "histórico escopado inclui inativas: {:?}", hist.iter().map(|h| &h.key).collect::<Vec<_>>());
+        assert!(db
+            .recall_entities_scoped(&["empresa/acme"], 10, "user/bruno")
+            .unwrap()
+            .is_empty());
+        let hist = db
+            .recall_entities_scoped_historical(&["empresa/acme"], 10, "user/bruno")
+            .unwrap();
+        assert!(
+            hist.iter().any(|h| h.key.ends_with("/kb")),
+            "histórico escopado inclui inativas: {:?}",
+            hist.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
         // histórico GLOBAL não vaza de scopes (mesmo contrato do recall semântico)
-        assert!(db.recall_entities_historical(&["empresa/acme"], 10).unwrap().is_empty());
+        assert!(db
+            .recall_entities_historical(&["empresa/acme"], 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[cfg(feature = "file-storage")]
@@ -8748,9 +9137,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nsgdb-ent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Sgdb::open(crate::storage::FileStorage::open(&dir).unwrap()).unwrap();
-        db.remember_semantic("k1", "memoria com entidades", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("k1", "memoria com entidades", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         // entidade vazia → Invalid (mesmo contrato de scope/importância)
-        assert!(matches!(db.set_entities("k1", &[""]), Err(SgdbError::Invalid(_))));
+        assert!(matches!(
+            db.set_entities("k1", &[""]),
+            Err(SgdbError::Invalid(_))
+        ));
         db.set_entities("k1", &["ent/alpha", "ent/beta"]).unwrap();
         // reescrever a lista substitui (não acumula)
         db.set_entities("k1", &["ent/gamma"]).unwrap();
@@ -8758,7 +9151,10 @@ mod tests {
         // sobrevive reopen + rebuild (índice derivado reconstruído da meta)
         drop(db);
         let mut db2 = Sgdb::open(crate::storage::FileStorage::open(&dir).unwrap()).unwrap();
-        assert_eq!(db2.entities_of("k1").unwrap(), vec!["ent/gamma".to_string()]);
+        assert_eq!(
+            db2.entities_of("k1").unwrap(),
+            vec!["ent/gamma".to_string()]
+        );
         let hits = db2.recall_entities(&["ent/gamma"], 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].key.ends_with("/k1"));
@@ -8813,11 +9209,26 @@ mod tests {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         // regra sem namespace / padrao vazio / traversal / controle / '#' na
         // entity: tudo recusado EM VOZ ALTA e nada gravado.
-        assert!(matches!(db.set_trigger("src/*", &[]), Err(SgdbError::Invalid(_))));
-        assert!(matches!(db.set_trigger("", &["ns/a"]), Err(SgdbError::Invalid(_))));
-        assert!(matches!(db.set_trigger("src/../etc", &["ns/a"]), Err(SgdbError::Invalid(_))));
-        assert!(matches!(db.set_trigger("src/a\nb", &["ns/a"]), Err(SgdbError::Invalid(_))));
-        assert!(matches!(db.set_trigger("src/*", &["ns/a#b"]), Err(SgdbError::Invalid(_))));
+        assert!(matches!(
+            db.set_trigger("src/*", &[]),
+            Err(SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            db.set_trigger("", &["ns/a"]),
+            Err(SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            db.set_trigger("src/../etc", &["ns/a"]),
+            Err(SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            db.set_trigger("src/a\nb", &["ns/a"]),
+            Err(SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            db.set_trigger("src/*", &["ns/a#b"]),
+            Err(SgdbError::Invalid(_))
+        ));
         assert!(db.trigger_rules().unwrap().is_empty());
         // namespaces repetidos entram UMA vez (o pool 1-hop nao repete)
         db.set_trigger("src/*", &["ns/a", "ns/a", "ns/b"]).unwrap();
@@ -8904,11 +9315,15 @@ mod tests {
         // item 10: delete físico remove o doc do entity_index (o recall por
         // entidade nunca devolve memória deletada).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("kd", "dado com entidade", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("kd", "dado com entidade", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.set_entities("kd", &["ent/alpha"]).unwrap();
         assert_eq!(db.recall_entities(&["ent/alpha"], 10).unwrap().len(), 1);
         db.delete("md/L4/kd").unwrap();
-        assert!(db.recall_entities(&["ent/alpha"], 10).unwrap().is_empty(), "delete limpa o índice de entidades");
+        assert!(
+            db.recall_entities(&["ent/alpha"], 10).unwrap().is_empty(),
+            "delete limpa o índice de entidades"
+        );
     }
 
     #[test]
@@ -8917,10 +9332,14 @@ mod tests {
         // E confiança; negativo desce ambas; clamp [0,1]; amount não-finita
         // rejeitada (mesmo contrato de set_importance).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("kf", "dica util", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("kf", "dica util", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         let before = db.meta("kf").unwrap().unwrap();
         assert_eq!(before.importance, 1.0, "L4 default importance = 1.0");
-        assert_eq!(before.confidence, 1.0, "default de confiança é 1.0 (meta_for_import)");
+        assert_eq!(
+            before.confidence, 1.0,
+            "default de confiança é 1.0 (meta_for_import)"
+        );
         db.feedback("kf", true, 0.3).unwrap();
         let pos = db.meta("kf").unwrap().unwrap();
         assert_eq!(pos.importance, 1.0, "já no teto — clamp mantém 1.0");
@@ -8937,8 +9356,10 @@ mod tests {
         let top = db.meta("kf").unwrap().unwrap();
         assert_eq!(top.importance, 1.0);
         assert_eq!(top.confidence, 1.0);
-        assert!(matches!(db.feedback("kf", true, f32::NAN),
-            Err(SgdbError::Invalid(_))));
+        assert!(matches!(
+            db.feedback("kf", true, f32::NAN),
+            Err(SgdbError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -8987,9 +9408,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
-            db.remember_exchange("qual o clima?", "sol, 24 graus").unwrap();
-            db.remember_semantic("turno:1", "clima ensolarado em sao paulo", &[1.0, -1.0, 1.0, -1.0])
+            db.remember_exchange("qual o clima?", "sol, 24 graus")
                 .unwrap();
+            db.remember_semantic(
+                "turno:1",
+                "clima ensolarado em sao paulo",
+                &[1.0, -1.0, 1.0, -1.0],
+            )
+            .unwrap();
             db.remember_fact("user gosta de cafe", 42).unwrap();
             db.checkpoint().unwrap();
             let hits = db.recall(&[1.0, -1.0, 1.0, -1.0], 1).unwrap();
@@ -9027,7 +9453,8 @@ mod tests {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         // chaves de largura fixa (regra 4: ART não suporta prefix-key)
         for i in 0..25 {
-            db.remember_fact(&format!("fato {:02}", i), i as u64 + 1).unwrap();
+            db.remember_fact(&format!("fato {:02}", i), i as u64 + 1)
+                .unwrap();
         }
         let all = db.scan_prefix("md/L3/").unwrap();
         assert_eq!(all.len(), 25);
@@ -9072,8 +9499,12 @@ mod tests {
         for i in 0..5 {
             let mut e = emb.clone();
             e[i] = -1.0;
-            db.remember_semantic(&format!("k{:02}", i), &format!("resposta longa numero {:02} do banco", i), &e)
-                .unwrap();
+            db.remember_semantic(
+                &format!("k{:02}", i),
+                &format!("resposta longa numero {:02} do banco", i),
+                &e,
+            )
+            .unwrap();
         }
 
         let big = db.rag_context_limited(&emb, 5, 0, 210).unwrap();
@@ -9122,14 +9553,16 @@ mod tests {
     fn relation_prefix_key_rejected() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         use crate::memory_doc::RelationKind;
-        db.associate("md/L4/a", RelationKind::Causes, "md/L4/b").unwrap();
+        db.associate("md/L4/a", RelationKind::Causes, "md/L4/b")
+            .unwrap();
         // "rel/causes/md/L4/a#md/L4/b" é prefixo de "…#md/L4/bc" → rejeita
         let e = db
             .associate("md/L4/a", RelationKind::Causes, "md/L4/bc")
             .unwrap_err();
         assert!(matches!(e, SgdbError::Invalid(_)));
         // mesma relação (idempotente) continua ok
-        db.associate("md/L4/a", RelationKind::Causes, "md/L4/b").unwrap();
+        db.associate("md/L4/a", RelationKind::Causes, "md/L4/b")
+            .unwrap();
         assert_eq!(db.causes("md/L4/a"), vec!["md/L4/b".to_string()]);
     }
 
@@ -9140,8 +9573,10 @@ mod tests {
         // Overwrite em L4 re-insere no BQ (append) sem remover o id antigo —
         // o recall deve deduplicar por storage key mantendo o melhor score.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k1", "old", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("k1", "new", &[-1.0, 1.0, -1.0, 1.0]).unwrap();
+        db.remember_semantic("k1", "old", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("k1", "new", &[-1.0, 1.0, -1.0, 1.0])
+            .unwrap();
         let hits = db.recall(&[-1.0, 1.0, -1.0, 1.0], 10).unwrap();
         // apenas UMA entrada para k1 (dedupe por key), com o melhor score
         let k1: Vec<&Hit> = hits.iter().filter(|h| h.key.contains("k1")).collect();
@@ -9156,13 +9591,22 @@ mod tests {
         // por recall lexical / text_of / resources. Morre sem o fix (o
         // companion sobrevive nas 3 rotas abaixo).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("segredo", "texto do segredo apagado", &[1.0, -1.0, 1.0, -1.0])
-            .unwrap();
+        db.remember_semantic(
+            "segredo",
+            "texto do segredo apagado",
+            &[1.0, -1.0, 1.0, -1.0],
+        )
+        .unwrap();
         assert!(db.delete("md/L4/segredo").unwrap());
-        assert!(db.scan_prefix("md/L2/").unwrap().is_empty(), "companion sobreviveu ao delete");
+        assert!(
+            db.scan_prefix("md/L2/").unwrap().is_empty(),
+            "companion sobreviveu ao delete"
+        );
         assert_eq!(db.text_of("md/L4/segredo").unwrap(), "");
         assert!(
-            db.recall_lexical("texto do segredo apagado", 5).unwrap().is_empty(),
+            db.recall_lexical("texto do segredo apagado", 5)
+                .unwrap()
+                .is_empty(),
             "texto de memória deletada ainda é recuperável pelo lexical"
         );
     }
@@ -9174,7 +9618,8 @@ mod tests {
         for i in 0..20 {
             let emb = [1.0, -1.0, (i as f32 - 10.0) / 10.0, -1.0];
             // chave fixed-width (regra 4: `d1` seria prefixo de `d10`…`d19`)
-            db.remember_semantic(&format!("d{i:02}"), &format!("doc {i}"), &emb).unwrap();
+            db.remember_semantic(&format!("d{i:02}"), &format!("doc {i}"), &emb)
+                .unwrap();
         }
         let q = [1.0, -1.0, 0.0, -1.0];
         let a = db.recall(&q, 10).unwrap();
@@ -9205,7 +9650,9 @@ mod tests {
             payload,
         );
         doc.bitvec = Some(crate::bq::quantize_f32(&[f32::NAN, 1.0, -1.0, f32::NAN]));
-        let err = db.put(doc).expect_err("NaN em bitvec declarado deve ser rejeitado");
+        let err = db
+            .put(doc)
+            .expect_err("NaN em bitvec declarado deve ser rejeitado");
         assert_eq!(err.code(), crate::storage::ErrorCode::KeyRejected);
         // nada vazou para o índice: a memória envenenada não existe
         assert!(db.scan_prefix("md/L4/").unwrap().is_empty());
@@ -9222,7 +9669,8 @@ mod tests {
     fn nan_payload_via_raw_write_never_ranks_first() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = vec![1.0f32, -1.0, 1.0, -1.0];
-        db.remember_semantic("bom", "memoria boa de verdade", &emb).unwrap();
+        db.remember_semantic("bom", "memoria boa de verdade", &emb)
+            .unwrap();
         // doc envenenado: payload com NaN + bitvec DISTANTE da query
         // (quantize([-1,1,-1,1]) = 0b1010 vs query 0b0101 → hamming 4)
         let payload: Vec<u8> = [1.0f32, f32::NAN, 1.0, -1.0]
@@ -9261,13 +9709,18 @@ mod tests {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..5 {
             let emb = [1.0, -1.0, (i as f32) / 4.0, -1.0];
-            db.remember_semantic(&format!("d{i}"), &format!("doc {i}"), &emb).unwrap();
+            db.remember_semantic(&format!("d{i}"), &format!("doc {i}"), &emb)
+                .unwrap();
         }
         let q = [1.0, -1.0, 0.5, -1.0];
-        let res = db.recall_weighted(&q, 3, f32::NAN, 0.0, 0.0, 1_000_000).unwrap();
+        let res = db
+            .recall_weighted(&q, 3, f32::NAN, 0.0, 0.0, 1_000_000)
+            .unwrap();
         assert_eq!(res.len(), 3);
         // total_cmp é total: repetir dá a mesma ordem
-        let res2 = db.recall_weighted(&q, 3, f32::NAN, 0.0, 0.0, 1_000_000).unwrap();
+        let res2 = db
+            .recall_weighted(&q, 3, f32::NAN, 0.0, 0.0, 1_000_000)
+            .unwrap();
         for (a, b) in res.iter().zip(res2.iter()) {
             assert_eq!(a.key, b.key);
         }
@@ -9334,14 +9787,32 @@ mod tests {
         let mut exact_auto = 0usize;
         for i in (0..2000).step_by(7) {
             let v = emb16(i as u64);
-            if db.recall_oversampled(&v, 1, 4).unwrap().first().map(|h| h.dist == 0.0).unwrap_or(false) {
+            if db
+                .recall_oversampled(&v, 1, 4)
+                .unwrap()
+                .first()
+                .map(|h| h.dist == 0.0)
+                .unwrap_or(false)
+            {
                 exact_small += 1;
             }
-            if db.recall_oversampled(&v, 1, 64).unwrap().first().map(|h| h.dist == 0.0).unwrap_or(false) {
+            if db
+                .recall_oversampled(&v, 1, 64)
+                .unwrap()
+                .first()
+                .map(|h| h.dist == 0.0)
+                .unwrap_or(false)
+            {
                 exact_large += 1;
             }
             // #5 auto-oversample: 16-dim = 1 word ⇒ ov=16 automático no recall()
-            if db.recall(&v, 1).unwrap().first().map(|h| h.dist == 0.0).unwrap_or(false) {
+            if db
+                .recall(&v, 1)
+                .unwrap()
+                .first()
+                .map(|h| h.dist == 0.0)
+                .unwrap_or(false)
+            {
                 exact_auto += 1;
             }
         }
@@ -9368,9 +9839,12 @@ mod tests {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         // embeddings idênticos → mesmo score; escrita em ordem z, a, m →
         // created_tick crescente → ordem reversa (m, a, z)
-        db.remember_semantic("z", "z-doc", &[1.0, 1.0, 1.0, 1.0]).unwrap();
-        db.remember_semantic("a", "a-doc", &[1.0, 1.0, 1.0, 1.0]).unwrap();
-        db.remember_semantic("m", "m-doc", &[1.0, 1.0, 1.0, 1.0]).unwrap();
+        db.remember_semantic("z", "z-doc", &[1.0, 1.0, 1.0, 1.0])
+            .unwrap();
+        db.remember_semantic("a", "a-doc", &[1.0, 1.0, 1.0, 1.0])
+            .unwrap();
+        db.remember_semantic("m", "m-doc", &[1.0, 1.0, 1.0, 1.0])
+            .unwrap();
         let hits = db.recall(&[1.0, 1.0, 1.0, 1.0], 10).unwrap();
         let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
         // 3 entradas, versão corrente primeiro (m, a, z)
@@ -9444,8 +9918,10 @@ mod tests {
     #[test]
     fn corpus_mean_tracks_overwrite_and_delete() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k1", "um", &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        db.remember_semantic("k2", "dois", &[3.0, 0.0, 0.0, 0.0]).unwrap();
+        db.remember_semantic("k1", "um", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        db.remember_semantic("k2", "dois", &[3.0, 0.0, 0.0, 0.0])
+            .unwrap();
         assert_eq!(db.corpus_mean(4).unwrap(), vec![2.0, 0.0, 0.0, 0.0]);
         // overwrite não conta 2x: média de [5, k2=3] = 4
         db.remember_semantic("k1", "um novo", &[5.0, 0.0, 0.0, 0.0])
@@ -9494,7 +9970,10 @@ mod tests {
         let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
         assert_eq!(keys.len(), 3, "{keys:?}");
         assert!(keys[0].ends_with("/near3"), "conteúdo domina: {keys:?}");
-        assert!(keys[1].ends_with("/z_cur"), "corrente antes do legado: {keys:?}");
+        assert!(
+            keys[1].ends_with("/z_cur"),
+            "corrente antes do legado: {keys:?}"
+        );
         assert!(keys[2].ends_with("/a_leg"), "{keys:?}");
     }
 
@@ -9514,7 +9993,8 @@ mod tests {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
             db.remember_exchange("oi", "ola").unwrap();
             db.remember_fact("fato a", 1).unwrap();
-            db.remember_semantic("e1", "clima bom", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+            db.remember_semantic("e1", "clima bom", &[1.0, -1.0, 1.0, -1.0])
+                .unwrap();
             db.checkpoint().unwrap();
             let expected = db.recall(&[1.0, -1.0, 1.0, -1.0], 5).unwrap();
             assert_eq!(expected.len(), 1);
@@ -9583,15 +10063,27 @@ mod tests {
         // w_rec alto: a recente (ts=900, mais perto de now=950) vem primeiro
         let r = db.recall_weighted(&emb, 2, 0.0, 1.0, 0.0, 950).unwrap();
         assert_eq!(r.len(), 2);
-        assert!(r[0].text == "memoria recente", "recência deveria puxar a recente: {}", r[0].text);
+        assert!(
+            r[0].text == "memoria recente",
+            "recência deveria puxar a recente: {}",
+            r[0].text
+        );
 
         // w_rec = 0: empate semântico → tie-break por key (antiga primeiro)
         let r0 = db.recall_weighted(&emb, 2, 1.0, 0.0, 0.0, 950).unwrap();
-        assert!(r0[0].text == "memoria antiga", "sem recência: key menor primeiro: {}", r0[0].text);
+        assert!(
+            r0[0].text == "memoria antiga",
+            "sem recência: key menor primeiro: {}",
+            r0[0].text
+        );
 
         // importância: L4 (semântica, penalty 0.0) deve vencer L5 (procedural,
         // penalty 0.2) com o MESMO embedding sob w_imp alto
-        let mut l5 = MemoryDoc::new(crate::memory_doc::MemoryLayer::L5Procedural, "proc/1", vec![1, 2, 3, 4]);
+        let mut l5 = MemoryDoc::new(
+            crate::memory_doc::MemoryLayer::L5Procedural,
+            "proc/1",
+            vec![1, 2, 3, 4],
+        );
         l5.bitvec = Some(crate::bq::quantize_f32(&emb));
         db.engine.put(l5).unwrap();
         let ri = db.recall_weighted(&emb, 1, 0.0, 0.0, 1.0, 0).unwrap();
@@ -9707,13 +10199,17 @@ mod tests {
         // textos devem ser IDÊNTICOS aos docs L2 companions.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = vec![1.0, -1.0, 1.0, -1.0];
-        db.remember_semantic("a", "texto companion A", &emb).unwrap();
-        db.remember_semantic("b", "texto companion B", &emb).unwrap();
+        db.remember_semantic("a", "texto companion A", &emb)
+            .unwrap();
+        db.remember_semantic("b", "texto companion B", &emb)
+            .unwrap();
         let r = db.recall(&emb, 3).unwrap();
         // ambos os companions presentes, sem perder texto nem ordem
         assert_eq!(r.len(), 2);
-        let by_key: alloc::collections::BTreeMap<&str, &str> =
-            r.iter().map(|h| (h.key.as_str(), h.text.as_str())).collect();
+        let by_key: alloc::collections::BTreeMap<&str, &str> = r
+            .iter()
+            .map(|h| (h.key.as_str(), h.text.as_str()))
+            .collect();
         assert_eq!(by_key.get("md/L4/a").copied(), Some("texto companion A"));
         assert_eq!(by_key.get("md/L4/b").copied(), Some("texto companion B"));
         // companion ausente → texto vazio (nunca panic, paridade com o get antigo)
@@ -9748,7 +10244,10 @@ mod tests {
         drop(db2);
         let mut db3 = Sgdb::open(crate::FileStorage::open(dir.join("mem.db")).unwrap()).unwrap();
         let err3 = db3.recall(&wrong, 3).unwrap_err();
-        assert!(matches!(err3, SgdbError::Invalid(_)), "rebuild perdeu indexed_dims");
+        assert!(
+            matches!(err3, SgdbError::Invalid(_)),
+            "rebuild perdeu indexed_dims"
+        );
         assert_eq!(db3.indexed_embedding_dims(), vec![4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9783,13 +10282,19 @@ mod tests {
             let all = db.recall(&emb, 10).unwrap();
             let at = db.recall_at(&emb, 10, 600).unwrap();
             assert!(all.iter().any(|h| h.key.ends_with("/d1")));
-            assert!(!at.iter().any(|h| h.key.ends_with("/d1")), "recall_at deveria filtrar o inválido");
+            assert!(
+                !at.iter().any(|h| h.key.ends_with("/d1")),
+                "recall_at deveria filtrar o inválido"
+            );
             assert!(at.iter().any(|h| h.key.ends_with("/d2")));
         }
         // persistência no reopen
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
-            assert!(!db.validity_at(key, 700).unwrap(), "validade deveria persistir");
+            assert!(
+                !db.validity_at(key, 700).unwrap(),
+                "validade deveria persistir"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -9808,17 +10313,30 @@ mod tests {
             }
             v
         };
-        db.remember_semantic("doc/quicksort", "algoritmo de ordenacao quicksort", &emb(1)).unwrap();
-        db.remember_semantic("doc/bebida", "quicksort e o nome de uma bebida", &emb(2)).unwrap();
+        db.remember_semantic("doc/quicksort", "algoritmo de ordenacao quicksort", &emb(1))
+            .unwrap();
+        db.remember_semantic("doc/bebida", "quicksort e o nome de uma bebida", &emb(2))
+            .unwrap();
         // o termo "ordenacao" existe só em doc/quicksort → lexical top-1 é ele
         let hits = db.recall_lexical("ordenacao", 1).unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].key.ends_with("doc/quicksort"), "lexical deveria achar quicksort: {}", hits[0].key);
+        assert!(
+            hits[0].key.ends_with("doc/quicksort"),
+            "lexical deveria achar quicksort: {}",
+            hits[0].key
+        );
         // híbrido: semântico + lexical, sem duplicar
         let hy = db.recall_hybrid(&emb(1), "ordenacao", 10).unwrap();
         let keys: Vec<&str> = hy.iter().map(|h| h.key.as_str()).collect();
         assert!(keys.contains(&"md/L2/doc/quicksort") || keys.contains(&"md/L4/doc/quicksort"));
-        assert_eq!(hy.len(), hy.iter().map(|h| &h.key).collect::<alloc::collections::BTreeSet<_>>().len(), "híbrido não deve duplicar chaves");
+        assert_eq!(
+            hy.len(),
+            hy.iter()
+                .map(|h| &h.key)
+                .collect::<alloc::collections::BTreeSet<_>>()
+                .len(),
+            "híbrido não deve duplicar chaves"
+        );
     }
 
     /// Audit-triade A-4: o lexical busca com oversample e trunca no `k`
@@ -9872,7 +10390,8 @@ mod tests {
     #[test]
     fn delete_removes_doc_and_keeps_indexes_consistent() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k1", "texto um", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("k1", "texto um", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.remember_exchange("oi", "ola").unwrap(); // L1 RAM
         assert!(!db.scan_prefix("md/L4/").unwrap().is_empty());
 
@@ -9885,21 +10404,31 @@ mod tests {
         assert!(db.get(MemoryLayer::L4Semantic, "k1").unwrap().is_none());
         assert!(db.scan_prefix("md/L4/").unwrap().is_empty());
         assert!(db.validity_at("md/L4/k1", 1500).unwrap()); // side-table limpa → default
-        // idempotente: segunda chamada = false (sem tombstone espúrio no mapa)
+                                                            // idempotente: segunda chamada = false (sem tombstone espúrio no mapa)
         assert!(!db.delete("md/L4/k1").unwrap());
 
         // recall NÃO ressuscita o deletado (candidato BQ stale é pulado)
         let hits = db.recall(&[1.0, -1.0, 1.0, -1.0], 10).unwrap();
-        assert!(hits.iter().all(|h| !h.key.contains("/k1")), "deletado ressuscitou: {:?}", hits);
+        assert!(
+            hits.iter().all(|h| !h.key.contains("/k1")),
+            "deletado ressuscitou: {:?}",
+            hits
+        );
 
         // re-add após delete funciona (id novo, índices consistentes)
-        db.remember_semantic("k1", "de novo", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("k1", "de novo", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         let hits = db.recall(&[1.0, -1.0, 1.0, -1.0], 10).unwrap();
-        assert!(hits.iter().any(|h| h.key.ends_with("/k1") && h.text == "de novo"));
+        assert!(hits
+            .iter()
+            .any(|h| h.key.ends_with("/k1") && h.text == "de novo"));
 
         // L1/L0 (RAM) também são deletáveis
         assert!(db.delete("md/L1/last_user").unwrap());
-        assert!(db.get(MemoryLayer::L1Working, "last_user").unwrap().is_none());
+        assert!(db
+            .get(MemoryLayer::L1Working, "last_user")
+            .unwrap()
+            .is_none());
         // chave nunca existida → false
         assert!(!db.delete("md/L3/ts/nao-existe").unwrap());
     }
@@ -9940,7 +10469,8 @@ mod tests {
         // mais que o limiar default (64) de órfãos em potencial
         for i in 0..70 {
             let k = format!("m{:03}", i); // largura fixa: ART rejeita prefix-keys
-            db.remember_semantic(&k, &format!("texto {}", i), &emb).unwrap();
+            db.remember_semantic(&k, &format!("texto {}", i), &emb)
+                .unwrap();
             keys.push(format!("md/L4/{}", k));
         }
         let before = db.engine.bq_len();
@@ -9953,7 +10483,10 @@ mod tests {
         // recuperação proativa disparou ao cruzar o limiar (64): reempacotou
         // na hora, deixando a cauda de 6 órfãos (< limiar, sem novo disparo).
         // churn delimitado: reempacotar a cada delete seria O(N) sempre.
-        assert_eq!(db.engine.bq_len(), 70 - crate::limits::DEFAULT_BQ_ORPHAN_THRESHOLD);
+        assert_eq!(
+            db.engine.bq_len(),
+            70 - crate::limits::DEFAULT_BQ_ORPHAN_THRESHOLD
+        );
         // chamada manual com threshold 0 zera o resto
         assert_eq!(db.reclaim_bq_orphans(0), 6);
         assert_eq!(db.engine.bq_len(), 0, "BQ deveria ter sido recompactado");
@@ -9994,8 +10527,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
-            db.remember_semantic("k1", "texto um", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-            db.remember_semantic("k2", "texto dois", &[-1.0, 1.0, -1.0, 1.0]).unwrap();
+            db.remember_semantic("k1", "texto um", &[1.0, -1.0, 1.0, -1.0])
+                .unwrap();
+            db.remember_semantic("k2", "texto dois", &[-1.0, 1.0, -1.0, 1.0])
+                .unwrap();
             assert!(db.delete("md/L4/k1").unwrap());
             db.checkpoint().unwrap();
         }
@@ -10072,8 +10607,12 @@ mod tests {
         //   A = [10,-1,-1,-1,-1,-1,-1,-1] → hamming 7,  cos = 93/107 ≈ 0.869
         //   B = [1,1,1,1,1,1,1,10]        → hamming 0,  cos = 26/107 ≈ 0.243
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("A", "vetor A", &[10.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0])
-            .unwrap();
+        db.remember_semantic(
+            "A",
+            "vetor A",
+            &[10.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+        )
+        .unwrap();
         db.remember_semantic("B", "vetor B", &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 10.0])
             .unwrap();
         let q = [10.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -10081,13 +10620,23 @@ mod tests {
         // (1) candidate generation: B (hamming 0) lidera A (hamming 7)
         let coarse = db.bq().top_k_f32(&q, 2);
         assert_eq!(coarse.len(), 2);
-        assert_eq!(coarse[0].1, 0, "BQ deveria preferir B (hamming 0): {coarse:?}");
-        assert_eq!(coarse[1].1, 7, "BQ deveria colocar A em segundo (hamming 7): {coarse:?}");
+        assert_eq!(
+            coarse[0].1, 0,
+            "BQ deveria preferir B (hamming 0): {coarse:?}"
+        );
+        assert_eq!(
+            coarse[1].1, 7,
+            "BQ deveria colocar A em segundo (hamming 7): {coarse:?}"
+        );
 
         // (2)+(3) rerank FP32 inverte a ordem: A (dist≈0.13) antes de B (≈0.76)
         let hits = db.recall(&q, 2).unwrap();
         assert_eq!(hits.len(), 2);
-        assert!(hits[0].key.ends_with("/A"), "rerank deveria trazer A primeiro: {:?}", hits);
+        assert!(
+            hits[0].key.ends_with("/A"),
+            "rerank deveria trazer A primeiro: {:?}",
+            hits
+        );
         assert!(hits[1].key.ends_with("/B"));
         assert!(hits[0].dist < hits[1].dist);
 
@@ -10109,7 +10658,7 @@ mod tests {
         let id1 = db.memory_id("md/L4/k1").unwrap().expect("id criado");
         assert_eq!(id1.len(), 32);
         assert_ne!(id1, alloc::format!("{}", db.node_id())); // nunca confundido com node_id
-        // overwrite = MESMA memória: identidade estável
+                                                             // overwrite = MESMA memória: identidade estável
         db.remember_semantic("k1", "alpha v2", &[1.0, -1.0, 1.0, -1.0])
             .unwrap();
         let id2 = db.memory_id("md/L4/k1").unwrap().expect("id");
@@ -10141,7 +10690,10 @@ mod tests {
         assert_eq!(dst.memory_id("md/L4/k").unwrap().unwrap(), id);
         let m = dst.meta("md/L4/k").unwrap().unwrap();
         assert_eq!(m.source, 3, "origem preservada na replicação");
-        assert_eq!(m.created_tick, src.meta("md/L4/k").unwrap().unwrap().created_tick);
+        assert_eq!(
+            m.created_tick,
+            src.meta("md/L4/k").unwrap().unwrap().created_tick
+        );
     }
 
     #[test]
@@ -10227,10 +10779,16 @@ mod tests {
             .iter()
             .find(|g| g.iter().any(|k| k.ends_with("dup/1")))
             .expect("(4) grupo de duplicatas achado");
-        assert!(g.iter().any(|k| k.ends_with("dup/2")), "duas chaves no grupo: {g:?}");
+        assert!(
+            g.iter().any(|k| k.ends_with("dup/2")),
+            "duas chaves no grupo: {g:?}"
+        );
         // READ-ABLE apenas: nada mudou
         assert_eq!(db.get_state("md/L3/fato").unwrap(), MemoryState::Superseded);
-        assert!(db.validate().is_empty(), "hygiene nao muta (validate limpo)");
+        assert!(
+            db.validate().is_empty(),
+            "hygiene nao muta (validate limpo)"
+        );
     }
 
     #[test]
@@ -10241,7 +10799,8 @@ mod tests {
         // recall e a sucessora em lugar nenhum (o consumidor leu sucesso e
         // perdeu conteúdo). MORRE sem o fix: o Err é a primeira asserção.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("old", "v1", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("old", "v1", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         let e = db.supersede("md/L4/old", "md/L4/ghost-new").unwrap_err();
         assert!(matches!(e, SgdbError::Invalid(_)), "{e:?}");
         // nada mutou: old segue Active (visível no recall default)
@@ -10252,7 +10811,8 @@ mod tests {
         );
         assert!(db.validate().is_empty(), "sem side-table órfã");
         // o caminho legítimo (sucessora existente) segue intacto
-        db.remember_semantic("new", "v2", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("new", "v2", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.supersede("md/L4/old", "md/L4/new").unwrap();
         assert_eq!(db.get_state("md/L4/old").unwrap(), MemoryState::Superseded);
         assert_eq!(db.get_state("md/L4/new").unwrap(), MemoryState::Active);
@@ -10267,10 +10827,7 @@ mod tests {
             .unwrap();
         let old_id = db.memory_id("md/L4/old").unwrap().unwrap();
         db.supersede("md/L4/old", "md/L4/new").unwrap();
-        assert_eq!(
-            db.get_state("md/L4/old").unwrap(),
-            MemoryState::Superseded
-        );
+        assert_eq!(db.get_state("md/L4/old").unwrap(), MemoryState::Superseded);
         // lineage: new.parent_ids = [old.memory_id] — DAG causal começa aqui
         let nm = db.meta("md/L4/new").unwrap().unwrap();
         assert_eq!(nm.parent_ids, vec![old_id.clone()]);
@@ -10300,7 +10857,10 @@ mod tests {
         assert_eq!(p.memory_id, db.memory_id("md/L4/k").unwrap().unwrap());
         // recall_lexical também expõe provenance
         let lh = db.recall_lexical("texto", 5).unwrap();
-        let l = lh.iter().find(|h| h.key.ends_with("/k")).expect("lexical hit");
+        let l = lh
+            .iter()
+            .find(|h| h.key.ends_with("/k"))
+            .expect("lexical hit");
         assert!(l.provenance.is_some());
     }
 
@@ -10323,7 +10883,11 @@ mod tests {
         // Active é remove-only (inócuo) — supersede marca new→Active antes de
         // o new existir; os demais estados recusam chave sem doc.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        for st in [MemoryState::Superseded, MemoryState::Archived, MemoryState::Decayed] {
+        for st in [
+            MemoryState::Superseded,
+            MemoryState::Archived,
+            MemoryState::Decayed,
+        ] {
             let e = db.set_state("md/L4/ghost", st).unwrap_err();
             assert!(matches!(e, SgdbError::Invalid(_)), "{st:?}: {e:?}");
         }
@@ -10417,14 +10981,27 @@ mod tests {
         }
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
-            assert_eq!(db.scope_of("kA").unwrap(), "user/ana", "scope sobrevive a reopen");
+            assert_eq!(
+                db.scope_of("kA").unwrap(),
+                "user/ana",
+                "scope sobrevive a reopen"
+            );
             // rebuild de índices não pode perder o scope (side-table relida)
             db.rebuild_indices().unwrap();
-            assert_eq!(db.scope_of("kA").unwrap(), "user/ana", "scope sobrevive a rebuild");
+            assert_eq!(
+                db.scope_of("kA").unwrap(),
+                "user/ana",
+                "scope sobrevive a rebuild"
+            );
             // filtro continua isolando depois de tudo
             let g = db.recall(&[1.0, -1.0, 1.0, -1.0], 10).unwrap();
-            assert!(g.is_empty(), "após rebuild, recall global não vaza do scope");
-            let a = db.recall_scoped(&[1.0, -1.0, 1.0, -1.0], 10, "user/ana").unwrap();
+            assert!(
+                g.is_empty(),
+                "após rebuild, recall global não vaza do scope"
+            );
+            let a = db
+                .recall_scoped(&[1.0, -1.0, 1.0, -1.0], 10, "user/ana")
+                .unwrap();
             assert_eq!(a.len(), 1);
         }
         let _ = std::fs::remove_file(&path);
@@ -10647,8 +11224,14 @@ mod tests {
                 MemoryState::Active,
                 None,
             );
-            assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Rejected);
-            assert!(db.get(layer, "k").unwrap().is_none(), "{layer:?} não deve importar");
+            assert_eq!(
+                db.merge_remote_trusted(rec).unwrap(),
+                MergeVerdict::Rejected
+            );
+            assert!(
+                db.get(layer, "k").unwrap().is_none(),
+                "{layer:?} não deve importar"
+            );
         }
         // L4 sem local → Applied
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
@@ -10659,14 +11242,24 @@ mod tests {
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![1, 2, 3, 4]);
         doc.clock.tick(1);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Duplicate);
+        assert_eq!(
+            db.merge_remote_trusted(rec).unwrap(),
+            MergeVerdict::Duplicate
+        );
         // CONCORRENTE (outro nó) → Conflict, local preservado, nada sobrescrito
         let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![9, 9, 9, 9]);
         doc.clock.tick(2);
         let rec = MemoryRecord::new(doc, MemoryState::Active, None);
-        assert_eq!(db.merge_remote_trusted(rec).unwrap(), MergeVerdict::Conflict);
+        assert_eq!(
+            db.merge_remote_trusted(rec).unwrap(),
+            MergeVerdict::Conflict
+        );
         let cur = db.get(MemoryLayer::L4Semantic, "k").unwrap().unwrap();
-        assert_eq!(cur.payload, vec![1, 2, 3, 4], "conflito nunca sobrescreve o local");
+        assert_eq!(
+            cur.payload,
+            vec![1, 2, 3, 4],
+            "conflito nunca sobrescreve o local"
+        );
         // Stale: remoto causalmente mais antigo (relógio vazio) → sem regressão
         let stale = MemoryRecord::new(
             MemoryDoc::new(MemoryLayer::L4Semantic, "k", vec![7, 7, 7, 7]),
@@ -10782,8 +11375,10 @@ mod tests {
     fn relations_do_not_require_docs_and_support_derived_from() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         // a relação é afirmada pela camada superior; o doc não precisa existir
-        db.associate("md/L4/sem", RelationKind::DerivedFrom, "md/L3/ep1").unwrap();
-        db.associate("md/L4/sem", RelationKind::DerivedFrom, "md/L3/ep2").unwrap();
+        db.associate("md/L4/sem", RelationKind::DerivedFrom, "md/L3/ep1")
+            .unwrap();
+        db.associate("md/L4/sem", RelationKind::DerivedFrom, "md/L3/ep2")
+            .unwrap();
         assert_eq!(db.derived_from("md/L4/sem").len(), 2);
         assert_eq!(db.related_to("md/L3/ep1").len(), 1);
     }
@@ -10794,7 +11389,8 @@ mod tests {
         // — chave fantasma → Err, nenhuma `sys/rel/` órfã. O associate cru
         // continua sem validar (design preservado: relations_do_not_require_docs).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("a", "lado a", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("a", "lado a", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         // a existe, b fantasma → Err
         let e = db
             .associate_checked("md/L4/a", RelationKind::RelatedTo, "md/L4/ghost")
@@ -10808,8 +11404,10 @@ mod tests {
         assert!(db.validate().is_empty(), "nenhuma side-table órfã");
         assert_eq!(db.related_to("md/L4/a").len(), 0);
         // chave crua resolve antes de validar (fallback determinístico P1)
-        db.remember_semantic("b", "lado b", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.associate_checked("a", RelationKind::RelatedTo, "b").unwrap();
+        db.remember_semantic("b", "lado b", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.associate_checked("a", RelationKind::RelatedTo, "b")
+            .unwrap();
         assert_eq!(db.related_to("md/L4/b").len(), 1);
         assert_eq!(db.related_to("md/L4/a").len(), 1);
     }
@@ -10819,8 +11417,10 @@ mod tests {
     #[test]
     fn recall_defaults_to_active_historical_opts_in() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k1", "memoria viva", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        db.remember_semantic("k2", "memoria velha", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("k1", "memoria viva", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("k2", "memoria velha", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         // k2 envelhece: superseded → não deve aparecer no recall default
         // (estado é POR DOC: o companion L2 também é marcado, senão o texto
         // continua ativo no recall lexical)
@@ -10830,7 +11430,9 @@ mod tests {
         db.set_state("md/L2/k1", MemoryState::Decayed).unwrap();
         let active = db.recall(&[1.0, -1.0, 1.0, -1.0], 10).unwrap();
         assert!(
-            active.iter().all(|h| !h.key.ends_with("/k2") && !h.key.ends_with("/k1")),
+            active
+                .iter()
+                .all(|h| !h.key.ends_with("/k2") && !h.key.ends_with("/k1")),
             "recall default não deve conter memórias inativas: {:?}",
             active.iter().map(|h| h.key.clone()).collect::<Vec<_>>()
         );
@@ -10842,12 +11444,19 @@ mod tests {
             .map(|h| {
                 (
                     h.key.clone(),
-                    h.provenance.as_ref().map(|p| p.state).unwrap_or(MemoryState::Active),
+                    h.provenance
+                        .as_ref()
+                        .map(|p| p.state)
+                        .unwrap_or(MemoryState::Active),
                 )
             })
             .collect();
-        assert!(st.iter().any(|(k, s)| k.ends_with("/k1") && *s == MemoryState::Decayed));
-        assert!(st.iter().any(|(k, s)| k.ends_with("/k2") && *s == MemoryState::Superseded));
+        assert!(st
+            .iter()
+            .any(|(k, s)| k.ends_with("/k1") && *s == MemoryState::Decayed));
+        assert!(st
+            .iter()
+            .any(|(k, s)| k.ends_with("/k2") && *s == MemoryState::Superseded));
         // lexical: mesmo contrato
         let lx = db.recall_lexical("memoria velha", 10).unwrap();
         assert!(
@@ -10960,7 +11569,10 @@ mod tests {
         let a_vid = a.version_of("md/L4/theme").unwrap().unwrap();
         let b_vid = b.version_of("md/L4/theme").unwrap().unwrap();
         let rec_b = b.export_record("md/L4/theme").unwrap().unwrap();
-        assert_eq!(a.merge_remote_trusted(rec_b).unwrap(), crate::crdt::MergeVerdict::Conflict);
+        assert_eq!(
+            a.merge_remote_trusted(rec_b).unwrap(),
+            crate::crdt::MergeVerdict::Conflict
+        );
         let cid = a.conflicts()[0].conflict_id.clone();
         // vencedor inválido → Err, nada muda (conflito ainda Open)
         assert!(a.resolve_conflict(&cid, "vid-inexistente").is_err());
@@ -10986,9 +11598,13 @@ mod tests {
     fn dismiss_conflict_removes_only_the_marker() {
         let mut a = Sgdb::open_with_node_id(1, InMemory::new()).unwrap();
         let mut b = Sgdb::open_with_node_id(2, InMemory::new()).unwrap();
-        a.remember_semantic("k", "a", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        b.remember_semantic("k", "b", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        let _ = a.merge_remote_trusted(b.export_record("md/L4/k").unwrap().unwrap()).unwrap();
+        a.remember_semantic("k", "a", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        b.remember_semantic("k", "b", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        let _ = a
+            .merge_remote_trusted(b.export_record("md/L4/k").unwrap().unwrap())
+            .unwrap();
         let cid = a.conflicts()[0].conflict_id.clone();
         a.dismiss_conflict(&cid).unwrap();
         assert!(a.conflicts().is_empty());
@@ -10999,10 +11615,18 @@ mod tests {
     #[test]
     fn merge_memories_creates_child_with_both_parents() {
         let mut db = Sgdb::open_with_node_id(1, InMemory::new()).unwrap();
-        db.put(MemoryDoc::new(MemoryLayer::L4Semantic, "a", b"fato a".to_vec()))
-            .unwrap();
-        db.put(MemoryDoc::new(MemoryLayer::L3EpisodicLong, "b", b"fato b".to_vec()))
-            .unwrap();
+        db.put(MemoryDoc::new(
+            MemoryLayer::L4Semantic,
+            "a",
+            b"fato a".to_vec(),
+        ))
+        .unwrap();
+        db.put(MemoryDoc::new(
+            MemoryLayer::L3EpisodicLong,
+            "b",
+            b"fato b".to_vec(),
+        ))
+        .unwrap();
         db.set_importance("md/L4/a", 0.4).unwrap();
         db.set_importance("md/L3/b", 0.9).unwrap();
         let va = db.version_of("md/L4/a").unwrap().unwrap();
@@ -11028,14 +11652,18 @@ mod tests {
         // v1.7.4: L4 no pool vetorial exige embedding declarado
         // (remember_semantic: L4 + companion L2) — o put cru sem bitvec é
         // "pendente de embedding" e não entra no BQ.
-        db.remember_semantic("t", "texto", &[1.0, -1.0, 1.0, -1.0]).unwrap();
+        db.remember_semantic("t", "texto", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
         db.set_importance("md/L4/t", 0.7).unwrap();
         db.forget("md/L4/t").unwrap();
         assert_eq!(db.get_state("md/L4/t").unwrap(), MemoryState::Archived);
         // história preservada: doc acessível e recall histórico o vê
         assert!(db.get(MemoryLayer::L4Semantic, "t").unwrap().is_some());
         let emb = vec![1.0, -1.0, 1.0, -1.0];
-        assert!(db.recall(&emb, 5).unwrap().is_empty(), "default exclui Archived");
+        assert!(
+            db.recall(&emb, 5).unwrap().is_empty(),
+            "default exclui Archived"
+        );
         assert!(
             db.recall_historical(&emb, 5).unwrap().len() == 1,
             "histórico mantém a memória"
@@ -11061,8 +11689,12 @@ mod tests {
         assert_eq!(ex.last_reinforced, 1);
         assert_eq!(ex.validity, None);
         // supersede: estado muda e a versão nova aparece como child
-        db.put(MemoryDoc::new(MemoryLayer::L4Semantic, "e", b"nova".to_vec()))
-            .unwrap();
+        db.put(MemoryDoc::new(
+            MemoryLayer::L4Semantic,
+            "e",
+            b"nova".to_vec(),
+        ))
+        .unwrap();
         let ex2 = db.explain("md/L4/e").unwrap();
         assert_eq!(ex2.state, MemoryState::Active);
         assert_eq!(ex2.parents.len(), 1, "overwrite vira parent");
@@ -11074,15 +11706,30 @@ mod tests {
         let mut db = Sgdb::open_with_node_id(1, InMemory::new()).unwrap();
         db.remember_exchange("oi", "tudo bem").unwrap(); // L1 last_user
         let src_vid = db.version_of("md/L1/last_user").unwrap().unwrap();
-        let new_sk = db.transfer_to("md/L1/last_user", MemoryLayer::L4Semantic).unwrap();
+        let new_sk = db
+            .transfer_to("md/L1/last_user", MemoryLayer::L4Semantic)
+            .unwrap();
         assert_eq!(new_sk, "md/L4/last_user");
-        assert_eq!(db.get_state("md/L4/last_user").unwrap(), MemoryState::Active);
-        assert_eq!(db.get_state("md/L1/last_user").unwrap(), MemoryState::Archived);
+        assert_eq!(
+            db.get_state("md/L4/last_user").unwrap(),
+            MemoryState::Active
+        );
+        assert_eq!(
+            db.get_state("md/L1/last_user").unwrap(),
+            MemoryState::Archived
+        );
         let m = db.meta("md/L4/last_user").unwrap().unwrap();
         assert!(m.parent_ids.contains(&src_vid), "linhagem registrada");
-        assert_eq!(db.derived_from("md/L4/last_user"), vec!["md/L1/last_user".to_string()]);
+        assert_eq!(
+            db.derived_from("md/L4/last_user"),
+            vec!["md/L1/last_user".to_string()]
+        );
         // idempotente: transferir para a mesma camada = no-op
-        assert_eq!(db.transfer_to("md/L4/last_user", MemoryLayer::L4Semantic).unwrap(), new_sk);
+        assert_eq!(
+            db.transfer_to("md/L4/last_user", MemoryLayer::L4Semantic)
+                .unwrap(),
+            new_sk
+        );
     }
 
     // ── v1.0 — observabilidade (Phase 32): contadores estruturados ────────
@@ -11121,8 +11768,12 @@ mod tests {
     fn metrics_count_lifecycle_transitions() {
         use crate::lifecycle::{LifecycleConfig, MemoryLifecycle};
         let mut db = Sgdb::open(crate::storage::InMemory::new()).unwrap();
-        db.put(MemoryDoc::new(MemoryLayer::L1Working, "m", b"episode".to_vec()))
-            .unwrap();
+        db.put(MemoryDoc::new(
+            MemoryLayer::L1Working,
+            "m",
+            b"episode".to_vec(),
+        ))
+        .unwrap();
         db.reset_metrics();
 
         let mut lc = MemoryLifecycle::new(LifecycleConfig::default());
@@ -11155,7 +11806,10 @@ mod tests {
         assert_eq!(out.scope, "agent/a");
         assert!(out.recall_hint.contains("scope="));
         let global = db.recall(&[1.0, -1.0, 1.0, -1.0], 5).unwrap();
-        assert!(global.is_empty(), "global recall must not leak scoped memory");
+        assert!(
+            global.is_empty(),
+            "global recall must not leak scoped memory"
+        );
         let scoped = db
             .recall_scoped(&[1.0, -1.0, 1.0, -1.0], 5, "agent/a")
             .unwrap();
@@ -11227,7 +11881,9 @@ mod tests {
         );
 
         // 5. o TEXTO é recuperável por lexical (via companion) no escopo
-        let hits = db.recall_lexical_scoped("avx2 avx512", 5, "ops/edge").unwrap();
+        let hits = db
+            .recall_lexical_scoped("avx2 avx512", 5, "ops/edge")
+            .unwrap();
         assert!(
             hits.iter().any(|h| h.key.ends_with("hw/cpu")),
             "lexical deve achar o texto do L4 operacional: {hits:?}"
@@ -11328,7 +11984,10 @@ mod tests {
         db.remember_text_with(
             "deploy/runbook",
             "o runbook do deploy exige drenar o nos antes",
-            RememberOptions { index_key: true, ..Default::default() },
+            RememberOptions {
+                index_key: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         // pelo termo SÓ do payload (nenhum termo da key casa)
@@ -11344,13 +12003,27 @@ mod tests {
         db.remember_text_with(
             "deploy/runbook",
             "o runbook v2 exige drenar o nos antes",
-            RememberOptions { index_key: true, ..Default::default() },
+            RememberOptions {
+                index_key: true,
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert!(db.recall_lexical("v2", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"));
-        assert!(db.recall_lexical("runbook", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"));
+        assert!(db
+            .recall_lexical("v2", 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.key == "md/L3/deploy/runbook"));
+        assert!(db
+            .recall_lexical("runbook", 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.key == "md/L3/deploy/runbook"));
         assert!(
-            db.recall_lexical("exige drenar", 5).unwrap().iter().any(|h| h.key == "md/L3/deploy/runbook"),
+            db.recall_lexical("exige drenar", 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.key == "md/L3/deploy/runbook"),
             "payload perdeu os termos no overwrite com index_key"
         );
     }
@@ -11380,12 +12053,7 @@ mod tests {
         );
         // default legado: sem index_key, a key não é encontrável pelo nome
         let mut db2 = Sgdb::open(InMemory::new()).unwrap();
-        db2
-            .remember_text_with(
-                "sys/other",
-                "zzz unico",
-                RememberOptions::default(),
-            )
+        db2.remember_text_with("sys/other", "zzz unico", RememberOptions::default())
             .unwrap();
         assert!(db2.recall_lexical("other", 5).unwrap().is_empty());
 
@@ -11426,7 +12094,10 @@ mod tests {
             .recall_lexical_scoped("telepatia converge", 5, "agent/a")
             .unwrap();
         assert!(hits.iter().any(|h| h.key == "md/L3/klex"));
-        assert_eq!(db.entities_of("md/L3/klex").unwrap(), vec!["ent/lex".to_string()]);
+        assert_eq!(
+            db.entities_of("md/L3/klex").unwrap(),
+            vec!["ent/lex".to_string()]
+        );
     }
 
     #[test]
@@ -11482,7 +12153,8 @@ mod tests {
             .recall_lexical_scoped("null-scoping", 3, crate::doctrine::DOCTRINE_SCOPE)
             .unwrap();
         assert!(
-            lex.iter().any(|h| h.text.to_ascii_lowercase().contains("null-scoping")),
+            lex.iter()
+                .any(|h| h.text.to_ascii_lowercase().contains("null-scoping")),
             "lexical should surface doctrine companion text: {:?}",
             lex.iter().map(|h| h.text.clone()).collect::<Vec<_>>()
         );
@@ -11541,7 +12213,11 @@ mod tests {
         )
         .unwrap();
         let h = db.health();
-        assert!(h.scope_labels.is_empty(), "dims-only nao e legacy: {:?}", h.scope_labels);
+        assert!(
+            h.scope_labels.is_empty(),
+            "dims-only nao e legacy: {:?}",
+            h.scope_labels
+        );
         assert_eq!(h.scope_dim_labels.len(), 1);
         let d = &h.scope_dim_labels[0];
         assert_eq!(d.run, "release-x");
@@ -11574,12 +12250,13 @@ mod tests {
         assert_eq!(both.display(), "user=nsgdb/release+run=adr-0017");
     }
 
-#[test]
+    #[test]
     fn scope_issues_flags_empty_segments() {
         // P0.3: `validate_written` não cobre `//`; o report sinaliza (sem
         // normalizar sozinho — ADD-only).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k", "x", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        db.remember_semantic("k", "x", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
         db.set_scope("md/L4/k", "tenant//proj").unwrap();
         let issues = db.scope_issues().unwrap();
         assert_eq!(issues.len(), 1, "{issues:?}");
@@ -11600,13 +12277,19 @@ mod tests {
                 n,
                 &text,
                 &emb,
-                RememberOptions { entities: &[n], ..Default::default() },
+                RememberOptions {
+                    entities: &[n],
+                    ..Default::default()
+                },
             )
             .unwrap();
         }
-        db.associate("md/L4/cafe-a", RelationKind::RelatedTo, "md/L4/cafe-b").unwrap();
-        db.associate("md/L4/cafe-b", RelationKind::RelatedTo, "md/L4/cafe-c").unwrap();
-        db.associate("md/L4/cafe-c", RelationKind::RelatedTo, "md/L4/cafe-d").unwrap();
+        db.associate("md/L4/cafe-a", RelationKind::RelatedTo, "md/L4/cafe-b")
+            .unwrap();
+        db.associate("md/L4/cafe-b", RelationKind::RelatedTo, "md/L4/cafe-c")
+            .unwrap();
+        db.associate("md/L4/cafe-c", RelationKind::RelatedTo, "md/L4/cafe-d")
+            .unwrap();
         // 1-hop: a -> b
         let one = db.recall_graph("cafe-a", 1, 10).unwrap();
         let k1: Vec<&str> = one.iter().map(|h| h.key.as_str()).collect();
@@ -11707,7 +12390,9 @@ mod tests {
             .recall_hybrid_rrf(&[1.0, 0.0, 0.0, 0.0], "ERR_2043", 5)
             .unwrap();
         assert!(!fused.is_empty());
-        assert!(fused.iter().any(|h| h.key.contains("k1") || h.key.contains("k2")));
+        assert!(fused
+            .iter()
+            .any(|h| h.key.contains("k1") || h.key.contains("k2")));
         assert!(fused[0].score > 0.0);
     }
 
@@ -11906,13 +12591,24 @@ mod tests {
         let l5b = MemoryDoc::new(
             MemoryLayer::L5Procedural,
             "proc/2",
-            [1.0f32, -1.0, 1.0, -1.0].iter().flat_map(|x| x.to_le_bytes()).collect(),
+            [1.0f32, -1.0, 1.0, -1.0]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect(),
         );
         db.put(l5b).unwrap();
         // L4 com embedding (padrão)
-        db.remember_semantic("sem/1", "conceito", &[1.0, -1.0, 1.0, -1.0]).unwrap();
-        assert_eq!(db.bq_len(), 2, "só os bitvec-declarados indexam (L5 pendente fica de fora)");
-        assert!(db.validate().is_empty(), "L5 com embedding NÃO é falso positivo");
+        db.remember_semantic("sem/1", "conceito", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        assert_eq!(
+            db.bq_len(),
+            2,
+            "só os bitvec-declarados indexam (L5 pendente fica de fora)"
+        );
+        assert!(
+            db.validate().is_empty(),
+            "L5 com embedding NÃO é falso positivo"
+        );
     }
 
     #[test]
@@ -11925,13 +12621,12 @@ mod tests {
         // fora do pool, sem drift no `validate`, tipo real no hit.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         db.remember_fact("deploy na terca", 100).unwrap();
-        let mut lifecycle = crate::lifecycle::MemoryLifecycle::new(
-            crate::lifecycle::LifecycleConfig {
-                l3_to_l4_importance: 0.0,  // força a promoção
+        let mut lifecycle =
+            crate::lifecycle::MemoryLifecycle::new(crate::lifecycle::LifecycleConfig {
+                l3_to_l4_importance: 0.0, // força a promoção
                 l3_to_l4_min_age_ticks: 0,
                 ..crate::lifecycle::LifecycleConfig::default()
-            },
-        );
+            });
         let report = lifecycle.tick(&mut db, 200).unwrap();
         assert_eq!(report.semanticized.len(), 1, "L3→L4 semanticizou");
         let l4 = "md/L4/deploy na terca";
@@ -11943,7 +12638,8 @@ mod tests {
         assert!(db.validate().is_empty());
         // 4) o tipo do datum é o REAL (texto pendente, não Embedding fantasma)
         let emb = [1.0, -1.0, 1.0, -1.0];
-        db.remember_semantic("outro", "fato com vetor", &emb).unwrap();
+        db.remember_semantic("outro", "fato com vetor", &emb)
+            .unwrap();
         let hits = db.recall(&emb, 5).unwrap();
         let pend = hits.iter().find(|h| h.key == l4);
         if let Some(h) = pend {
@@ -11990,7 +12686,9 @@ mod tests {
         db.engine.storage_put_raw(sk.as_bytes(), &blob).unwrap();
         let issues = db.validate();
         assert!(
-            issues.iter().any(|i| i.key == sk && i.message == "NMD1 doc does not decode"),
+            issues
+                .iter()
+                .any(|i| i.key == sk && i.message == "NMD1 doc does not decode"),
             "issues: {issues:?}"
         );
     }
@@ -12035,13 +12733,17 @@ mod tests {
         // (width-lock truncaria em silêncio) — nada é escrito, nada se perde.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = vec![1.0, -1.0, 1.0, -1.0]; // primeira escrita define a era 4-dim
-        db.remember_semantic("a", "texto era fundadora", &emb).unwrap();
+        db.remember_semantic("a", "texto era fundadora", &emb)
+            .unwrap();
         let emb2: Vec<f32> = (0..8).map(|i| (i as f32 / 8.0) - 0.5).collect();
         let err = db.remember_semantic("b", "outra dim", &emb2).unwrap_err();
         match err {
             SgdbError::Invalid(msg) => {
                 assert!(msg.contains("era"), "mensagem cita era: {msg}");
-                assert!(msg.contains("era_report"), "mensagem aponta o relatório: {msg}");
+                assert!(
+                    msg.contains("era_report"),
+                    "mensagem aponta o relatório: {msg}"
+                );
             }
             other => panic!("esperava Invalid, veio {other:?}"),
         }
@@ -12115,7 +12817,10 @@ mod tests {
         assert_eq!(r.docs_per_dim, vec![(4, 2), (8, 1)]);
         assert_eq!(r.estimate.docs_to_reembed, 3);
         assert_eq!(r.plan.len(), 3, "plano ADR-0007 exposto à LLM");
-        assert!((r.companion_coverage - 1.0 / 3.0).abs() < 1e-9, "só 'a' tem companion");
+        assert!(
+            (r.companion_coverage - 1.0 / 3.0).abs() < 1e-9,
+            "só 'a' tem companion"
+        );
         // fórmula linear: 3 docs × 86µs ≈ 0.258 ms db-side
         let ms = r.estimate.db_side_ns as f64 / 1e6;
         assert!((ms - 0.258).abs() < 0.05, "estimativa db-side = {ms} ms");
@@ -12129,7 +12834,8 @@ mod tests {
         let emb = vec![1.0, -1.0, 1.0, -1.0];
         db.remember_semantic("alpha", "protocolo de handshake maquina a maquina", &emb)
             .unwrap();
-        db.remember_semantic("beta", "clima ensolarado em recife", &emb).unwrap();
+        db.remember_semantic("beta", "clima ensolarado em recife", &emb)
+            .unwrap();
         let hits = db.recall_lexical("handshake protocolo", 5).unwrap();
         assert!(!hits.is_empty());
         let h = &hits[0];
@@ -12161,12 +12867,17 @@ mod tests {
     fn semantic_hits_typed_and_no_prose_for_embedding() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = vec![1.0, -1.0, 1.0, -1.0];
-        db.remember_semantic("k", "texto com companion", &emb).unwrap();
+        db.remember_semantic("k", "texto com companion", &emb)
+            .unwrap();
         let hits = db.recall(&emb, 5).unwrap();
         assert!(!hits.is_empty());
         let h = &hits[0];
         assert_eq!(h.path, RecallPath::Semantic);
-        assert_eq!(h.content_type, ContentType::Text, "companion → tipo do texto");
+        assert_eq!(
+            h.content_type,
+            ContentType::Text,
+            "companion → tipo do texto"
+        );
         // item 3 — payload_type = Embedding(4): o datum REAL do primário
         // (o companion é a projeção); o consumidor re-usa o vetor com o
         // MESMO modelo (era ADR-0007).
@@ -12216,7 +12927,11 @@ mod tests {
         .unwrap();
         let q = vec![1.0, -1.0, 1.0, -1.0];
         let hits = db.recall_hybrid(&q, "cacatua exato", 10).unwrap();
-        assert!(hits.len() >= 2, "semântico + lexical não-duplicado: {}", hits.len());
+        assert!(
+            hits.len() >= 2,
+            "semântico + lexical não-duplicado: {}",
+            hits.len()
+        );
         for h in &hits {
             assert!(
                 h.path == RecallPath::Semantic || h.path == RecallPath::Lexical,
@@ -12225,7 +12940,8 @@ mod tests {
             );
         }
         assert!(
-            hits.iter().any(|h| h.path == RecallPath::Lexical && !h.matched_terms.is_empty()),
+            hits.iter()
+                .any(|h| h.path == RecallPath::Lexical && !h.matched_terms.is_empty()),
             "pelo menos um hit lexical com grounding (o fato L3)"
         );
         // V-3: nenhuma memória aparece 2× no híbrido — o hit lexical de
@@ -12267,7 +12983,8 @@ mod tests {
     fn validity_window_exposed_per_hit() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = vec![1.0, -1.0, 1.0, -1.0];
-        db.remember_semantic("k", "texto com janela temporal", &emb).unwrap();
+        db.remember_semantic("k", "texto com janela temporal", &emb)
+            .unwrap();
         let keys = db.scan_prefix("md/L4/").unwrap();
         assert_eq!(keys.len(), 1);
         db.set_validity(&keys[0].0, 100, 200).unwrap();
@@ -12281,11 +12998,7 @@ mod tests {
     #[test]
     fn rag_context_reranked_prefers_lexical_anchor() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        let bytes_of = |f: &[f32]| {
-            f.iter()
-                .flat_map(|x| x.to_le_bytes())
-                .collect::<Vec<u8>>()
-        };
+        let bytes_of = |f: &[f32]| f.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         // cosseno exato controlado: q e A no eixo X (cos ≈ 0.995); B no eixo
         // Y (cos ≈ 0) mas com o TEXTO ancorado na query.
         let q = vec![1.0f32, 0.0, 0.0, 0.0];
@@ -12346,12 +13059,23 @@ mod tests {
         let h = db.recall(&emb, 5).unwrap();
         assert_eq!(h[0].content_type, ContentType::Json, "declarado json");
         assert_eq!(h[0].text, "42");
-        assert_eq!(h[0].payload_type, ContentType::Embedding(4), "datum real intacto");
+        assert_eq!(
+            h[0].payload_type,
+            ContentType::Embedding(4),
+            "datum real intacto"
+        );
         // propaga para o companion `/L2/` — o recall lexical também tipa json
-        assert_eq!(db.content_type_of("md/L2/j").unwrap().as_deref(), Some("json"));
+        assert_eq!(
+            db.content_type_of("md/L2/j").unwrap().as_deref(),
+            Some("json")
+        );
         let hl = db.recall_lexical("42", 5).unwrap();
         assert!(!hl.is_empty());
-        assert_eq!(hl[0].content_type, ContentType::Json, "lexical do companion tipa igual");
+        assert_eq!(
+            hl[0].content_type,
+            ContentType::Json,
+            "lexical do companion tipa igual"
+        );
         // rótulo desconhecido é rejeitado na escrita (nunca persiste lixo)
         assert!(db.set_content_type(&sk, "YAML").is_err());
         assert_eq!(db.content_type_of(&sk).unwrap().as_deref(), Some("json"));
@@ -12384,7 +13108,10 @@ mod tests {
         .unwrap();
         db.set_content_type("md/L3/b", "binary").unwrap();
         let h = db.recall_lexical("dado binario", 5).unwrap();
-        let hb = h.iter().find(|x| x.key == "md/L3/b").expect("hit do datum binário");
+        let hb = h
+            .iter()
+            .find(|x| x.key == "md/L3/b")
+            .expect("hit do datum binário");
         assert_eq!(hb.content_type, ContentType::Binary, "declarado binary");
         assert!(hb.text.is_empty(), "Binary NUNCA rende prosa");
     }
@@ -12395,10 +13122,22 @@ mod tests {
         // camada externa são hostis até prova em contrário — nada é gravado.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = [1.0f32, -1.0, 1.0, -1.0];
-        for bad in ["../evil", ".", "a#b", "a\x00b", "a\x01b", "a\x7fb", "md/L3/dup"] {
-            assert!(db.remember_semantic(bad, "t", &emb).is_err(), "semantic {bad:?}");
+        for bad in [
+            "../evil",
+            ".",
+            "a#b",
+            "a\x00b",
+            "a\x01b",
+            "a\x7fb",
+            "md/L3/dup",
+        ] {
             assert!(
-                db.remember_text_with(bad, "t", RememberOptions::default()).is_err(),
+                db.remember_semantic(bad, "t", &emb).is_err(),
+                "semantic {bad:?}"
+            );
+            assert!(
+                db.remember_text_with(bad, "t", RememberOptions::default())
+                    .is_err(),
                 "text {bad:?}"
             );
         }
@@ -12412,15 +13151,35 @@ mod tests {
         db.remember_semantic("ok", "t", &emb).unwrap();
         assert!(db.set_scope("md/L4/ok", "../x").is_err(), "scope traversal");
         db.set_scope("md/L4/ok", "legit/scope").unwrap();
-        assert!(db.set_entities("md/L4/ok", &["ent/a", ".."]).is_err(), "entity traversal");
         assert!(
-            db.put(MemoryDoc::new(MemoryLayer::L3EpisodicLong, "a#b", b"x".to_vec())).is_err(),
+            db.set_entities("md/L4/ok", &["ent/a", ".."]).is_err(),
+            "entity traversal"
+        );
+        assert!(
+            db.put(MemoryDoc::new(
+                MemoryLayer::L3EpisodicLong,
+                "a#b",
+                b"x".to_vec()
+            ))
+            .is_err(),
             "put com # reservado"
         );
-        db.put(MemoryDoc::new(MemoryLayer::L3EpisodicLong, "bom", b"x".to_vec())).unwrap();
+        db.put(MemoryDoc::new(
+            MemoryLayer::L3EpisodicLong,
+            "bom",
+            b"x".to_vec(),
+        ))
+        .unwrap();
         // nada de hostil vazou para o storage (semantic grava L4 + companion L2)
-        let keys: Vec<String> = db.scan_prefix("md/").unwrap().into_iter().map(|(k, _)| k).collect();
-        assert!(keys.iter().all(|k| matches!(k.as_str(), "md/L4/ok" | "md/L2/ok" | "md/L3/bom")));
+        let keys: Vec<String> = db
+            .scan_prefix("md/")
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(keys
+            .iter()
+            .all(|k| matches!(k.as_str(), "md/L4/ok" | "md/L2/ok" | "md/L3/bom")));
     }
 
     #[test]
@@ -12428,7 +13187,8 @@ mod tests {
         // v1.1.10 item 1 (Ebbinghaus/FSFM): decay exponencial da importância
         // com a idade; idempotente para o mesmo `now` (relógio = input).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_text_with("f", "fato duradouro aqui", RememberOptions::default()).unwrap();
+        db.remember_text_with("f", "fato duradouro aqui", RememberOptions::default())
+            .unwrap();
         let sk = "md/L3/f";
         db.set_importance(sk, 0.9).unwrap();
         db.set_confidence(sk, 0.8).unwrap();
@@ -12439,16 +13199,25 @@ mod tests {
             decay_confidence: true,
         };
         // idade 0 → fator exp(0)=1 → nada muda
-        assert_eq!(db.decay_importance(0, &cfg).unwrap(), 0, "idade zero = fator 1");
+        assert_eq!(
+            db.decay_importance(0, &cfg).unwrap(),
+            0,
+            "idade zero = fator 1"
+        );
         // idade 2 meias-vidas → fator exp(-2) ≈ 0.135
         let n1 = db.decay_importance(2000, &cfg).unwrap();
         assert_eq!(n1, 1, "uma memória mudou");
         let m = db.engine.read_meta(sk).unwrap();
         assert!(
             m.importance > 0.1 && m.importance < 0.3,
-            "imp={} deve ≈ 0.05+0.85·e^-2", m.importance
+            "imp={} deve ≈ 0.05+0.85·e^-2",
+            m.importance
         );
-        assert!((m.confidence - 0.8 * 0.1353).abs() < 1e-2, "conf={}", m.confidence);
+        assert!(
+            (m.confidence - 0.8 * 0.1353).abs() < 1e-2,
+            "conf={}",
+            m.confidence
+        );
         assert_eq!(
             db.engine.get_state(sk),
             MemoryState::Decayed,
@@ -12463,10 +13232,25 @@ mod tests {
         // v1.1.10 item 2 (SCM/sono): episódicos L2 repetidos → fato L3
         // determinístico com linhagem causal. Verbatim, nunca extrai entidade.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_episodic("onde fica a sala de reunioes?", "resposta um", 1000).unwrap();
-        db.remember_episodic("ONDE fica a sala de reunioes?", "resposta dois distinta", 2000).unwrap();
-        db.remember_episodic("onde fica a sala de reunioes?", "resposta tres bem distinta", 3000).unwrap();
-        let cfg = ConsolidateConfig { min_repeats: 3, min_len: 4, max_new: 16 };
+        db.remember_episodic("onde fica a sala de reunioes?", "resposta um", 1000)
+            .unwrap();
+        db.remember_episodic(
+            "ONDE fica a sala de reunioes?",
+            "resposta dois distinta",
+            2000,
+        )
+        .unwrap();
+        db.remember_episodic(
+            "onde fica a sala de reunioes?",
+            "resposta tres bem distinta",
+            3000,
+        )
+        .unwrap();
+        let cfg = ConsolidateConfig {
+            min_repeats: 3,
+            min_len: 4,
+            max_new: 16,
+        };
         let made = db.consolidate_recurrences(&cfg).unwrap();
         assert_eq!(made, 1, "só o grupo do user (3×) consolida");
         let fact = db
@@ -12477,7 +13261,10 @@ mod tests {
             .find(|k| k.contains("/consolidated/"))
             .expect("fato consolidado");
         let doc = db
-            .get(MemoryLayer::L3EpisodicLong, fact.trim_start_matches("md/L3/"))
+            .get(
+                MemoryLayer::L3EpisodicLong,
+                fact.trim_start_matches("md/L3/"),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -12496,7 +13283,8 @@ mod tests {
         assert_eq!(db.consolidate_recurrences(&cfg).unwrap(), 0);
         // abaixo de min_repeats não consolida
         let mut db2 = Sgdb::open(InMemory::new()).unwrap();
-        db2.remember_episodic("q", "texto isolado nao repete", 1).unwrap();
+        db2.remember_episodic("q", "texto isolado nao repete", 1)
+            .unwrap();
         assert_eq!(db2.consolidate_recurrences(&cfg).unwrap(), 0);
     }
 
@@ -12506,27 +13294,60 @@ mod tests {
         // ponderação por confiança/fonte; w_conf=w_src=0 ≡ legado.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let emb = [1.0f32, -1.0, 1.0, -1.0];
-        db.remember_semantic("confiado", "fato confiavel aqui", &emb).unwrap();
-        db.remember_semantic("desconfiado", "fato confiavel aqui", &emb).unwrap();
+        db.remember_semantic("confiado", "fato confiavel aqui", &emb)
+            .unwrap();
+        db.remember_semantic("desconfiado", "fato confiavel aqui", &emb)
+            .unwrap();
         db.set_confidence("md/L4/confiado", 0.9).unwrap();
         db.set_confidence("md/L4/desconfiado", 0.1).unwrap();
         db.set_importance("md/L4/confiado", 0.8).unwrap();
-        let w = RecallWeights { w_sem: 1.0, w_rec: 0.0, w_imp: 0.5, w_conf: 2.0, w_src: 0.0 };
+        let w = RecallWeights {
+            w_sem: 1.0,
+            w_rec: 0.0,
+            w_imp: 0.5,
+            w_conf: 2.0,
+            w_src: 0.0,
+        };
         let hits = db.recall_weighted_full(&emb, 5, &w, &[], 5000).unwrap();
         let pos_c = hits.iter().position(|h| h.key == "md/L4/confiado").unwrap();
-        let pos_d = hits.iter().position(|h| h.key == "md/L4/desconfiado").unwrap();
+        let pos_d = hits
+            .iter()
+            .position(|h| h.key == "md/L4/desconfiado")
+            .unwrap();
         assert!(pos_c < pos_d, "confiável primeiro (mesma dist/recência)");
-        let bd = hits[pos_d].score_breakdown.as_ref().expect("breakdown preenchido");
+        let bd = hits[pos_d]
+            .score_breakdown
+            .as_ref()
+            .expect("breakdown preenchido");
         assert!(bd.confidence.unwrap() > 0.8, "penalidade do desconfiado");
-        assert!(hits[pos_c].score_breakdown.as_ref().unwrap().confidence.unwrap() < 0.2);
+        assert!(
+            hits[pos_c]
+                .score_breakdown
+                .as_ref()
+                .unwrap()
+                .confidence
+                .unwrap()
+                < 0.2
+        );
         assert!(bd.semantic.is_some() && bd.recency.is_some() && bd.importance.is_some());
         assert!(bd.total > 0.0);
         // trust map aplica penalidade de fonte (nó fora do mapa = neutro 0.5)
-        let w2 = RecallWeights { w_sem: 1.0, w_rec: 0.0, w_imp: 0.0, w_conf: 0.0, w_src: 4.0 };
-        let h2 = db.recall_weighted_full(&emb, 5, &w2, &[(1, 0.1)], 5000).unwrap();
+        let w2 = RecallWeights {
+            w_sem: 1.0,
+            w_rec: 0.0,
+            w_imp: 0.0,
+            w_conf: 0.0,
+            w_src: 4.0,
+        };
+        let h2 = db
+            .recall_weighted_full(&emb, 5, &w2, &[(1, 0.1)], 5000)
+            .unwrap();
         for hit in h2 {
             let src = hit.score_breakdown.as_ref().unwrap().source.unwrap();
-            assert!((src - 0.9).abs() < 1e-6, "nó 0 distrusted → src_pen 0.9, got {src}");
+            assert!(
+                (src - 0.9).abs() < 1e-6,
+                "nó 0 distrusted → src_pen 0.9, got {src}"
+            );
         }
         let h3 = db.recall_weighted_full(&emb, 5, &w2, &[], 5000).unwrap();
         for hit in h3 {
@@ -12552,7 +13373,8 @@ mod tests {
         // recentes; o histórico completo fica em sys/version/.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..200u32 {
-            db.remember_exchange(&format!("user {i}"), &format!("ai {i}")).unwrap();
+            db.remember_exchange(&format!("user {i}"), &format!("ai {i}"))
+                .unwrap();
         }
         let m = db.meta("md/L1/last_user").unwrap().expect("meta existe");
         assert!(
@@ -12561,7 +13383,10 @@ mod tests {
             m.parent_ids.len(),
             crate::limits::MAX_PARENT_IDS
         );
-        assert!(!m.parent_ids.is_empty(), "overwrites ainda registram linhagem");
+        assert!(
+            !m.parent_ids.is_empty(),
+            "overwrites ainda registram linhagem"
+        );
         // o slot continua recuperável (overwrite não corrompe a memória)
         assert_eq!(db.scan_prefix("md/L1/").unwrap().len(), 1);
     }
@@ -12572,35 +13397,52 @@ mod tests {
         // rollback cognitivo das side-tables; tamper de elo e de estado
         // detectados (sem cripto — ADR-0006: crypto é seam).
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_text_with("a", "fato alpha", RememberOptions::default()).unwrap();
+        db.remember_text_with("a", "fato alpha", RememberOptions::default())
+            .unwrap();
         db.set_importance("md/L3/a", 0.9).unwrap();
         let c0 = db.audit_checkpoint(1000).unwrap();
         assert_eq!(c0, 0, "primeiro elo do ledger");
         let r = db.audit_verify().unwrap();
-        assert!(r.chain_intact && r.digest_matches_last, "estado == snapshot do ckpt");
+        assert!(
+            r.chain_intact && r.digest_matches_last,
+            "estado == snapshot do ckpt"
+        );
         // mutação ruim pós-checkpoint: feedback negativo derruba o metadado
         db.feedback("md/L3/a", false, 0.5).unwrap();
         let r2 = db.audit_verify().unwrap();
         assert!(r2.chain_intact, "escrita legítima não quebra a chain");
-        assert!(!r2.digest_matches_last, "estado divergiu do último checkpoint");
+        assert!(
+            !r2.digest_matches_last,
+            "estado divergiu do último checkpoint"
+        );
         // rollback cognitivo restaura o metadado (payloads ficam — ADD-only)
         assert_eq!(db.rollback_to(c0).unwrap(), 1, "1 meta restaurada");
         let m = db.engine.read_meta("md/L3/a").unwrap();
         assert!((m.importance - 0.9).abs() < 1e-6, "importância restaurada");
         let r3 = db.audit_verify().unwrap();
         assert!(r3.chain_intact, "marcador de rollback fecha a chain");
-        assert!(r3.digest_matches_last, "rollback devolve o estado ao checkpoint");
+        assert!(
+            r3.digest_matches_last,
+            "rollback devolve o estado ao checkpoint"
+        );
         assert_eq!(r3.entries, 2, "ckpt + marcador de rollback");
         // tamper de METADADOS fora do ledger: digest diverge, chain intacta
         let mut t = db.engine.read_meta("md/L3/a").unwrap();
         t.importance = 0.123;
-        db.engine.storage_put_raw(b"sys/meta/md/L3/a", &t.encode()).unwrap();
+        db.engine
+            .storage_put_raw(b"sys/meta/md/L3/a", &t.encode())
+            .unwrap();
         let rt = db.audit_verify().unwrap();
         assert!(rt.chain_intact);
-        assert!(!rt.digest_matches_last, "tamper de meta detectado pelo digest");
+        assert!(
+            !rt.digest_matches_last,
+            "tamper de meta detectado pelo digest"
+        );
         // tamper do ELO: chain quebra
         let k0 = crate::audit::audit_key(0);
-        let mut e0 = crate::audit::AuditEntry::decode(&db.engine.storage_get(&k0).unwrap().unwrap()).unwrap();
+        let mut e0 =
+            crate::audit::AuditEntry::decode(&db.engine.storage_get(&k0).unwrap().unwrap())
+                .unwrap();
         e0.digest ^= 1;
         db.engine.storage_put_raw(&k0, &e0.encode()).unwrap();
         let rt2 = db.audit_verify().unwrap();
@@ -12613,7 +13455,8 @@ mod tests {
         // v1.2.2 (forget HITL do OS): `audit_forget` anexa elo FORGET à chain;
         // a evidência do esquecimento sobrevive à verificação da cadeia.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_text_with("f1", "fato esquecível", RememberOptions::default()).unwrap();
+        db.remember_text_with("f1", "fato esquecível", RememberOptions::default())
+            .unwrap();
         let sk = "md/L3/f1";
         let s0 = db.audit_checkpoint(100).unwrap();
         // forget auditado: tombstone lógico + delete físico + elo na chain
@@ -12627,7 +13470,11 @@ mod tests {
         assert!(r.chain_intact, "elo FORGET não quebra a chain");
         assert_eq!(r.entries, 2, "ckpt + forget");
         // o elo carrega o alvo e o motivo (decode do item)
-        let b = db.engine.storage_get(&crate::audit::audit_key(seq)).unwrap().unwrap();
+        let b = db
+            .engine
+            .storage_get(&crate::audit::audit_key(seq))
+            .unwrap()
+            .unwrap();
         let e = crate::audit::AuditEntry::decode(&b).unwrap();
         assert_eq!(e.op, crate::audit::AUDIT_OP_FORGET);
         assert_eq!(e.snapshot.len(), 1);
@@ -12650,9 +13497,11 @@ mod tests {
         // a chain. Ledger é APPEND-ONLY: marcador no TIP (`last+1`). Morre sem
         // o fix: o checkpoint 1 some (3 elos) e a chain quebra.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_text_with("r1", "versao um", RememberOptions::default()).unwrap();
+        db.remember_text_with("r1", "versao um", RememberOptions::default())
+            .unwrap();
         let c0 = db.audit_checkpoint(1000).unwrap();
-        db.remember_text_with("r1", "versao dois", RememberOptions::default()).unwrap();
+        db.remember_text_with("r1", "versao dois", RememberOptions::default())
+            .unwrap();
         let c1 = db.audit_checkpoint(2000).unwrap();
         assert_eq!(c1, c0 + 1);
         let forget_seq = db.audit_forget("md/L3/r1", 3000, "hitl:req").unwrap();
@@ -12661,7 +13510,10 @@ mod tests {
         db.rollback_to(c0).unwrap();
         let rep = db.audit_verify().unwrap();
         assert!(rep.chain_intact, "chain quebrada pelo marcador de rollback");
-        assert_eq!(rep.entries, 4, "ckpt0 + ckpt1 + forget + marcador (nada sobrescrito)");
+        assert_eq!(
+            rep.entries, 4,
+            "ckpt0 + ckpt1 + forget + marcador (nada sobrescrito)"
+        );
         // o elo de forget sobreviveu intacto (evidência do esquecimento)
         let b = db
             .engine
@@ -12683,7 +13535,10 @@ mod tests {
         let out = db.forget_purge("fp1", "hitl:req9").unwrap();
         assert!(out.existed && out.tombstoned && out.deleted);
         assert!(out.audit_seq.is_some());
-        assert!(db.scan_prefix("md/L3/").unwrap().is_empty(), "sem ressurreição");
+        assert!(
+            db.scan_prefix("md/L3/").unwrap().is_empty(),
+            "sem ressurreição"
+        );
         // key inexistente: outcome limpo, sem erro, sem elo
         let ghost = db.forget_purge("nao/existe", "x").unwrap();
         assert!(!ghost.existed && ghost.audit_seq.is_none());
@@ -12748,8 +13603,14 @@ mod tests {
     fn error_code_branching_is_stable() {
         // ISSUE 8: o consumidor IA branqueia por código, não por string
         use crate::storage::{ErrorCode, SgdbError};
-        assert_eq!(SgdbError::Invalid("key contains # or NUL").code(), ErrorCode::KeyRejected);
-        assert_eq!(SgdbError::Invalid("no memory at key").code(), ErrorCode::NotFound);
+        assert_eq!(
+            SgdbError::Invalid("key contains # or NUL").code(),
+            ErrorCode::KeyRejected
+        );
+        assert_eq!(
+            SgdbError::Invalid("no memory at key").code(),
+            ErrorCode::NotFound
+        );
         assert_eq!(SgdbError::Storage("oob").code(), ErrorCode::Storage);
         assert_eq!(SgdbError::Corrupt.code(), ErrorCode::Corrupt);
         // Display do código é estável (contrato machine-readable)
@@ -12824,8 +13685,7 @@ mod tests {
         }
         let q = vec![0.0f32, 1.0, 2.0, 3.0];
         let dual = db.engine.bq_top_k_f32_dual(&q, 4);
-        let ids: alloc::collections::BTreeSet<u64> =
-            dual.iter().map(|(id, _)| *id).collect();
+        let ids: alloc::collections::BTreeSet<u64> = dual.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids.len(), dual.len(), "sem duplicatas: {dual:?}");
     }
 
@@ -12838,19 +13698,13 @@ mod tests {
             let path = dir.join("mean_rebuild.db");
             let _ = std::fs::remove_file(&path);
             {
-                let mut db = Sgdb::open(
-                    crate::storage::FileStorage::open(&path).unwrap(),
-                )
-                .unwrap();
+                let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
                 db.remember_semantic("k1", "a", &[1.0, 0.0]).unwrap();
                 db.remember_semantic("k2", "b", &[3.0, 0.0]).unwrap();
                 assert_eq!(db.corpus_mean(2).unwrap(), vec![2.0, 0.0]);
             }
             {
-                let db = Sgdb::open(
-                    crate::storage::FileStorage::open(&path).unwrap(),
-                )
-                .unwrap();
+                let db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
                 let mean = db.corpus_mean(2).unwrap();
                 assert_eq!(mean, vec![2.0, 0.0], "mean pós-rebuild");
             }
@@ -12893,7 +13747,11 @@ mod tests {
             .unwrap();
         let hits = db.recall(&[1.0, 0.0, 0.0, 0.0], 10).unwrap();
         assert_eq!(hits.len(), 2);
-        assert!(hits[0].key.ends_with("/A"), "conteúdo domina: {:?}", hits[0].key);
+        assert!(
+            hits[0].key.ends_with("/A"),
+            "conteúdo domina: {:?}",
+            hits[0].key
+        );
         assert!(hits[1].key.ends_with("/B"));
     }
 
@@ -12924,8 +13782,18 @@ mod tests {
             .unwrap();
         // Encontrar as chaves via scan_prefix (id_to_sk é privado)
         let all: Vec<(String, u64)> = db.scan_prefix("md/L4/").unwrap();
-        let old_key = all.iter().find(|(k, _)| k.contains("old")).unwrap().0.as_str();
-        let new_key = all.iter().find(|(k, _)| k.contains("new")).unwrap().0.as_str();
+        let old_key = all
+            .iter()
+            .find(|(k, _)| k.contains("old"))
+            .unwrap()
+            .0
+            .as_str();
+        let new_key = all
+            .iter()
+            .find(|(k, _)| k.contains("new"))
+            .unwrap()
+            .0
+            .as_str();
         db.supersede(old_key, new_key).unwrap();
         let hits = db.recall(&[1.0, 0.0, 0.0, 0.0], 10).unwrap();
         assert!(
@@ -12942,10 +13810,18 @@ mod tests {
         db.remember_semantic("a", "alpha", &[1.0, 0.0]).unwrap();
         db.remember_semantic("b", "beta", &[0.0, 1.0]).unwrap();
         db.remember_semantic("c", "gama", &[1.0, 0.01]).unwrap();
-        let h1: Vec<String> = db.recall(&[1.0, 0.0], 10).unwrap()
-            .into_iter().map(|h| h.key).collect();
-        let h2: Vec<String> = db.recall(&[1.0, 0.0], 10).unwrap()
-            .into_iter().map(|h| h.key).collect();
+        let h1: Vec<String> = db
+            .recall(&[1.0, 0.0], 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        let h2: Vec<String> = db
+            .recall(&[1.0, 0.0], 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
         assert_eq!(h1, h2, "determinístico");
     }
 
@@ -12989,7 +13865,11 @@ mod tests {
         // aparece UMA vez (antes vinha como md/L4/a e md/L2/a) e com os dois
         // votos somados, o que o poe na frente. Por isso a ordem nao e mais a
         // semantica pura — e o que a fusao existe para fazer.
-        assert_eq!(hits_hybrid.len(), 3, "hybrid com duplicata de storage key: {hits_hybrid:?}");
+        assert_eq!(
+            hits_hybrid.len(),
+            3,
+            "hybrid com duplicata de storage key: {hits_hybrid:?}"
+        );
         // Os 3 docs semânticos devem aparecer em ambas as listas
         let keys_r: Vec<&str> = hits_recall.iter().map(|h| h.key.as_str()).collect();
         let keys_h: Vec<&str> = hits_hybrid.iter().map(|h| h.key.as_str()).collect();
@@ -13000,9 +13880,11 @@ mod tests {
         // e por isso lidera. "b" e "c" mantem entre si a ordem state-first
         // (c antes de b, como no recall semantico).
         let sem_in_recall: Vec<&str> = keys_r.clone();
-        let sem_in_hybrid: Vec<&str> = keys_h.iter()
+        let sem_in_hybrid: Vec<&str> = keys_h
+            .iter()
             .filter(|k| sem_in_recall.contains(k))
-            .copied().collect();
+            .copied()
+            .collect();
         assert_eq!(
             sem_in_hybrid.len(),
             3,
@@ -13012,8 +13894,16 @@ mod tests {
             sem_in_hybrid[0], "md/L4/a",
             "quem casa nos dois streams nao subiu: {sem_in_hybrid:?}"
         );
-        let tail_r: Vec<&str> = sem_in_recall.iter().copied().filter(|k| *k != "md/L4/a").collect();
-        let tail_h: Vec<&str> = sem_in_hybrid.iter().copied().filter(|k| *k != "md/L4/a").collect();
+        let tail_r: Vec<&str> = sem_in_recall
+            .iter()
+            .copied()
+            .filter(|k| *k != "md/L4/a")
+            .collect();
+        let tail_h: Vec<&str> = sem_in_hybrid
+            .iter()
+            .copied()
+            .filter(|k| *k != "md/L4/a")
+            .collect();
         assert_eq!(tail_r, tail_h, "ordem state-first dos nao-casados mudou");
     }
 
@@ -13051,7 +13941,9 @@ mod tests {
         db.remember_text_with("s/ttl", "com ttl", RememberOptions::default())
             .unwrap();
         db.set_ttl("md/L3/s/ttl", 50).unwrap();
-        let cfg = StalenessConfig { aging_after: 10_000 };
+        let cfg = StalenessConfig {
+            aging_after: 10_000,
+        };
         let rep = db.staleness_report(100, 20, None, &cfg).unwrap();
         assert!(
             rep.iter().any(|h| {
@@ -13078,7 +13970,9 @@ mod tests {
         db.associate("md/L3/s/a", RelationKind::Contradicts, "md/L3/s/b")
             .unwrap();
         db.set_state("md/L3/s/b", MemoryState::Decayed).unwrap();
-        let cfg = StalenessConfig { aging_after: u64::MAX };
+        let cfg = StalenessConfig {
+            aging_after: u64::MAX,
+        };
         let rep = db.staleness_report(0, 20, None, &cfg).unwrap();
         let a = rep.iter().find(|h| h.key == "md/L3/s/a").expect("a");
         assert_eq!(a.level, StalenessLevel::Stale);
@@ -13300,7 +14194,9 @@ mod tests {
     #[cfg(feature = "file-storage")]
     #[test]
     fn index_fingerprint_is_stable_across_reopen() {
-        let dir = std::env::temp_dir().join("neural_sgdb_test").join("fp_reopen");
+        let dir = std::env::temp_dir()
+            .join("neural_sgdb_test")
+            .join("fp_reopen");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("mem.db");
 
@@ -13490,8 +14386,7 @@ mod tests {
             );
         }
 
-        let mut db =
-            Sgdb::open_with_snapshot(1, crate::FileStorage::open(&path).unwrap()).unwrap();
+        let mut db = Sgdb::open_with_snapshot(1, crate::FileStorage::open(&path).unwrap()).unwrap();
         assert_eq!(
             db.metrics.index_rebuilds, 1,
             "snapshot corrompido → full rebuild"
@@ -13525,8 +14420,7 @@ mod tests {
     /// de comportamento para quem chama open_with_snapshot num DB novo.
     #[test]
     fn idx1_missing_snapshot_uses_rebuild_path() {
-        let mut db =
-            Sgdb::open_with_snapshot(1, InMemory::new()).unwrap();
+        let mut db = Sgdb::open_with_snapshot(1, InMemory::new()).unwrap();
         fp_corpus(&mut db, 3);
         assert_eq!(db.metrics.index_rebuilds, 1, "sem snapshot → rebuild");
         assert_eq!(db.recovered_records(), 6, "3 L4 + 3 companions");
@@ -13576,8 +14470,12 @@ mod tests {
         // Chaves de LARGURA FIXA: a ART não suporta prefix-key (regra 4) —
         // `dr/1` seria prefixo de `dr/15`.
         for i in 0..16 {
-            db.remember_semantic(&format!("dr/{i:03}"), "corpo do doc de drift", &awkward_emb(i))
-                .unwrap();
+            db.remember_semantic(
+                &format!("dr/{i:03}"),
+                "corpo do doc de drift",
+                &awkward_emb(i),
+            )
+            .unwrap();
         }
         assert_no_mean_drift(&mut db, "apos writes");
 
@@ -13607,8 +14505,12 @@ mod tests {
     fn validate_detects_corpus_mean_sum_drift() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..4 {
-            db.remember_semantic(&format!("ds/{i:03}"), "corpo do doc de soma", &awkward_emb(i))
-                .unwrap();
+            db.remember_semantic(
+                &format!("ds/{i:03}"),
+                "corpo do doc de soma",
+                &awkward_emb(i),
+            )
+            .unwrap();
         }
         assert_no_mean_drift(&mut db, "antes da adulteracao");
 
@@ -13628,15 +14530,20 @@ mod tests {
     fn validate_detects_corpus_mean_count_mismatch() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..4 {
-            db.remember_semantic(&format!("dc/{i:03}"), "corpo do doc de contagem", &awkward_emb(i))
-                .unwrap();
+            db.remember_semantic(
+                &format!("dc/{i:03}"),
+                "corpo do doc de contagem",
+                &awkward_emb(i),
+            )
+            .unwrap();
         }
         // count 4 → 3 sem mexer na soma
         db.engine.corrupt_corpus_sums_for_test(4, 0.0, -1);
         let issues = db.validate();
         assert!(
-            issues.iter().any(|i| i.key == "corpus_sums/4"
-                && i.message == "corpus_mean count mismatch"),
+            issues
+                .iter()
+                .any(|i| i.key == "corpus_sums/4" && i.message == "corpus_mean count mismatch"),
             "divergencia de contagem tem de ser reportada: {issues:?}"
         );
     }
@@ -13777,8 +14684,12 @@ mod tests {
     fn adaptive_decisive_boundary_does_not_escalate() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         for i in 0..8 {
-            db.remember_semantic(&alloc::format!("s{i}"), "espalhado", &[1.0, i as f32, 0.0, 0.0])
-                .unwrap();
+            db.remember_semantic(
+                &alloc::format!("s{i}"),
+                "espalhado",
+                &[1.0, i as f32, 0.0, 0.0],
+            )
+            .unwrap();
         }
         let q = [1.0f32, 0.0, 0.0, 0.0];
         let a = db.recall_adaptive(&q, 3, 16).unwrap();
@@ -13847,7 +14758,8 @@ mod tests {
     #[test]
     fn adaptive_degenerate_inputs_are_safe() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic("k1", "a", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        db.remember_semantic("k1", "a", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
         let q = [1.0f32, 0.0, 0.0, 0.0];
         let a = db.recall_adaptive(&q, 0, 8).unwrap();
         assert!(a.hits.is_empty());
@@ -13892,11 +14804,10 @@ mod tests {
         let q = [1.0f32, 0.0, 0.0, 0.0];
         let a = db.recall_adaptive_scoped(&q, 3, 8, "user/ana").unwrap();
         assert_eq!(a.hits.len(), 3, "top-k completo apesar do filtro: {a:?}");
-        assert!(a.hits.iter().all(|h| h
-            .provenance
-            .as_ref()
-            .map(|p| p.scope.as_str())
-            == Some("user/ana")));
+        assert!(a
+            .hits
+            .iter()
+            .all(|h| h.provenance.as_ref().map(|p| p.scope.as_str()) == Some("user/ana")));
         assert!(!a.hits.iter().any(|h| h.key.contains("/b")));
         assert!(
             a.escalations >= 1,
@@ -13967,10 +14878,14 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1, "a dim `run` tem de ser alcançável: {hits:?}");
         assert!(db
-            .recall_lexical_dims("release unificou escopo", 5, &ScopeFilter {
-                run: Some(String::from("run/2")),
-                ..Default::default()
-            })
+            .recall_lexical_dims(
+                "release unificou escopo",
+                5,
+                &ScopeFilter {
+                    run: Some(String::from("run/2")),
+                    ..Default::default()
+                }
+            )
             .unwrap()
             .is_empty());
     }
@@ -14066,7 +14981,8 @@ mod tests {
         let mut keys = alloc::vec::Vec::new();
         for i in 0..300u64 {
             let k = alloc::format!("del-test/{i:06}");
-            db.remember_text_with(&k, &alloc::format!("doc {i} x"), RememberOptions::default()).unwrap();
+            db.remember_text_with(&k, &alloc::format!("doc {i} x"), RememberOptions::default())
+                .unwrap();
             keys.push(alloc::format!("md/L3/{}", k));
         }
         // Invariante: o reverso enxerga as MESMAS entries que o clock_index.
@@ -14075,7 +14991,10 @@ mod tests {
             for (sk, entries) in eng.sk_clocks.iter() {
                 for &(n, c) in entries {
                     assert!(
-                        eng.clock_index.get(&(n, c)).map(|v| v.iter().any(|k| k == sk)).unwrap_or(false),
+                        eng.clock_index
+                            .get(&(n, c))
+                            .map(|v| v.iter().any(|k| k == sk))
+                            .unwrap_or(false),
                         "reverso tem ({n},{c}) p/ {sk} mas clock_index não"
                     );
                 }
@@ -14090,7 +15009,10 @@ mod tests {
         {
             let eng = &db.engine;
             assert!(eng.sk_clocks.is_empty(), "reverso deve esvaziar");
-            assert!(eng.clock_index.is_empty(), "clock_index deve esvaziar (sem entradas órfas)");
+            assert!(
+                eng.clock_index.is_empty(),
+                "clock_index deve esvaziar (sem entradas órfas)"
+            );
         }
         // E o delete continua funcionando no banco vazio (idempotente).
         assert!(!db.delete(&keys[0]).unwrap());
@@ -14128,9 +15050,16 @@ mod v144_tests {
             "md/L3/auth/1".to_string()
         };
         let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
-        assert_eq!(db.authority_of(&key).unwrap(), 255, "authority deve persistir");
+        assert_eq!(
+            db.authority_of(&key).unwrap(),
+            255,
+            "authority deve persistir"
+        );
         // e a memória continua lá (authority é meta, não delete)
-        assert!(db.get(crate::MemoryLayer::L3EpisodicLong, "auth/1").unwrap().is_some());
+        assert!(db
+            .get(crate::MemoryLayer::L3EpisodicLong, "auth/1")
+            .unwrap()
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14147,11 +15076,8 @@ mod v144_tests {
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
             // escrita OPERACIONAL em L1 = tier RAM ate o checkpoint
-            let doc = crate::MemoryDoc::new(
-                crate::MemoryLayer::L1Working,
-                "op/cpu",
-                b"avx2".to_vec(),
-            );
+            let doc =
+                crate::MemoryDoc::new(crate::MemoryLayer::L1Working, "op/cpu", b"avx2".to_vec());
             db.put_operational(doc).unwrap();
             // side-table no doc RAM
             db.set_authority("md/L1/op/cpu", 200).unwrap();
@@ -14206,12 +15132,20 @@ mod v144_tests {
             db.remember_text_with(
                 "a",
                 "o quasar gira no halo distante",
-                RememberOptions { entities: &ea, ..Default::default() },
+                RememberOptions {
+                    entities: &ea,
+                    ..Default::default()
+                },
             )
             .unwrap();
-            db.remember_text_with("b", "o ledger fecha no fim do dia", RememberOptions::default())
+            db.remember_text_with(
+                "b",
+                "o ledger fecha no fim do dia",
+                RememberOptions::default(),
+            )
+            .unwrap();
+            db.associate_checked("a", RelationKind::Supports, "b")
                 .unwrap();
-            db.associate_checked("a", RelationKind::Supports, "b").unwrap();
             assert!(db.validate().is_empty(), "baseline limpo");
         }
         // restart 1: derivados reconstruídos; delete; tudo limpo
@@ -14220,16 +15154,43 @@ mod v144_tests {
             assert!(db.validate().is_empty(), "reopen limpo antes do delete");
             assert!(db.delete("md/L3/a").unwrap());
             assert!(db.validate().is_empty(), "validate limpo após delete");
-            assert!(!db.related_to("md/L3/b").iter().any(|(_, t)| t == "md/L3/a"), "aresta some");
-            assert!(!db.recall_lexical("quasar", 5).unwrap().iter().any(|h| h.key == "md/L3/a"), "lexical não ressuscita");
-            assert!(!db.recall_entities(&["svc/auth"], 5).unwrap().iter().any(|h| h.key == "md/L3/a"), "entidade não ressuscita");
+            assert!(
+                !db.related_to("md/L3/b").iter().any(|(_, t)| t == "md/L3/a"),
+                "aresta some"
+            );
+            assert!(
+                !db.recall_lexical("quasar", 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/a"),
+                "lexical não ressuscita"
+            );
+            assert!(
+                !db.recall_entities(&["svc/auth"], 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/a"),
+                "entidade não ressuscita"
+            );
         }
         // restart 2: o deletado segue morto, o vizinho vivo
         {
             let mut db = Sgdb::open(crate::storage::FileStorage::open(&path).unwrap()).unwrap();
             assert!(db.validate().is_empty(), "reopen limpo após delete");
-            assert!(db.recall_lexical("ledger", 5).unwrap().iter().any(|h| h.key == "md/L3/b"), "vizinho intacto");
-            assert!(!db.recall_lexical("quasar", 5).unwrap().iter().any(|h| h.key == "md/L3/a"), "deletado segue morto");
+            assert!(
+                db.recall_lexical("ledger", 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/b"),
+                "vizinho intacto"
+            );
+            assert!(
+                !db.recall_lexical("quasar", 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/a"),
+                "deletado segue morto"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14248,12 +15209,20 @@ mod v144_tests {
             db.remember_text_with(
                 "a",
                 "o quasar gira no halo distante",
-                RememberOptions { entities: &ea, ..Default::default() },
+                RememberOptions {
+                    entities: &ea,
+                    ..Default::default()
+                },
             )
             .unwrap();
-            db.remember_text_with("b", "o ledger fecha no fim do dia", RememberOptions::default())
+            db.remember_text_with(
+                "b",
+                "o ledger fecha no fim do dia",
+                RememberOptions::default(),
+            )
+            .unwrap();
+            db.associate_checked("a", RelationKind::Supports, "b")
                 .unwrap();
-            db.associate_checked("a", RelationKind::Supports, "b").unwrap();
             assert!(db.validate().is_empty(), "baseline limpo");
             assert!(db.delete("md/L3/a").unwrap());
             assert!(db.validate().is_empty(), "validate limpo após delete");
@@ -14262,10 +15231,31 @@ mod v144_tests {
         {
             let mut db = Sgdb::open(crate::tickv::TickvFile::open(&path).unwrap()).unwrap();
             assert!(db.validate().is_empty(), "remount limpo");
-            assert!(!db.related_to("md/L3/b").iter().any(|(_, t)| t == "md/L3/a"), "aresta some");
-            assert!(!db.recall_lexical("quasar", 5).unwrap().iter().any(|h| h.key == "md/L3/a"), "lexical não ressuscita");
-            assert!(!db.recall_entities(&["svc/auth"], 5).unwrap().iter().any(|h| h.key == "md/L3/a"), "entidade não ressuscita");
-            assert!(db.recall_lexical("ledger", 5).unwrap().iter().any(|h| h.key == "md/L3/b"), "vizinho intacto");
+            assert!(
+                !db.related_to("md/L3/b").iter().any(|(_, t)| t == "md/L3/a"),
+                "aresta some"
+            );
+            assert!(
+                !db.recall_lexical("quasar", 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/a"),
+                "lexical não ressuscita"
+            );
+            assert!(
+                !db.recall_entities(&["svc/auth"], 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/a"),
+                "entidade não ressuscita"
+            );
+            assert!(
+                db.recall_lexical("ledger", 5)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.key == "md/L3/b"),
+                "vizinho intacto"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14338,8 +15328,12 @@ mod v144_capacity_tests {
             cap: 8,
         };
         let mut db = Sgdb::open(flash).unwrap();
-        db.remember_text_with("c/2", "conteudo que estoura o teto", RememberOptions::default())
-            .unwrap();
+        db.remember_text_with(
+            "c/2",
+            "conteudo que estoura o teto",
+            RememberOptions::default(),
+        )
+        .unwrap();
         assert_eq!(db.storage_capacity(), Some(8));
         let issues = db.validate();
         assert!(
@@ -14459,7 +15453,10 @@ mod v144_causal_tests {
 
         // ── 4: trunca, e 0 = sem trilha mas o shape continua
         let one = db.recall_causal(&emb(0.2), 3, 1).unwrap();
-        assert!(one.iter().all(|c| c.ancestry.len() <= 1), "max_ancestry trunca");
+        assert!(
+            one.iter().all(|c| c.ancestry.len() <= 1),
+            "max_ancestry trunca"
+        );
         let none = db.recall_causal(&emb(0.2), 3, 0).unwrap();
         assert!(none.iter().all(|c| c.ancestry.is_empty()), "0 = sem trilha");
         assert!(
@@ -14502,8 +15499,12 @@ mod rrf_explain_tests {
         db.remember_semantic_with("b", "delta epsilon zeta", &[0.0, 1.0, 0.0, 0.0], opts("s"))
             .unwrap();
         let q = [1.0, 0.0, 0.0, 0.0];
-        let plain = db.recall_hybrid_rrf_scoped(&q, "alpha gamma", 5, "s").unwrap();
-        let expl = db.recall_hybrid_rrf_explained_scoped(&q, "alpha gamma", 5, "s").unwrap();
+        let plain = db
+            .recall_hybrid_rrf_scoped(&q, "alpha gamma", 5, "s")
+            .unwrap();
+        let expl = db
+            .recall_hybrid_rrf_explained_scoped(&q, "alpha gamma", 5, "s")
+            .unwrap();
         assert_eq!(
             keys(&plain),
             expl.iter().map(|(h, _)| h.key.clone()).collect::<Vec<_>>(),
@@ -14545,10 +15546,14 @@ mod rrf_explain_tests {
     #[test]
     fn rrf_explain_scoped_honors_scope() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic_with("a", "alpha beta", &[1.0, 0.0], opts("proj/x")).unwrap();
-        db.remember_semantic_with("b", "alpha beta", &[1.0, 0.0], opts("proj/y")).unwrap();
+        db.remember_semantic_with("a", "alpha beta", &[1.0, 0.0], opts("proj/x"))
+            .unwrap();
+        db.remember_semantic_with("b", "alpha beta", &[1.0, 0.0], opts("proj/y"))
+            .unwrap();
         let q = [1.0, 0.0];
-        let x = db.recall_hybrid_rrf_explained_scoped(&q, "alpha", 5, "proj/x").unwrap();
+        let x = db
+            .recall_hybrid_rrf_explained_scoped(&q, "alpha", 5, "proj/x")
+            .unwrap();
         // keys sao CANONICAS (`md/L4/a`), nao a crua do remember; o escopo vive
         // na meta, nao na key — por isso a assercao e por sufixo.
         assert!(x.iter().any(|(h, _)| h.key.ends_with("/a")));
@@ -14560,9 +15565,13 @@ mod rrf_explain_tests {
         // (L4 e L2 sao storage keys distintas — ver o teste acima), entao ele e
         // exercitado direto na fusao: a mesma lista nos dois streams dobra.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_semantic_with("a", "alpha beta gamma", &[1.0, 0.0], opts("s")).unwrap();
+        db.remember_semantic_with("a", "alpha beta gamma", &[1.0, 0.0], opts("s"))
+            .unwrap();
         let sem = db.recall_scoped(&[1.0, 0.0], 5, "s").unwrap();
-        assert!(!sem.is_empty(), "semantic recall vazio: teste nao exercita nada");
+        assert!(
+            !sem.is_empty(),
+            "semantic recall vazio: teste nao exercita nada"
+        );
         let doubled = Sgdb::rrf_fuse_explained(sem.clone(), sem.clone(), 5, 60.0);
         assert!(!doubled.is_empty());
         for (h, br) in &doubled {
@@ -14606,14 +15615,13 @@ mod rrf_explain_tests {
         let sem = vec![bare_hit("s1"), bare_hit("s2")];
         let lex = vec![bare_hit("s2"), bare_hit("s3")];
         let classic = Sgdb::rrf_fuse(sem.clone(), lex.clone(), 5, 60.0);
-        let neutral = Sgdb::rrf_fuse_weighted(
-            sem.clone(),
-            lex.clone(),
-            5,
-            60.0,
-            RrfWeights::default(),
+        let neutral =
+            Sgdb::rrf_fuse_weighted(sem.clone(), lex.clone(), 5, 60.0, RrfWeights::default());
+        assert_eq!(
+            keys(&classic),
+            keys(&neutral),
+            "1.0/1.0 mudou o ranking classico"
         );
-        assert_eq!(keys(&classic), keys(&neutral), "1.0/1.0 mudou o ranking classico");
         assert_eq!(
             classic.iter().map(|h| h.score).collect::<Vec<_>>(),
             neutral.iter().map(|h| h.score).collect::<Vec<_>>(),
@@ -14639,14 +15647,20 @@ mod rrf_explain_tests {
             60.0,
             RrfWeights::default(),
         );
-        assert_eq!(neutral[0].0.key, "w", "sem peso, o ruido semantico ganha o topo");
+        assert_eq!(
+            neutral[0].0.key, "w",
+            "sem peso, o ruido semantico ganha o topo"
+        );
 
         let lex_first = Sgdb::rrf_fuse_weighted_explained(
             sem.clone(),
             lex.clone(),
             20,
             60.0,
-            RrfWeights { semantic: 0.1, lexical: 1.0 },
+            RrfWeights {
+                semantic: 0.1,
+                lexical: 1.0,
+            },
         );
         assert_eq!(lex_first[0].0.key, "a", "peso lexical nao recuperou o topo");
 
@@ -14661,10 +15675,19 @@ mod rrf_explain_tests {
             let sum = br.semantic.map(|c| c.weight).unwrap_or(0.0)
                 + br.lexical.map(|c| c.weight).unwrap_or(0.0);
             assert!((br.fused - sum).abs() < 1e-6, "fused != soma dos votos");
-            assert_eq!(br.weights, RrfWeights { semantic: 0.1, lexical: 1.0 });
+            assert_eq!(
+                br.weights,
+                RrfWeights {
+                    semantic: 0.1,
+                    lexical: 1.0
+                }
+            );
             assert_eq!(br.fused, h.score);
         }
-        let w = lex_first.iter().find(|(h, _)| h.key == "w").expect("w sumiu");
+        let w = lex_first
+            .iter()
+            .find(|(h, _)| h.key == "w")
+            .expect("w sumiu");
         assert!(
             w.1.semantic.is_some() && w.1.lexical.is_some(),
             "w deveria carregar os dois votos no breakdown"
@@ -14673,9 +15696,24 @@ mod rrf_explain_tests {
 
     #[test]
     fn weighted_rrf_rejects_bad_weights() {
-        assert!(RrfWeights { semantic: -1.0, lexical: 1.0 }.validate().is_err());
-        assert!(RrfWeights { semantic: f32::NAN, lexical: 1.0 }.validate().is_err());
-        assert!(RrfWeights { semantic: 0.0, lexical: 0.0 }.validate().is_err());
+        assert!(RrfWeights {
+            semantic: -1.0,
+            lexical: 1.0
+        }
+        .validate()
+        .is_err());
+        assert!(RrfWeights {
+            semantic: f32::NAN,
+            lexical: 1.0
+        }
+        .validate()
+        .is_err());
+        assert!(RrfWeights {
+            semantic: 0.0,
+            lexical: 0.0
+        }
+        .validate()
+        .is_err());
         assert!(RrfWeights::default().validate().is_ok());
         assert!(RrfWeights::uniform().validate().is_ok());
         let mut db = Sgdb::open(InMemory::new()).unwrap();
@@ -14684,7 +15722,10 @@ mod rrf_explain_tests {
             "x",
             3,
             "s",
-            RrfWeights { semantic: 0.0, lexical: 0.0 },
+            RrfWeights {
+                semantic: 0.0,
+                lexical: 0.0,
+            },
         );
         assert!(err.is_err(), "recall aceitou fusao sem sinal");
     }
@@ -14728,7 +15769,11 @@ mod conditional_write_tests {
             }
             other => panic!("create_only nao recusou: {other:?}"),
         }
-        assert_eq!(payload(&mut db, "k1"), "primeiro", "create_only sobrescreveu");
+        assert_eq!(
+            payload(&mut db, "k1"),
+            "primeiro",
+            "create_only sobrescreveu"
+        );
         assert_eq!(db.version_of("k1").unwrap().as_deref(), Some(v1.as_str()));
     }
 
@@ -14741,7 +15786,13 @@ mod conditional_write_tests {
         ));
         let v1 = db.version_of("k2").unwrap().expect("versao");
         // versao errada -> conflito, sem escrita
-        match db.remember_text_if_match("k2", "estado B", Some("versao-que-nao-existe"), false, opts("s")) {
+        match db.remember_text_if_match(
+            "k2",
+            "estado B",
+            Some("versao-que-nao-existe"),
+            false,
+            opts("s"),
+        ) {
             Ok(ConditionalWrite::Conflict { current_version }) => {
                 assert_eq!(current_version.as_deref(), Some(v1.as_str()));
             }
@@ -14762,8 +15813,14 @@ mod conditional_write_tests {
     fn create_only_and_expect_version_are_exclusive() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let err = db.remember_text_if_match("k3", "x", Some("v"), true, opts("s"));
-        assert!(matches!(err, Err(SgdbError::Invalid(_))), "os dois modos juntos passaram");
-        assert!(payload(&mut db, "k3").is_empty(), "recusa nao pode escrever");
+        assert!(
+            matches!(err, Err(SgdbError::Invalid(_))),
+            "os dois modos juntos passaram"
+        );
+        assert!(
+            payload(&mut db, "k3").is_empty(),
+            "recusa nao pode escrever"
+        );
     }
     #[test]
     fn hybrid_fuses_one_memory_once_instead_of_one_per_storage_key() {
@@ -14775,20 +15832,27 @@ mod conditional_write_tests {
         db.remember_semantic_with("dup/a", "alpha beta gamma", &[1.0, 0.0], opts("s"))
             .unwrap();
         let q = [1.0, 0.0];
-        let hits = db.recall_hybrid_rrf_scoped(&q, "alpha gamma", 5, "s").unwrap();
+        let hits = db
+            .recall_hybrid_rrf_scoped(&q, "alpha gamma", 5, "s")
+            .unwrap();
         let keys: Vec<&String> = hits.iter().map(|h| &h.key).collect();
         assert_eq!(
             keys.iter().filter(|k| k.ends_with("/a")).count(),
             1,
             "o mesmo dado apareceu mais de uma vez: {keys:?}"
         );
-        assert!(hits.iter().any(|h| h.key == "md/L4/dup/a"), "primario ausente: {keys:?}");
+        assert!(
+            hits.iter().any(|h| h.key == "md/L4/dup/a"),
+            "primario ausente: {keys:?}"
+        );
         assert!(
             !hits.iter().any(|h| h.key.starts_with("md/L2/")),
             "companion virou hit separado em vez de voto: {keys:?}"
         );
         // e o hit UNICO recebeu OS DOIS votos
-        let expl = db.recall_hybrid_rrf_explained_scoped(&q, "alpha gamma", 5, "s").unwrap();
+        let expl = db
+            .recall_hybrid_rrf_explained_scoped(&q, "alpha gamma", 5, "s")
+            .unwrap();
         let (h, br) = expl
             .iter()
             .find(|(h, _)| h.key == "md/L4/dup/a")
@@ -14834,20 +15898,32 @@ mod changes_since_tests {
         assert!(!p1.more);
 
         let p2 = db.changes_since(cursor, 10).unwrap();
-        assert!(p2.changes.is_empty(), "feed repetiu mudancas: {:?}", p2.changes);
+        assert!(
+            p2.changes.is_empty(),
+            "feed repetiu mudancas: {:?}",
+            p2.changes
+        );
         assert_eq!(p2.next_cursor, cursor);
 
         let v_before = db.version_of("c1").unwrap().unwrap();
         db.remember_text_with("c1", "segundo", opts("s")).unwrap();
         let p3 = db.changes_since(cursor, 10).unwrap();
-        assert_eq!(p3.changes.len(), 1, "mesma memoria como N itens: {:?}", p3.changes);
+        assert_eq!(
+            p3.changes.len(),
+            1,
+            "mesma memoria como N itens: {:?}",
+            p3.changes
+        );
         assert_eq!(p3.changes[0].key, "md/L3/c1");
         assert_eq!(
             p3.changes[0].version_id,
             db.version_of("c1").unwrap().unwrap(),
             "feed nao aponta para a versao corrente"
         );
-        assert_ne!(p3.changes[0].version_id, v_before, "versao nao mudou na reescrita?");
+        assert_ne!(
+            p3.changes[0].version_id, v_before,
+            "versao nao mudou na reescrita?"
+        );
     }
 
     #[test]
@@ -14896,7 +15972,8 @@ mod changes_since_tests {
         // do cursor nao repete o tombstone. Mutacao provada: se o feed omitir a
         // delecao (ou marcar deleted=false), este teste falha.
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        db.remember_text_with("gone", "vai sumir", opts("s")).unwrap();
+        db.remember_text_with("gone", "vai sumir", opts("s"))
+            .unwrap();
         let mid = db.memory_id("gone").unwrap().unwrap();
         let vid = db.version_of("gone").unwrap().unwrap();
         let baseline = db.changes_since(0, 100).unwrap().next_cursor;
@@ -14914,22 +15991,28 @@ mod changes_since_tests {
         let again = db.changes_since(page.next_cursor, 100).unwrap();
         assert!(
             !again.changes.iter().any(|c| c.key == "md/L3/gone"),
-            "tombstone repetiu apos retomar: {:?}", again.changes
+            "tombstone repetiu apos retomar: {:?}",
+            again.changes
         );
         // idempotencia: deletar de novo nao inventa outro tombstone visivel
         assert!(!db.delete("gone").unwrap());
         let once = db.changes_since(baseline, 100).unwrap();
         assert_eq!(
-            once.changes.iter().filter(|c| c.key == "md/L3/gone").count(),
+            once.changes
+                .iter()
+                .filter(|c| c.key == "md/L3/gone")
+                .count(),
             1,
-            "tombstone duplicado: {:?}", once.changes
+            "tombstone duplicado: {:?}",
+            once.changes
         );
     }
 
     /// v1.7.0: a cadeia de resolucao cobre L4/L5 (medido: L3 custava >5%).
     fn sem_write(db: &mut Sgdb, key: &str, text: &str) -> RememberOutcome {
         let emb = crate::demo_embed(text);
-        db.remember_semantic_with(key, text, &emb, l3_opts()).unwrap()
+        db.remember_semantic_with(key, text, &emb, l3_opts())
+            .unwrap()
     }
 
     fn l3_opts() -> RememberOptions<'static> {
@@ -14956,10 +16039,18 @@ mod changes_since_tests {
         );
         let _second = sem_write(&mut db, "k", "v2");
         let (latest, chain) = db.resolution_chain(&chain_key).unwrap();
-        assert_eq!(chain.len(), 1, "overwrite de L4 deve registrar 1 resolucao: {chain:?}");
+        assert_eq!(
+            chain.len(),
+            1,
+            "overwrite de L4 deve registrar 1 resolucao: {chain:?}"
+        );
         assert_eq!(latest, chain[0].tick);
         assert_eq!(chain[0].lost_votes, 1);
-        assert!(chain[0].reason.contains("supersedes"), "reason: {}", chain[0].reason);
+        assert!(
+            chain[0].reason.contains("supersedes"),
+            "reason: {}",
+            chain[0].reason
+        );
         // append-only: outra versao nao sobrescreve o record anterior
         let _third = sem_write(&mut db, "k", "v3");
         let (latest3, chain3) = db.resolution_chain(&chain_key).unwrap();
@@ -14983,24 +16074,42 @@ mod changes_since_tests {
     fn v170_changes_since_with_resolution_is_opt_in_and_shares_cursor() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         let out = sem_write(&mut db, "k", "v1");
-        let mid = db.meta(&out.storage_key).unwrap().unwrap().memory_id.clone();
+        let mid = db
+            .meta(&out.storage_key)
+            .unwrap()
+            .unwrap()
+            .memory_id
+            .clone();
         let _ = sem_write(&mut db, "k", "v2");
 
         let plain = db.changes_since(0, 1000).unwrap();
-        assert!(plain.resolutions.is_empty(), "default nao pode trazer resolucoes");
+        assert!(
+            plain.resolutions.is_empty(),
+            "default nao pode trazer resolucoes"
+        );
         let with = db.changes_since_with(0, 1000, true).unwrap();
-        assert_eq!(plain.changes, with.changes, "stream de docs deve ser identico");
+        assert_eq!(
+            plain.changes, with.changes,
+            "stream de docs deve ser identico"
+        );
         assert_eq!(plain.next_cursor, with.next_cursor);
         assert_eq!(with.resolutions.len(), 1, "{:?}", with.resolutions);
         let r = &with.resolutions[0];
         assert_eq!(r.memory_id, mid);
-        assert_eq!(r.key, out.storage_key, "key deve ser a storage key da memoria");
+        assert_eq!(
+            r.key, out.storage_key,
+            "key deve ser a storage key da memoria"
+        );
         assert_eq!(r.latest_tick, r.tick);
         assert_eq!(r.lost_votes, 1);
 
         // retomar do cursor nao repete a resolucao
         let again = db.changes_since_with(with.next_cursor, 1000, true).unwrap();
-        assert!(again.resolutions.is_empty(), "cursor repetiu resolucao: {:?}", again.resolutions);
+        assert!(
+            again.resolutions.is_empty(),
+            "cursor repetiu resolucao: {:?}",
+            again.resolutions
+        );
 
         // paginacao por tick: nenhum tick sai em duas paginas e o cursor cobre ambos
         let mut cursor = 0u64;
@@ -15036,13 +16145,17 @@ mod changes_since_tests {
     fn v170_attention_lifecycle_and_validation() {
         use crate::attention::{AttentionClass, AttentionState};
         let mut db = Sgdb::open(InMemory::new()).unwrap();
-        let out = db.remember_text_with("k", "patch subiu?", l3_opts()).unwrap();
+        let out = db
+            .remember_text_with("k", "patch subiu?", l3_opts())
+            .unwrap();
         let key = out.storage_key.clone();
 
         // sem registro = sem marcacao (nao inventa estado)
         assert!(db.attention_of(&key).unwrap().is_none());
 
-        let rec = db.set_attention(&key, AttentionClass::Verify, 1_000, "checar deploy").unwrap();
+        let rec = db
+            .set_attention(&key, AttentionClass::Verify, 1_000, "checar deploy")
+            .unwrap();
         assert_eq!(rec.due_at, 1_000);
         assert!(rec.set_tick > 0);
 
@@ -15054,23 +16167,45 @@ mod changes_since_tests {
 
         let overdue = db.list_attention(1_000, None, false, 20).unwrap();
         assert_eq!(overdue.counts.overdue, 1);
-        assert_eq!(overdue.items[0].record.state_at(1_000), AttentionState::Overdue);
+        assert_eq!(
+            overdue.items[0].record.state_at(1_000),
+            AttentionState::Overdue
+        );
         // filtro por classe
-        assert_eq!(db.list_attention(1_000, Some(AttentionClass::Urgent), false, 20).unwrap().items.len(), 0);
+        assert_eq!(
+            db.list_attention(1_000, Some(AttentionClass::Urgent), false, 20)
+                .unwrap()
+                .items
+                .len(),
+            0
+        );
 
         // ack fecha e e idempotente; a listagem default exclui fechadas
         let acked = db.ack_attention(&key, 2_000).unwrap();
         assert_eq!(acked.ack_tick, 2_000);
         let again = db.ack_attention(&key, 3_000).unwrap();
         assert_eq!(again.ack_tick, 2_000, "ack nao pode reescrever o tick");
-        assert_eq!(db.list_attention(9_999, None, false, 20).unwrap().items.len(), 0);
+        assert_eq!(
+            db.list_attention(9_999, None, false, 20)
+                .unwrap()
+                .items
+                .len(),
+            0
+        );
         let with_ack = db.list_attention(9_999, None, true, 20).unwrap();
         assert_eq!(with_ack.items.len(), 1);
-        assert_eq!(with_ack.items[0].record.state_at(9_999), AttentionState::Acknowledged);
+        assert_eq!(
+            with_ack.items[0].record.state_at(9_999),
+            AttentionState::Acknowledged
+        );
 
         // key inexistente e reason longa sao erro acionavel
-        assert!(db.set_attention("md/L3/nope", AttentionClass::Watch, 0, "").is_err());
-        assert!(db.set_attention(&key, AttentionClass::Watch, 0, &"x".repeat(513)).is_err());
+        assert!(db
+            .set_attention("md/L3/nope", AttentionClass::Watch, 0, "")
+            .is_err());
+        assert!(db
+            .set_attention(&key, AttentionClass::Watch, 0, &"x".repeat(513))
+            .is_err());
         assert!(db.ack_attention("md/L3/nope", 1).is_err());
 
         // delete limpa a side-table (sem orfa)
@@ -15098,7 +16233,8 @@ mod changes_since_tests {
             .into_iter()
             .map(|h| h.key)
             .collect();
-        db.set_attention(&a.storage_key, AttentionClass::Critical, 0, "bloqueia").unwrap();
+        db.set_attention(&a.storage_key, AttentionClass::Critical, 0, "bloqueia")
+            .unwrap();
         let after: Vec<String> = db
             .recall_lexical("gato", 5)
             .unwrap()

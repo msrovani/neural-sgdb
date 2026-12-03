@@ -314,7 +314,9 @@ impl IndexSnapshot {
                 .get(off..off.checked_add(dl).ok_or("dllen overflow")?)
                 .ok_or("trunc ldoc_len")?;
             off += dl;
-            let doc: String = core::str::from_utf8(db).map_err(|_| "utf8 ldoc_len")?.into();
+            let doc: String = core::str::from_utf8(db)
+                .map_err(|_| "utf8 ldoc_len")?
+                .into();
             let l = rd_u32(data, off).ok_or("trunc doclen")?;
             off += 4;
             lexical_doc_len.push((doc, l));
@@ -505,7 +507,7 @@ impl Idx2Header {
             return Err(Idx2Error);
         }
         // coerência: n_parts cobre total_len com chunks de chunk_len
-        let expect = total.div_ceil(chunk) ;
+        let expect = total.div_ceil(chunk);
         if expect != parts {
             return Err(Idx2Error);
         }
@@ -521,7 +523,11 @@ impl Idx2Header {
 
 /// Fatia o blob IDX1 em chunks + header (v1.2.0 c).
 pub fn idx2_split(blob: &[u8], written_at: u64, chunk_len: usize) -> (Idx2Header, Vec<Vec<u8>>) {
-    let chunk_len = if chunk_len == 0 { IDX2_CHUNK_LEN } else { chunk_len };
+    let chunk_len = if chunk_len == 0 {
+        IDX2_CHUNK_LEN
+    } else {
+        chunk_len
+    };
     let n_parts = blob.len().div_ceil(chunk_len).max(1);
     let header = Idx2Header {
         fingerprint: {
@@ -672,22 +678,29 @@ mod tests {
         bad.corpus_counts = vec![(8, 1), (16, 1)];
         let bad_enc = bad.encode();
         // re-encode manual: decode direto falha na coerência
-        assert!(IndexSnapshot::decode(&bad_enc).is_err() || {
-            // o encode acima é válido (4==2 seria falsamente coerente só se
-            // dims mudasse junto); força o mismatch de comprimento:
-            let mut bad2 = s;
-            bad2.indexed_dims = vec![8, 16];
-            bad2.corpus_counts = vec![(8, 1)];
-            IndexSnapshot::decode(&bad2.encode()).is_err()
-        });
+        assert!(
+            IndexSnapshot::decode(&bad_enc).is_err() || {
+                // o encode acima é válido (4==2 seria falsamente coerente só se
+                // dims mudasse junto); força o mismatch de comprimento:
+                let mut bad2 = s;
+                bad2.indexed_dims = vec![8, 16];
+                bad2.corpus_counts = vec![(8, 1)];
+                IndexSnapshot::decode(&bad2.encode()).is_err()
+            }
+        );
     }
-
 
     // ---- v1.2.0 (c): paginação IDX2 ----
 
     #[test]
     fn idx2_header_roundtrip_and_coherence() {
-        let h = Idx2Header { fingerprint: 9, written_at: 10, total_len: 700, chunk_len: 256, n_parts: 3 };
+        let h = Idx2Header {
+            fingerprint: 9,
+            written_at: 10,
+            total_len: 700,
+            chunk_len: 256,
+            n_parts: 3,
+        };
         let d = Idx2Header::decode(&h.encode()).unwrap();
         assert_eq!(d, h);
         // coerência: total 700 / chunk 256 = 3 partes (ceil)
@@ -698,7 +711,13 @@ mod tests {
         assert!(Idx2Header::decode(&bad.encode()).is_err());
         // chunk=0 / parts=0 / parts acima do teto → erro
         for (c, p) in [(0u32, 1u32), (256, 0), (256, (IDX2_MAX_PARTS + 1) as u32)] {
-            let bad = Idx2Header { fingerprint: 0, written_at: 0, total_len: 256, chunk_len: c, n_parts: p };
+            let bad = Idx2Header {
+                fingerprint: 0,
+                written_at: 0,
+                total_len: 256,
+                chunk_len: c,
+                n_parts: p,
+            };
             assert!(Idx2Header::decode(&bad.encode()).is_err());
         }
         // truncado/hostil → erro, nunca panica
@@ -777,7 +796,8 @@ mod tests {
     /// Chave acima do MAX_KLEN no wire → erro, nunca alocação gigante
     /// (mesma disciplina de bounds de `limits.rs`).
     #[test]
-    fn idx1_oversized_key_rejected() {        // encoda manualmente um klen maior que MAX_KLEN
+    fn idx1_oversized_key_rejected() {
+        // encoda manualmente um klen maior que MAX_KLEN
         let mut enc = Vec::new();
         enc.extend_from_slice(IDX_MAGIC);
         enc.push(IDX_VERSION);

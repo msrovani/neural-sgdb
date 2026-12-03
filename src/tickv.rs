@@ -150,9 +150,7 @@ pub struct ScanResult {
 
 /// Verdadeiro se o header tem forma de tickv (`TKL` + 'V' | 1 | 0).
 fn hdr_shaped(hdr: &[u8]) -> bool {
-    hdr.len() >= 4
-        && &hdr[0..3] == MAGIC_PREFIX
-        && (hdr[3] == b'V' || hdr[3] == 1 || hdr[3] == 0)
+    hdr.len() >= 4 && &hdr[0..3] == MAGIC_PREFIX && (hdr[3] == b'V' || hdr[3] == 1 || hdr[3] == 0)
 }
 
 /// Varre um volume TKLV (arquivo ou região) e reconstrói o índice — port do
@@ -241,11 +239,7 @@ pub fn scan_volume(data: &[u8]) -> ScanResult {
 /// é necessário). Qualquer anomalia → `None` → fallback `scan_volume`.
 /// Resultado de um mount a partir do checkpoint (evita `type_complexity`).
 #[cfg(feature = "file-storage")]
-type MountResult = (
-    BTreeMap<String, Vec<u8>>,
-    BTreeMap<String, u64>,
-    u64,
-);
+type MountResult = (BTreeMap<String, Vec<u8>>, BTreeMap<String, u64>, u64);
 
 #[cfg(feature = "file-storage")]
 fn try_mount_from_ckpt(data: &[u8]) -> Option<MountResult> {
@@ -290,7 +284,10 @@ fn try_mount_from_ckpt(data: &[u8]) -> Option<MountResult> {
     let (ckpt_off, ckpt_end, body) = ckpt?;
     // o ckpt só é válido se for o ÚLTIMO record do volume (nada após além de
     // zeros/0xFF de EOF) — senão há appends posteriores não indexados (stale)
-    if !data[ckpt_end as usize..].iter().all(|&b| b == 0 || b == 0xFF) {
+    if !data[ckpt_end as usize..]
+        .iter()
+        .all(|&b| b == 0 || b == 0xFF)
+    {
         return None;
     }
     if body.len() < 24 || &body[0..4] != b"TKCK" {
@@ -399,16 +396,13 @@ pub struct TickvFile {
 
 /// AUD-W1-10: chamadas de `sync_all` feitas por `sync_durable`.
 #[cfg(all(test, feature = "file-storage"))]
-static TICKV_SYNC_CALLS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static TICKV_SYNC_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "file-storage")]
 impl TickvFile {
     /// Modo legado v1.1: open+flush POR operação (janela de crash mínima,
     /// custo máximo). `durability() == Flushed`.
-    pub fn open(
-        path: impl AsRef<std::path::Path>,
-    ) -> Result<Self, crate::storage::SgdbError> {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, crate::storage::SgdbError> {
         let path = path.as_ref().to_path_buf();
         // HOT TEST v1.1 (2026-08-13): paridade com FileStorage — criar o
         // diretório pai para que o append lazy não falhe com volume ausente.
@@ -488,7 +482,8 @@ impl TickvFile {
     fn flush_buffered(&mut self) -> Result<(), crate::storage::SgdbError> {
         use std::io::Write;
         if let Some(f) = self.buffered.as_mut() {
-            f.flush().map_err(|_| crate::storage::SgdbError::Storage("flush buffered"))
+            f.flush()
+                .map_err(|_| crate::storage::SgdbError::Storage("flush buffered"))
         } else {
             Ok(())
         }
@@ -502,11 +497,8 @@ impl TickvFile {
         // Modo buffered: flush ANTES do ckpt — o ckpt só é o "último record"
         // válido se todos os records anteriores já estão no arquivo.
         self.flush_buffered()?;
-        let entries: Vec<(String, u64)> = self
-            .offsets
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
+        let entries: Vec<(String, u64)> =
+            self.offsets.iter().map(|(k, v)| (k.clone(), *v)).collect();
         let body = encode_ckpt(self.append_off, &entries);
         self.append(CKPT_KEY.as_bytes(), &body)?;
         self.flush_buffered()?;
@@ -541,7 +533,8 @@ impl TickvFile {
         let ckpt_rec = encode_record(CKPT_KEY.as_bytes(), &encode_ckpt(append_off, &entries));
         f.write_all(&ckpt_rec)
             .map_err(|_| crate::storage::SgdbError::Storage("compact write"))?;
-        f.flush().map_err(|_| crate::storage::SgdbError::Storage("compact flush"))?;
+        f.flush()
+            .map_err(|_| crate::storage::SgdbError::Storage("compact flush"))?;
         drop(f);
         // troca atômica (Windows: MoveFileEx replace)
         std::fs::rename(&tmp, &self.path)
@@ -583,7 +576,8 @@ impl TickvFile {
                 .map_err(|_| crate::storage::SgdbError::Storage("seek invalidate"))?;
             f.write_all(&[0u8])
                 .map_err(|_| crate::storage::SgdbError::Storage("write invalidate"))?;
-            f.flush().map_err(|_| crate::storage::SgdbError::Storage("flush invalidate"))
+            f.flush()
+                .map_err(|_| crate::storage::SgdbError::Storage("flush invalidate"))
         } else {
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
@@ -594,7 +588,8 @@ impl TickvFile {
                 .map_err(|_| crate::storage::SgdbError::Storage("seek invalidate"))?;
             f.write_all(&[0u8])
                 .map_err(|_| crate::storage::SgdbError::Storage("write invalidate"))?;
-            f.flush().map_err(|_| crate::storage::SgdbError::Storage("flush invalidate"))
+            f.flush()
+                .map_err(|_| crate::storage::SgdbError::Storage("flush invalidate"))
         }
     }
 
@@ -605,7 +600,9 @@ impl TickvFile {
         #[cfg(test)]
         if self.fail_next_append {
             self.fail_next_append = false;
-            return Err(crate::storage::SgdbError::Storage("injected append failure"));
+            return Err(crate::storage::SgdbError::Storage(
+                "injected append failure",
+            ));
         }
         let rec = encode_record(key, val);
         let off = self.append_off;
@@ -623,7 +620,8 @@ impl TickvFile {
                 .map_err(|_| crate::storage::SgdbError::Storage("open append"))?;
             f.write_all(&rec)
                 .map_err(|_| crate::storage::SgdbError::Storage("write"))?;
-            f.flush().map_err(|_| crate::storage::SgdbError::Storage("flush"))?;
+            f.flush()
+                .map_err(|_| crate::storage::SgdbError::Storage("flush"))?;
         }
         self.append_off += rec.len() as u64;
         Ok(off)
@@ -710,7 +708,10 @@ impl crate::storage::Storage for TickvFile {
             .get(&String::from_utf8_lossy(key).into_owned())
             .cloned())
     }
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::storage::SgdbError> {
+    fn scan_prefix(
+        &mut self,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::storage::SgdbError> {
         let p = String::from_utf8_lossy(prefix).into_owned();
         let mut out = Vec::new();
         for (k, v) in self.map.iter() {
@@ -790,7 +791,10 @@ mod tests {
         assert_eq!(scan.corrupt, 0);
         assert!(!scan.truncated);
         assert_eq!(scan.map.get("md/L2/a"), None); // tombstoned
-        assert_eq!(scan.map.get("md/L2/b").map(|v| v.as_slice()), Some(&b"2"[..]));
+        assert_eq!(
+            scan.map.get("md/L2/b").map(|v| v.as_slice()),
+            Some(&b"2"[..])
+        );
     }
 
     #[test]
@@ -815,13 +819,19 @@ mod tests {
         let mut data = encode_record(b"k1", b"v1");
         data.extend_from_slice(b"\x00"); // 1-byte torn tail
         let scan = scan_volume(&data);
-        assert!(scan.truncated, "cauda parcial < 16B deveria marcar truncated");
+        assert!(
+            scan.truncated,
+            "cauda parcial < 16B deveria marcar truncated"
+        );
         assert_eq!(scan.map.get("k1").map(|v| v.as_slice()), Some(&b"v1"[..]));
         // 15 bytes de lixo não-tickv → corrupt + cauda parcial (não é EOF)
         let mut data2 = encode_record(b"k2", b"v2");
         data2.extend_from_slice(&[0xAAu8; 15]); // 15B não-checável como header
         let scan2 = scan_volume(&data2);
-        assert!(scan2.truncated, "cauda parcial de 15B deveria marcar truncated");
+        assert!(
+            scan2.truncated,
+            "cauda parcial de 15B deveria marcar truncated"
+        );
         // os 15B nunca são lidos como header (faltam 1B p/ HEADER) → corrupt 0
         assert_eq!(scan2.corrupt, 0);
     }
@@ -924,7 +934,9 @@ mod tests {
     fn open_creates_missing_parent_dir() {
         // HOT TEST v1.1: paridade com FileStorage — o append lazy falhava
         // quando o diretório pai não existia; `open` deve criá-lo.
-        let dir = std::env::temp_dir().join("neural_sgdb_test").join("tickv_nested_hot");
+        let dir = std::env::temp_dir()
+            .join("neural_sgdb_test")
+            .join("tickv_nested_hot");
         let path = dir.join("sub").join("vol.tk");
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = TickvFile::open(&path).unwrap();
@@ -951,7 +963,7 @@ mod tests {
             s.put(b"k2", b"v2").unwrap();
             s.put(b"k1", b"v1b").unwrap(); // overwrite (invalid in-place)
             s.delete(b"k2").unwrap(); // tombstone
-            // Em sessão: mapa correto mesmo sem flush explícito.
+                                      // Em sessão: mapa correto mesmo sem flush explícito.
             assert_eq!(s.get(b"k1").unwrap(), Some(b"v1b".to_vec()));
             assert_eq!(s.get(b"k2").unwrap(), None);
             // sync_durable flusha o buffer (o que está no handle vai ao arquivo).
@@ -1103,7 +1115,8 @@ mod tests {
         {
             let mut s = TickvFile::open(&path).unwrap();
             for i in 0..100 {
-                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes()).unwrap();
+                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes())
+                    .unwrap();
             }
             s.delete(b"k/000").unwrap();
             s.checkpoint().unwrap();
@@ -1121,7 +1134,7 @@ mod tests {
             assert_eq!(s.offsets.len(), 99);
             assert!(s.get(b"k/001").unwrap().is_some());
             assert!(s.get(b"k/000").unwrap().is_none()); // tombstone
-            // append pós-fast-mount não corrompe nada
+                                                         // append pós-fast-mount não corrompe nada
             s.put(b"k/999", b"v999").unwrap();
             s.checkpoint().unwrap();
         }
@@ -1195,7 +1208,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let mut s: Box<dyn Storage> = Box::new(TickvFile::open(&path).unwrap());
-            assert!(s.supports_compact(), "TickvFile deve declarar compactacao real");
+            assert!(
+                s.supports_compact(),
+                "TickvFile deve declarar compactacao real"
+            );
             for i in 0..100 {
                 s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes())
                     .unwrap();
@@ -1232,14 +1248,18 @@ mod tests {
         {
             let mut s = TickvFile::open(&path).unwrap();
             for i in 0..100 {
-                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes()).unwrap();
+                s.put(format!("k/{i:03}").as_bytes(), format!("v{i}").as_bytes())
+                    .unwrap();
             }
             for i in (0..100).step_by(2) {
                 s.delete(format!("k/{i:03}").as_bytes()).unwrap(); // 50 tombstones
             }
             before_len = std::fs::metadata(&path).unwrap().len();
             s.compact().unwrap();
-            assert!(std::fs::metadata(&path).unwrap().len() < before_len, "compact deveria encolher");
+            assert!(
+                std::fs::metadata(&path).unwrap().len() < before_len,
+                "compact deveria encolher"
+            );
             // fast-mount no mesmo arquivo compactado
             let raw = std::fs::read(&path).unwrap();
             let (m, o, _) = try_mount_from_ckpt(&raw).expect("ckpt pós-compact deveria montar");
@@ -1300,7 +1320,10 @@ mod tests {
             off += rec.len() as u64;
             data.extend_from_slice(&rec);
         }
-        data.extend_from_slice(&encode_record(CKPT_KEY.as_bytes(), &encode_ckpt(off, &entries)));
+        data.extend_from_slice(&encode_record(
+            CKPT_KEY.as_bytes(),
+            &encode_ckpt(off, &entries),
+        ));
         // mount válido funciona
         let (m, o, a) = try_mount_from_ckpt(&data).expect("ckpt válido deveria montar");
         assert_eq!(m.len(), 50);
@@ -1368,7 +1391,8 @@ mod tests {
         {
             let mut s = TickvFile::open(&path).unwrap();
             for i in 0..20 {
-                s.put(format!("k/{i:02}").as_bytes(), format!("v{i}").as_bytes()).unwrap();
+                s.put(format!("k/{i:02}").as_bytes(), format!("v{i}").as_bytes())
+                    .unwrap();
             }
             s.checkpoint().unwrap();
         }
@@ -1379,7 +1403,11 @@ mod tests {
             let mut s = TickvFile::open(&p2).unwrap(); // nunca panics
             for i in 0..20 {
                 if let Some(v) = s.get(format!("k/{i:02}").as_bytes()).unwrap() {
-                    assert_eq!(v, format!("v{i}").into_bytes(), "dado sobrevivente divergiu");
+                    assert_eq!(
+                        v,
+                        format!("v{i}").into_bytes(),
+                        "dado sobrevivente divergiu"
+                    );
                 }
             }
             let _ = std::fs::remove_file(&p2);
@@ -1425,8 +1453,10 @@ mod tests {
             a.put(k.as_bytes(), v.as_bytes()).unwrap();
             b.put(k.as_bytes(), v.as_bytes()).unwrap();
         }
-        assert_eq!(a.scan_prefix(b"md/L2/").unwrap().len(),
-                   b.scan_prefix(b"md/L2/").unwrap().len());
+        assert_eq!(
+            a.scan_prefix(b"md/L2/").unwrap().len(),
+            b.scan_prefix(b"md/L2/").unwrap().len()
+        );
         let _ = std::fs::remove_file(&path);
     }
 

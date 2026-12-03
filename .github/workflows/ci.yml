@@ -18,7 +18,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch tip)
         with:
           targets: x86_64-unknown-none
+          components: rustfmt
       - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+
+      # v1.7.6-fix: a arvore passou por um commit isolado de `fmt` e agora o
+      # estilo e' gate (antes `cargo fmt --check` ficava fora — o drift
+      # acumulado chegava a 70 arquivos).
+      - name: fmt (deny drift)
+        run: cargo fmt --all -- --check
 
       - name: cargo test (default)
         run: cargo test

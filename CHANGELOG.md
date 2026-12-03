@@ -4,6 +4,10 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+Nada em arvore.
+
 ## [1.7.8] — 2026-12-03 (auditoria tríade: half-write, NaN no rescore, hybrid dedupe, teto NO read do MCP)
 
 ### Corrigido
@@ -28,6 +32,10 @@ All notable changes to this project. Format based on
   memória — o hit semântico é `md/L4/<id>` e o lexical é o companion
   `md/L2/<id>`. Dedupe pela MESMA regra da 1.5.10 (`fusion_key`, `rel ?? key`),
   reusada (não duplicada). Teste: `hybrid_dedupes_by_memory_not_by_key`.
+
+> Nota do merge: o remote pousou uma OUTRA seção `[1.7.8]` logo abaixo
+> (higiene de gate + adversarial na matriz + perf medida) — as duas correntes
+> de trabalho são independentes e ambas com gates RODADOS, não leitura.
 - **V-4 — `.idx` não-confiado sem validação de faixa**: um `vlen`/`rec_off`
   mentiroso (CRC32 recalculável) chegava a `read_value`, que aloca
   `12 + key.len() + vlen` ANTES de revalidar — até 4 GiB de alocação, e o
@@ -78,6 +86,65 @@ All notable changes to this project. Format based on
   reabastece após filtros.
 - `wire_fuzz` cobre 11 wire types (prosa de `ci.yml`/`AGENTS.md`/`codemap.md`
   atualizada de 9/10 para 11).
+
+*(Sessão do remote — higiene de gate + adversarial na matriz + perf medida, integrada ao mesmo release; os itens de no-std gate e clippy const-assert abaixo foram achados INDEPENDENTEMENTE pelas duas sessões.)*
+
+O release gate do 1.7.6 estava **vermelho** ao ser rodado numa máquina limpa:
+20/21 grupos verdes e `no-std-tests` falhando no **compile**. Cada item abaixo
+foi verificado pelo caminho real (gate rodado, não leitura).
+
+### Fixed
+
+- **`no-std-tests` quebrado (release gate redondo)**: `tests/adversarial.rs`
+  importava `TickvFile`/`FileStorage` sem gate, então
+  `cargo test --no-default-features` nem compilava o alvo — o grupo inteiro
+  morria antes de rodar um teste. O arquivo (usa fs/threads/FileStorage) passa
+  a ser `#![cfg(feature = "file-storage")]`, como os outros alvos de teste que
+  tocam disco.
+- **`FileStorage::open` limpava `index_dirty` mesmo quando `write_index`
+  falhava**: o `.idx` ficava velho no disco e o flag dizia "limpo" — silencioso
+  até o próximo open pagar replay. Agora o flag só limpa em sucesso e a falha
+  é logada com o path (o drop tenta de novo).
+- **PID do lock do DB escrito com `let _ =`**: o PID é diagnóstico, mas no
+  fallback de FS sem lock de arquivo é o ÚNICO sinal — escrita/fync falhando em
+  silêncio liberava um segundo `open`. Passa a logar com contexto.
+- **Sanitizador de side-tables órfãs contava falha como sucesso**: cinco
+  `let _ = storage.delete(...)` incrementavam `orphans_removed` mesmo quando o
+  delete era recusado — o log afirmava "sanitizada" para uma órfã que voltaria
+  no próximo open. Agora separa `orphans_removed`/`orphans_failed` e loga as
+  duas contagens.
+
+### Changed (performance, medida)
+
+- **`LexicalIndex::search` sem alocar por doc e sem ordenar o pool inteiro**
+  (C2.2): o grounding (`matched_terms`) era coletado num `Vec<String>` para
+  CADA doc do pool (~10k allocs por query) e o ranking ordenava o `BTreeMap`
+  inteiro. Agora o acumulador só pontua, os termos casados são derivados apenas
+  para os **k** hits devolvidos, e o top-k usa `select_nth_unstable_by` (O(n))
+  + `sort` dos k escolhidos. `bench_hotpaths`, `BENCH_N=10000`, 10 hits:
+  **25,2 ms → 13,8 ms por query lexical (1,8×)**, ranking idêntico —
+  `top_k_selection_matches_full_sort_with_ties` prova que
+  `search(k)` ≡ `search(todos)[..k]` inclusive no empate (score igual → key
+  asc). O custo restante é o `key.clone()` + `BTreeMap` por posting casado
+  (próximo passo: interning de doc-id; não entrou nesta rodada).
+
+### Added
+
+- **`adversarial` na matriz e no release gate**: os 13 testes (12 antes) só
+  rodavam de carona em `cargo test --features p2p`; a matriz não tinha chave
+  própria, então um teste sumindo/ignorado era invisível. `gate-all.sh` mede
+  **10** gates agora (`adversarial: 13/0`).
+- **Prova de profundidade no framing JSON-RPC**
+  (`deeply_nested_json_line_is_rejected_by_depth_limit_not_abort`): 10k níveis
+  de array (20 KB, bem abaixo do `MCP_MAX_LINE` de 8 MiB) têm de virar `Err`
+  do parser — o teto de linha não protege profundidade; quem protege é o limite
+  de recursão do `serde_json` (128). Se alguém ligar
+  `unbounded_depth`/`disable_recursion_limit`, o teste vira stack overflow.
+- **`cargo fmt --check` como gate** (CI + release gate), com o commit isolado
+  de formatação que a árvore devia: 1165 hunks em 70 arquivos. Sem mudança
+  semântica; contagens idênticas antes e depois.
+- Matriz (árvore pré-merge, pré-auditoria-tríade): lib **517**, p2p **533**, no_std **433**, multi_agent **21**,
+  adversarial **13**, hot test **236/0**.
 
 ## [1.7.7] — 2026-12-01 (auditoria de fronteira: doutrina local e telepatia)
 

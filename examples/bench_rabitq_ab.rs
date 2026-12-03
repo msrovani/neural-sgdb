@@ -26,7 +26,9 @@ fn main() {
     let mut cvectors: Vec<Vec<f32>> = Vec::with_capacity(VECS);
     let mut centers: Vec<Vec<f32>> = Vec::with_capacity(CLUSTERS);
     for c in 0..CLUSTERS {
-        let mut st = (c as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut st = (c as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(1);
         let mut center = vec![0f32; DIM];
         for x in center.iter_mut() {
             st = st.wrapping_mul(1103515245).wrapping_add(12345);
@@ -58,7 +60,10 @@ fn main() {
     }
 
     for (name, vectors) in [("clusters densos", &cvectors), ("espalhado", &spread)] {
-        println!("--- corpus: {name} ({} vetores, {DIM}-dim) ---", vectors.len());
+        println!(
+            "--- corpus: {name} ({} vetores, {DIM}-dim) ---",
+            vectors.len()
+        );
         run_corpus(name, vectors);
         println!();
     }

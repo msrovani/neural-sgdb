@@ -161,8 +161,12 @@ fn attempt_with(
     db.set_entities(&u, &[te.as_str()]).expect("trilha u");
     db.set_entities(&a, &[te.as_str()]).expect("trilha a");
     // a lição aponta para a evidência que a produziu (P3: reflection grounding)
-    db.associate_checked(&u, neural_sgdb::RelationKind::DerivedFrom, &strat_key(class, strategy))
-        .expect("derived_from da estrategia");
+    db.associate_checked(
+        &u,
+        neural_sgdb::RelationKind::DerivedFrom,
+        &strat_key(class, strategy),
+    )
+    .expect("derived_from da estrategia");
     if learn {
         // CONTRASTE: o desfecho move importance E confidence, para cima ou
         // para baixo (não é só reforço positivo do vencedor).
@@ -193,12 +197,7 @@ fn attempt_routed(db: &mut Sgdb, class: &str, task: &str, learn: bool, now: u64)
 
 /// A EXPLORAÇÃO é decisão do HOST (o core nunca explora sozinho): uma
 /// tentativa por braço, para que o desfecho de cada um fique na memória.
-fn run_exploration(
-    db: &mut Sgdb,
-    learn: bool,
-    label: &str,
-    clock: &mut u64,
-) -> Vec<Attempt> {
+fn run_exploration(db: &mut Sgdb, learn: bool, label: &str, clock: &mut u64) -> Vec<Attempt> {
     let mut log = Vec::new();
     for class in CLASSES {
         for s in STRATEGIES {
@@ -240,7 +239,10 @@ fn sr_of(log: &[Attempt], class: &str) -> (usize, usize) {
 }
 
 fn pct(ok: usize, total: usize) -> String {
-    format!("{ok}/{total} ({:.0}%)", 100.0 * ok as f64 / total.max(1) as f64)
+    format!(
+        "{ok}/{total} ({:.0}%)",
+        100.0 * ok as f64 / total.max(1) as f64
+    )
 }
 
 fn main() {
@@ -387,10 +389,7 @@ fn main() {
         rep.check(
             &format!("contraste[{class}]: o braco que falha DESCE abaixo do inicial"),
             l_i < init.0 && l_c < init.1,
-            format!(
-                "inicial=({}, {}) final=({l_i}, {l_c})",
-                init.0, init.1
-            ),
+            format!("inicial=({}, {}) final=({l_i}, {l_c})", init.0, init.1),
         );
     }
 
@@ -429,7 +428,9 @@ fn main() {
     let resposta = traj.text_of(&a).expect("texto do desfecho");
     rep.check(
         "trilha: o episodio e VERBATIM (tarefa e desfecho crus, nada extraido)",
-        pedido.contains("probe-verbatim") && resposta.contains("grep-first") && resposta.contains("falha"),
+        pedido.contains("probe-verbatim")
+            && resposta.contains("grep-first")
+            && resposta.contains("falha"),
         format!("u={pedido:?} a={resposta:?}"),
     );
     let tentativas_braco = traj
