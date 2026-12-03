@@ -686,14 +686,14 @@ impl ResolutionRecord {
         }
         let tick = u64::from_le_bytes(data[4..12].try_into().map_err(|_| "tick decode")?);
 
-        let mut off = 12;
+        let mut off: usize = 12;
         // winner_memory_id
-        if off + 2 > data.len() {
+        if off.checked_add(2usize).ok_or("truncated winner_memory_id len")? > data.len() {
             return Err("truncated winner_memory_id len");
         }
         let mw_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "mw len decode")?) as usize;
         off += 2;
-        if off + mw_len > data.len() {
+        if off.checked_add(mw_len).ok_or("truncated winner_memory_id")? > data.len() {
             return Err("truncated winner_memory_id");
         }
         let winner_memory_id = String::from(core::str::from_utf8(&data[off..off + mw_len])
@@ -701,12 +701,12 @@ impl ResolutionRecord {
         off += mw_len;
 
         // winner_version_id
-        if off + 2 > data.len() {
+        if off.checked_add(2usize).ok_or("truncated winner_version_id len")? > data.len() {
             return Err("truncated winner_version_id len");
         }
         let vv_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "vv len decode")?) as usize;
         off += 2;
-        if off + vv_len > data.len() {
+        if off.checked_add(vv_len).ok_or("truncated winner_version_id")? > data.len() {
             return Err("truncated winner_version_id");
         }
         let winner_version_id = String::from(core::str::from_utf8(&data[off..off + vv_len])
@@ -714,19 +714,19 @@ impl ResolutionRecord {
         off += vv_len;
 
         // lost_votes
-        if off + 8 > data.len() {
+        if off.checked_add(8usize).ok_or("truncated lost_votes")? > data.len() {
             return Err("truncated lost_votes");
         }
         let lost_votes = u64::from_le_bytes(data[off..off + 8].try_into().map_err(|_| "lost_votes decode")?);
         off += 8;
 
         // reason
-        if off + 2 > data.len() {
+        if off.checked_add(2usize).ok_or("truncated reason len")? > data.len() {
             return Err("truncated reason len");
         }
         let r_len = u16::from_le_bytes(data[off..off + 2].try_into().map_err(|_| "r len decode")?) as usize;
         off += 2;
-        if off + r_len > data.len() {
+        if off.checked_add(r_len).ok_or("truncated reason")? > data.len() {
             return Err("truncated reason");
         }
         let reason = String::from(core::str::from_utf8(&data[off..off + r_len])
@@ -911,9 +911,16 @@ impl MemoryMeta {
                 return Err("parent id too long");
             }
         }
-        // O VectorClock tem 8 slots fixos; overflow acima disso e impossivel
-        // pela construcao do crate (nao ha onde couber o nono no NMD1).
-        if self.clock_overflow.len() > 8 {
+        // Audit-triade V-1 (A-1b): o overflow do relogio e bounded por
+        // `MAX_OVERFLOW_NODES` (256 nos u8 - 8 fixos = 248), e
+        // `VectorClock::set_counter` REGISTRA nos 9..=255 no overflow. O
+        // comentario antigo ("impossivel >8 pela construcao") era FALSO — e
+        // `persist_meta` copia `doc.clock.overflow` inteiro para a meta, entao
+        // recusar >8 quebrava a persistencia da meta de qualquer doc com
+        // relogio de 9+ nos (o NMD1 perde o overflow por design; a meta e
+        // exatamente onde ele sobrevive). O wire MDM1 comporta: `noverflow`
+        // e u16 desde sempre e o decode nunca teve cap.
+        if self.clock_overflow.len() > MAX_OVERFLOW_NODES {
             return Err("clock overflow too large");
         }
         if !fits(&self.scope_dims.user)
@@ -950,7 +957,7 @@ impl MemoryMeta {
         let mut off = 5;
         let id_len = rd_u16(data, off).ok_or("trunc idlen")? as usize;
         off += 2;
-        if off + id_len > data.len() {
+        if off.checked_add(id_len).ok_or("trunc id")? > data.len() {
             return Err("trunc id");
         }
         let memory_id: String =
@@ -970,7 +977,7 @@ impl MemoryMeta {
         for _ in 0..nparents {
             let plen = rd_u16(data, off).ok_or("trunc plen")? as usize;
             off += 2;
-            if off + plen > data.len() {
+            if off.checked_add(plen).ok_or("trunc parent")? > data.len() {
                 return Err("trunc parent");
             }
             parent_ids.push(core::str::from_utf8(&data[off..off + plen]).map_err(|_| "utf8 p")?.into());
@@ -990,7 +997,7 @@ impl MemoryMeta {
         let version_id = if ver >= 2 {
             let vid_len = rd_u16(data, off).ok_or("trunc vidlen")? as usize;
             off += 2;
-            if off + vid_len > data.len() {
+            if off.checked_add(vid_len).ok_or("trunc vid")? > data.len() {
                 return Err("trunc vid");
             }
             let vid = core::str::from_utf8(&data[off..off + vid_len]).map_err(|_| "utf8 vid")?;
@@ -1011,7 +1018,7 @@ impl MemoryMeta {
         let scope = if ver >= 4 {
             let slen = rd_u16(data, off).ok_or("trunc scopelen")? as usize;
             off += 2;
-            if off + slen > data.len() {
+            if off.checked_add(slen).ok_or("trunc scope")? > data.len() {
                 return Err("trunc scope");
             }
             let s = core::str::from_utf8(&data[off..off + slen]).map_err(|_| "utf8 scope")?;
@@ -1028,7 +1035,7 @@ impl MemoryMeta {
             for _ in 0..nent {
                 let elen = rd_u16(data, off).ok_or("trunc entlen")? as usize;
                 off += 2;
-                if off + elen > data.len() {
+                if off.checked_add(elen).ok_or("trunc entity")? > data.len() {
                     return Err("trunc entity");
                 }
                 ents.push(core::str::from_utf8(&data[off..off + elen])
@@ -1049,7 +1056,7 @@ impl MemoryMeta {
             if clen == 0 {
                 None
             } else {
-                if off + clen > data.len() {
+                if off.checked_add(clen).ok_or("trunc content_type")? > data.len() {
                     return Err("trunc content_type");
                 }
                 let s = core::str::from_utf8(&data[off..off + clen]).map_err(|_| "utf8 ct")?;
@@ -1066,7 +1073,7 @@ impl MemoryMeta {
             for d in dims.iter_mut() {
                 let llen = rd_u16(data, off).ok_or("trunc scopedimlen")? as usize;
                 off += 2;
-                if off + llen > data.len() {
+                if off.checked_add(llen).ok_or("trunc scopedim")? > data.len() {
                     return Err("trunc scopedim");
                 }
                 *d = String::from(
@@ -1076,7 +1083,7 @@ impl MemoryMeta {
             }
             let mlen = rd_u16(data, off).ok_or("trunc modelidlen")? as usize;
             off += 2;
-            if off + mlen > data.len() {
+            if off.checked_add(mlen).ok_or("trunc modelid")? > data.len() {
                 return Err("trunc modelid");
             }
             let mid = String::from(

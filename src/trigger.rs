@@ -67,6 +67,25 @@ impl TriggerRule {
         out
     }
 
+    /// Audit-triade A-8: validação do wire ANTES de serializar — `pattern`,
+    /// contagem e cada namespace são u16 no TRG1; acima de 65.535 o header
+    /// mentia e a regra ficava ilegível (classe AUD-W1-02). Inatingível hoje
+    /// (`set_trigger` valida cada campo ≤ MAX_KLEN), mas a API é pública.
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.pattern.len() > u16::MAX as usize {
+            return Err("trigger pattern too long");
+        }
+        if self.namespaces.len() > u16::MAX as usize {
+            return Err("too many trigger namespaces");
+        }
+        for ns in &self.namespaces {
+            if ns.len() > u16::MAX as usize {
+                return Err("trigger namespace too long");
+            }
+        }
+        Ok(self.encode())
+    }
+
     /// Decodifica com bounds-check em cada campo (nunca panics; entrada
     /// truncada/corrompida/namespace vazio → `None`). Devolve bytes consumidos.
     pub fn decode(data: &[u8]) -> Option<(Self, usize)> {

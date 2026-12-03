@@ -96,7 +96,11 @@ fn battery1_attack(path: &std::path::Path, rep: &mut Report) {
 
     // ── 1.4 recall com k=0 / k gigante ─────────────────────────────────────
     let r = db.recall(&emb(10), 0);
-    rep.check("recall k=0 não panics (ok/vazio)", r.is_ok(), format!("{r:?}"));
+    // Audit-triade A-5: a LIB promove k=0 para 1 (`k.max(1)` em
+    // `recall_impl_probe`) — "ok/vazio" estava ERRADO, pode vir 1 hit. O
+    // contrato D6 ("k=0 é erro") é da superfície MCP, que recusa antes de
+    // chegar aqui (`mcp_server.rs`).
+    rep.check("recall k=0 não panics (ok; k=0 → k=1 na lib)", r.is_ok(), format!("{r:?}"));
     let r = db.recall(&emb(10), usize::MAX);
     rep.check("recall k=MAX não panics (ok)", r.is_ok(), format!("{r:?}"));
 

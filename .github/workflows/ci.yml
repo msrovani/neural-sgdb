@@ -65,7 +65,13 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit --deny warnings
-          (cd crates/nsgdb-embed && cargo audit --deny warnings)
+          # Audit-triade A-24: `crates/nsgdb-embed` NÃO tem lock commitado —
+          # o `cargo audit` sem lockfile falha. Gera o do DEFAULT (só a dep
+          # de path, barato) antes de auditar. LIMITE HONESTO: as deps
+          # opcionais (candle/tokenizers) continuam fora do lock; auditar a
+          # feature `candle` exige um lock gerado COM ela (árvore pesada —
+          # decisão separada de CI/cache).
+          (cd crates/nsgdb-embed && cargo generate-lockfile && cargo audit --deny warnings)
 
       # v1.4.5: o conector host ficou no contrato de 4 tools desde o 1.4.3 e
       # `assert_contract` recusava o servidor PROPRIO — sem ninguem rodar os
@@ -98,7 +104,7 @@ jobs:
       # CI nunca o rodava — a garantia de "decode bounds-checked" era por
       # inspeção. Aqui ela vira CONTÍNUA: qualquer decode que panicar derruba o
       # build em vez de esperar alguém rodar na mão.
-      - name: wire_fuzz (property test dos 9 tipos wire)
+      - name: wire_fuzz (property test dos 11 tipos wire)
         run: cargo test --release --lib wire_fuzz -- --nocapture
 
       # NOTA (achado rodando o gate, v1.4.5): a primeira versao deste step era

@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.6 (agentic MCP contract 1.7.6):** Vocabulário ÚNICO
+**Shipped crate is 1.7.8 (agentic MCP contract 1.7.8):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -359,7 +359,7 @@ pagination + RAG size caps, ART prefix-key rejection (`has_prefix_conflict`).
 P2 (committed `feat(v1.0): …P2-*…`): CRDT convergence in random topologies
 (P2-1), governance docs + ADRs 0001–0006 (P2-2), `health()`/`validate()` +
 signed-transport reference flow (P2-3), central wire-codec fuzz harness
-`src/wire_fuzz.rs` over all **9** wire types (P2-4 + AUD1), layered multi-AI telepathy
+`src/wire_fuzz.rs` over all **11** wire types (P2-4 + AUD1), layered multi-AI telepathy
 mesh (P2-5). MCP server now exposes `health`/`validate` tools; new p2p
 examples: `mesh_simulation`, `signed_peer`. Matriz: **193+1 / 239+1 / 148+1**,
 no_std gate ok. `.freebuff/` is tool state — gitignored, never commit.
@@ -1309,8 +1309,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                   # doc gate (P0-
   `[Console]::Error.WriteLine`. **instalação**: [`docs/MCP.md`](docs/MCP.md);
   reload: [`docs/MCP-RELOAD.md`](docs/MCP-RELOAD.md).
 - **Wire-codec fuzz harness** (`src/wire_fuzz.rs`, P2-4): the single LCG
-  never-panic/roundtrip/truncation gate over ALL **9** wire types (NMD1, MDR1,
-  MDM1, CFL1, AUD1, MDLT, MSNP, SignedEnvelope, CrdtState). A enumeração do
+  never-panic/roundtrip/truncation gate over ALL **11** wire types (NMD1, MDR1,
+  MDM1, CFL1, AUD1, IDX1, MDLT, MSNP, SignedEnvelope, CrdtState, TMB2). A enumeração do
   module-doc tem de bater com os decoders de fato chamados no teste: o `AUD1`
   (v1.1.10) entrou no harness e a lista continuou dizendo 8 — adicionar um tipo
   wire é adicioná-lo AQUI (mais o `prop_tests` do próprio módulo) e manter a
@@ -1727,7 +1727,16 @@ independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
   mascaram UTF-8 e quebram âncoras de comparação byte a byte (compare via
   bytes .NET, não via strings de console). `examples/mcp_client.rs` está
   double-encoded no disco — âncoras de edição devem usar os bytes como
-  estão (e um cleanup de encoding é pendência estética).
+  estão (e um cleanup de encoding é pendência estética). **`cmd /c "... &
+  echo %errorlevel%"` é GREEN FALSO**: o `%errorlevel%` expande em PARSE
+  time (valor antigo), não depois do comando — a rodada da auditoria
+  tríade viu `DEFAULT=0` num cargo test que tinha 1 falha. Delayed
+  expansion: `cmd /v:on /c "... & echo !errorlevel!"` (ou
+  `$LASTEXITCODE` direto no PowerShell, sem redirecionar stderr para o
+  pipeline — o `2>&1` em NativeCommandError devolve -1 cosmético). E a
+  mesma rodada provou o inverso: `git diff --check` pega inserções CRLF
+  num arquivo que o índice trata como LF (`mcp_server.rs`) — normalizar
+  byte-a-byte antes do commit.
 
 ## Fix 1.6.1 — drift de numeros vivos no cabecalho (2026-11-27)
 

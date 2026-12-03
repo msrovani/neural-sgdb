@@ -117,7 +117,9 @@ pub enum Durability {
 
 /// Backend plugável. Semântica: append-log power-loss safe — `put` idempotente,
 /// `delete` grava tombstone; o crate garante CRC + recuperação de crash sobre
-/// qualquer impl que siga essa semântica.
+/// qualquer impl que siga essa semântica. **Valor vazio == tombstone**
+/// (`put(k, b"")` apaga) — o MESMO contrato nos três backends entregues
+/// (`FileStorage`/`TickvFile`/`InMemory`/`SnapshotStorage`, bughunt #11).
 /// Resultado de `scan_prefix`: pares (key, val) em ordem lexicográfica.
 /// Alias evita `type_complexity` no trait público (API estável).
 pub type ScanResult = Vec<(Vec<u8>, Vec<u8>)>;
@@ -366,7 +368,13 @@ impl Storage for SnapshotStorage {
         "snapshot"
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
-        self.map.insert(key.to_vec(), val.to_vec());
+        // Audit-triade A-11: valor vazio == tombstone (bughunt #11, mesmo
+        // contrato de FileStorage/TickvFile/InMemory).
+        if val.is_empty() {
+            self.map.remove(key);
+        } else {
+            self.map.insert(key.to_vec(), val.to_vec());
+        }
         Ok(())
     }
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
@@ -418,7 +426,14 @@ impl Storage for InMemory {
         )
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
-        self.map.insert(key.to_vec(), val.to_vec());
+        // Audit-triade A-11: valor vazio == tombstone (bughunt #11, mesmo
+        // contrato de FileStorage/TickvFile) — antes `Some(b"")` em RAM vs
+        // `None` em disco para o MESMO DB.
+        if val.is_empty() {
+            self.map.remove(key);
+        } else {
+            self.map.insert(key.to_vec(), val.to_vec());
+        }
         Ok(())
     }
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
@@ -656,10 +671,18 @@ impl DbLock {
 #[cfg(feature = "file-storage")]
 impl Drop for DbLock {
     fn drop(&mut self) {
-        // Ordem importa: solta o lock (fecha o handle) e so depois remove o
-        // arquivo, senao outro processo pode abrir o mesmo path no meio.
-        self.file.take();
+        // Audit-triade V-6: remove o lock file ENQUANTO o lock ainda está
+        // vivo. A ordem antiga (soltar o flock e SÓ DEPOIS remover) tinha uma
+        // janela TOCTOU: B faz `open`+`try_lock` no path entre o `take()` e o
+        // `remove_file`; o `remove_file` deslinkava o inode de B, e um
+        // terceiro processo fazia `create_new` (path livre) e lockava um
+        // inode NOVO — dois donos do "lock exclusivo". Unlink com o lock
+        // vivo: quem abriu antes continua no MESMO inode (e o lock dele é o
+        // que ele mesmo criou); quem abrir depois cria um novo e entra na
+        // fila normal. Funciona no Windows: o default de `share_mode` do std
+        // inclui FILE_SHARE_DELETE (doc de `OpenOptionsExt`).
         let _ = std::fs::remove_file(&self.path);
+        self.file.take();
         if let Ok(mut held) = held_lock_paths().lock() {
             held.retain(|p| p != &self.path);
         }
@@ -865,7 +888,20 @@ impl FileStorage {
             off += 16;
             let key = data.get(off..off + klen)?.to_vec();
             off += klen;
-            if rec_off.saturating_add(12) > file_len {
+            // Audit-triade V-4: o `.idx` é entrada NÃO-confiada (o CRC dele é
+            // `crc32` sem chave — quem escreve no diretório forja e recalcula).
+            // Um `vlen`/`rec_off` mentiroso chegava a `read_value`, que aloca
+            // `12 + key.len() + vlen` ANTES de revalidar o record — até 4 GiB
+            // de alocação com um `.idx` forjado (e o valor REAL virava `None`:
+            // dado vivo escondido). Mesmos checks do `replay_tail` (:930-941).
+            if vlen as usize > MAX_VLEN {
+                return None;
+            }
+            let body_end = rec_off
+                .saturating_add(12)
+                .saturating_add(klen as u64)
+                .saturating_add(vlen as u64);
+            if body_end > file_len {
                 return None;
             }
             index.insert(key, IndexEntry { off: rec_off, vlen });
@@ -1684,6 +1720,31 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Audit-triade A-11: `put(k, b"")` == delete em TODOS os backends
+    /// entregues — o contrato do bughunt #11 era implementado só em
+    /// `FileStorage`/`TickvFile`; `InMemory`/`SnapshotStorage` guardavam
+    /// `Some(b"")` (o mesmo DB com semântica diferente por backend).
+    #[test]
+    fn put_empty_value_is_consistent_delete_on_all_backends() {
+        let mut ram = InMemory::new();
+        ram.put(b"k", b"v").unwrap();
+        ram.put(b"k", b"").unwrap();
+        assert!(ram.get(b"k").unwrap().is_none(), "InMemory: vazio == delete");
+        assert!(
+            ram.scan_prefix(b"k").unwrap().is_empty(),
+            "InMemory: o scan também não ressuscita"
+        );
+
+        let mut snap = SnapshotStorage::new();
+        snap.put(b"k", b"v").unwrap();
+        snap.put(b"k", b"").unwrap();
+        assert!(snap.get(b"k").unwrap().is_none(), "Snapshot: vazio == delete");
+        assert!(
+            snap.scan_prefix(b"k").unwrap().is_empty(),
+            "Snapshot: o scan também não ressuscita"
+        );
+    }
+
     // ── Fault-injection: recovery determinístico (maturation P2) ─────────────
     // Helper: escreve bytes crus no arquivo (simula crash/corrupção)
     #[cfg(feature = "file-storage")]
@@ -2041,17 +2102,25 @@ mod tests {
         SPY_PUT_MANYS.store(0, core::sync::atomic::Ordering::SeqCst);
         let boxed: Box<dyn Storage> = Box::new(DispatchSpy { inner: InMemory::new() });
         let mut db = crate::Sgdb::open(boxed).unwrap();
-        // L1 é tier RAM — o checkpoint flusha via `put_many` (MG4)
+        // L1 é tier RAM: o put grava a side-table EAGER (v1.4.4: side-table
+        // persistente implica doc persistente) como UM put_many — fix V-1,
+        // que também tornou doc+meta um lote único — e o checkpoint flusha o
+        // doc da RAM como OUTRO put_many (MG4).
         db.put(crate::memory_doc::MemoryDoc::new(
             crate::memory_doc::MemoryLayer::L1Working,
             "last_user",
             b"oi".to_vec(),
         ))
         .unwrap();
+        let meta_batches = SPY_PUT_MANYS.load(core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            meta_batches, 1,
+            "o put eager da meta de L0/L1 é UM put_many (fix V-1)"
+        );
         db.checkpoint().unwrap();
         assert_eq!(
             SPY_PUT_MANYS.load(core::sync::atomic::Ordering::SeqCst),
-            1,
+            meta_batches + 1,
             "checkpoint deve chegar ao backend como UM put_many (batch MG4)"
         );
         db.compact().unwrap();
@@ -2299,6 +2368,45 @@ mod tests {
         // E o dado continua acessível pelo offset.
         let got = s.get(b"md/L4/0500").unwrap().expect("key viva");
         assert_eq!(got.len(), payload.len());
+    }
+
+    /// Audit-triade V-4: um `.idx` forjado (o CRC dele é `crc32` SEM chave —
+    /// quem escreve no diretório recalcula) com `vlen` mentiroso não pode
+    /// esconder o valor vivo nem pedir 4 GiB de alocação em `read_value`.
+    /// Com o fix, `load_index` recusa o entry e o open cai no recovery
+    /// completo, que reconstrói o índice do log. Mutação: voltar os checks
+    /// de `vlen`/faixa faz `get` devolver `None` (dado vivo invisível).
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn forged_idx_vlen_falls_back_to_full_recovery() {
+        let p = tmp_path("fz_forged_idx.db");
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let idx = dir.join("fz_forged_idx.db.idx");
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            s.put(b"k", b"v").unwrap();
+        } // Drop grava o `.idx`
+        assert!(idx.exists(), "o side-file de índice deveria existir");
+        // Forja o entry único: mesmo layout, `vlen = u32::MAX`, CRC do
+        // footer recalculado. Layout: [MAGIC8][tail u64][count u64] +
+        // count×[klen u32][off u64][vlen u32][key] + [crc32 u32] → o vlen
+        // começa em 24 + 4 + 8.
+        let mut data = std::fs::read(&idx).unwrap();
+        let vlen_at = 24 + 4 + 8;
+        data[vlen_at..vlen_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let n = data.len();
+        let crc = crc32(&data[..n - 4]).to_le_bytes();
+        data[n - 4..n].copy_from_slice(&crc);
+        std::fs::write(&idx, &data).unwrap();
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            assert_eq!(
+                s.get(b"k").unwrap(),
+                Some(b"v".to_vec()),
+                "o recovery completo tem de reconstruir o valor do log"
+            );
+        }
+        let _ = std::fs::remove_file(&p);
     }
 
     /// AUD-W2-03 — paridade byte-a-byte depois do reopen, inclusive payload

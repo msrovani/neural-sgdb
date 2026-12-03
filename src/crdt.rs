@@ -62,6 +62,9 @@ impl MemoryDelta {
         Ok(out)
     }
 
+    /// Audit-triade A-22: PANICA (`expect`) em overflow de wire — conveniência
+    /// de testes/goldens, não rota de produção (use `try_encode`).
+    #[doc(hidden)]
     pub fn encode(&self) -> Vec<u8> {
         self.try_encode().expect("delta wire overflow")
     }
@@ -102,6 +105,9 @@ impl MemorySnapshot {
         Ok(out)
     }
 
+    /// Audit-triade A-22: PANICA (`expect`) em overflow de wire — conveniência
+    /// de testes/goldens, não rota de produção (use `try_encode`).
+    #[doc(hidden)]
     pub fn encode(&self) -> Vec<u8> {
         self.try_encode().expect("snapshot wire overflow")
     }
@@ -350,6 +356,9 @@ impl SignedEnvelope {
         Ok(out)
     }
 
+    /// Audit-triade A-22: PANICA (`expect`) em overflow de wire — conveniência
+    /// de testes/goldens, não rota de produção (use `try_encode`).
+    #[doc(hidden)]
     pub fn encode(&self) -> Vec<u8> {
         self.try_encode().expect("envelope wire overflow")
     }
@@ -453,6 +462,9 @@ impl CrdtState {
         Ok(out)
     }
 
+    /// Audit-triade A-22: PANICA (`expect`) em overflow de wire — conveniência
+    /// de testes/goldens, não rota de produção (use `try_encode`).
+    #[doc(hidden)]
     pub fn encode(&self) -> Vec<u8> {
         self.try_encode().expect("crdt wire overflow")
     }
@@ -899,8 +911,12 @@ mod tests {
 
     #[test]
     fn telephony_inbound_cap_is_bounded() {
+        // Clippy 1.100 (`assertions_on_constants`): cap ≤ drain é INVARIANTE de
+        // compilação — o `const {}` verifica em build, não em runtime.
+        const {
+            assert!(super::TELEPHONY_MAX_INBOUND <= super::MAX_DRAIN_PER_SYNC);
+        }
         assert_eq!(super::TELEPHONY_MAX_INBOUND, 256);
-        assert!(super::TELEPHONY_MAX_INBOUND <= super::MAX_DRAIN_PER_SYNC);
     }
 
     #[test]

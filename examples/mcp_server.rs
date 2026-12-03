@@ -15,7 +15,7 @@
 
 #![recursion_limit = "256"]
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 use neural_sgdb::{
     CommitFact, CommitRunPlan, CommitSupersede, ContentType, DemoEmbedder, Embedder,
@@ -780,7 +780,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.7.6";
+const MCP_CONTRACT_VERSION: &str = "1.7.8";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -2024,6 +2024,128 @@ fn rag_context_for_mcp(
     Ok((context, hits, route))
 }
 
+/// Resultado de uma leitura de linha com teto (audit-triade V-5).
+#[derive(Debug, PartialEq, Eq)]
+enum LineIn {
+    /// EOF limpo: nada foi lido.
+    Eof,
+    /// Linha completa (com, ou sem, `\n` final — última linha do stream).
+    Line(Vec<u8>),
+    /// Linha acima de `MCP_MAX_LINE`: o excedente foi DRENADO (`skip_until`)
+    /// e nada acima do teto ficou retido. O stream fica posicionado na
+    /// linha seguinte.
+    Oversized,
+}
+
+/// Lê UMA linha do stream com o teto NO read (audit-triade V-5).
+///
+/// `BufRead::read_until` lê a linha INTEIRA antes de devolver: o check
+/// pós-leitura (`buf.len() > MAX`) rodava DEPOIS da alocação — o pico de
+/// memória continuava sendo o tamanho da linha, exatamente o "1 GB derruba o
+/// servidor" que o AUD-W2-05 prometia fechar. Aqui cada leitura passa por
+/// `take(MCP_MAX_LINE + 1)`: o buffer nunca passa disso, e o excedente da
+/// linha é drenado com `skip_until` (nada é retido).
+fn read_limited_line<R: BufRead>(reader: &mut R) -> std::io::Result<LineIn> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    loop {
+        // Cota nova a cada rodada — o cursor do reader segue de onde a
+        // anterior parou e `buf` ACUMULA a mesma linha. Duas razões para
+        // haver mais de uma rodada: (a) EOF no meio da linha (a próxima
+        // confirma com o Ok(0)); (b) stream real, em que o fill_buf do
+        // BufReader entrega ~8 KB por vez — uma linha acima disso chega em
+        // várias rodadas e só declara Oversized ao cruzar o teto.
+        let mut limited = reader.by_ref().take((MCP_MAX_LINE + 1) as u64);
+        let n = limited.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            // EOF do stream: o que está em `buf` é a última linha (sem `\n`)
+            // ou nada.
+            return Ok(if buf.is_empty() {
+                LineIn::Eof
+            } else {
+                LineIn::Line(buf)
+            });
+        }
+        if buf.last() == Some(&b'\n') {
+            return Ok(LineIn::Line(buf));
+        }
+        if buf.len() > MCP_MAX_LINE {
+            // A cota cruzou o teto sem `\n`: linha acima do teto. Drena o
+            // RESTO dela sem reter um byte que seja.
+            reader.skip_until(b'\n')?;
+            return Ok(LineIn::Oversized);
+        }
+        // Sem `\n` e ainda abaixo do teto: continua a mesma linha.
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn feed(bytes: &[u8]) -> LineIn {
+        let mut r = Cursor::new(bytes.to_vec());
+        read_limited_line(&mut r).unwrap()
+    }
+
+    #[test]
+    fn reads_line_within_cap() {
+        assert_eq!(feed(b"hello\n"), LineIn::Line(b"hello\n".to_vec()));
+    }
+
+    #[test]
+    fn last_line_without_newline_is_a_line() {
+        assert_eq!(feed(b"hello"), LineIn::Line(b"hello".to_vec()));
+    }
+
+    #[test]
+    fn empty_stream_is_eof() {
+        assert_eq!(feed(b""), LineIn::Eof);
+    }
+
+    #[test]
+    fn empty_line_is_a_line() {
+        assert_eq!(feed(b"\n"), LineIn::Line(b"\n".to_vec()));
+    }
+
+    #[test]
+    fn oversized_line_is_drained_and_stream_resyncs() {
+        // Linha MUITO acima do teto: o take devolve no limite, o excedente é
+        // drenado e a PRÓXIMA linha é lida corretamente — o cursor não perde
+        // sincronia (é o que mantém o servidor atendendo após o lixo).
+        let mut stream = vec![b'a'; MCP_MAX_LINE + 64];
+        stream.push(b'\n');
+        stream.extend_from_slice(b"proxima\n");
+        let mut r = Cursor::new(stream);
+        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Oversized));
+        assert_eq!(
+            read_limited_line(&mut r).unwrap(),
+            LineIn::Line(b"proxima\n".to_vec())
+        );
+        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Eof));
+    }
+
+    #[test]
+    fn oversized_tail_without_newline_is_drained_then_eof() {
+        let stream = vec![b'x'; MCP_MAX_LINE + 3]; // sem `\n` no fim
+        let mut r = Cursor::new(stream);
+        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Oversized));
+        assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Eof));
+    }
+
+    #[test]
+    fn line_at_cap_with_newline_is_line_rejected_by_caller() {
+        // MAX bytes de conteúdo + `\n` = MAX+1 bytes: volta como Line, e é o
+        // caller quem recusa (len > MCP_MAX_LINE) — mesmo contrato antigo.
+        let mut stream = vec![b'a'; MCP_MAX_LINE];
+        stream.push(b'\n');
+        match feed(&stream) {
+            LineIn::Line(buf) => assert_eq!(buf.len(), MCP_MAX_LINE + 1),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 fn main() {
     // --print-surface: fragmento GERADO da superficie MCP (tools/aliases/
     // contrato) para `scripts/gen-mcp-surface.sh` — porta unica da prosa dos
@@ -2151,45 +2273,35 @@ fn main() {
     // o gatilho metrics-gated do ADR-0009 §5.
     let mut writes_since_idx_persist: u64 = 0;
     let open_ms_at_start = db.metrics().open_rebuild_ms_last;
-    // AUD-W2-05: leitura com TETO durante o stream (nao `lines()`, que aloca a
-    // linha inteira antes de qualquer validacao — 1 GB derrubava o servidor).
-    // Acima de `MCP_MAX_LINE` a linha e DRENADA ate o fim dela e descartada; o
-    // cliente recebe erro estruturado e o servidor segue atendendo.
+    // AUD-W2-05 / audit-triade V-5: leitura com o teto NO read. O `read_until`
+    // cru lia a linha INTEIRA antes de devolver — o check `> MCP_MAX_LINE`
+    // rodava DEPOIS da alocação, então o pico de memória continuava sendo o
+    // tamanho da linha (o "1 GB derrubava o servidor" que o AUD-W2-05
+    // prometia fechar). `read_limited_line` limita cada leitura a
+    // MCP_MAX_LINE + 1 e drena o excedente: nada acima do teto fica retido,
+    // o cliente recebe erro estruturado e o servidor segue atendendo.
     let mut reader = BufReader::new(stdin.lock());
-    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     'linhas: loop {
-        buf.clear();
-        let mut oversized = false;
-        loop {
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => {
-                    if buf.is_empty() {
-                        break 'linhas; // EOF
-                    }
-                    break; // ultima linha sem newline final
-                }
-                Ok(_) => {
-                    if buf.last() == Some(&b'\n') {
-                        break;
-                    }
-                    if buf.len() > MCP_MAX_LINE {
-                        // descarta o prefixo ja lido; o resto da linha e lixo
-                        // do cliente, nao vale reter.
-                        oversized = true;
-                        buf.clear();
-                    }
-                }
-                Err(_) => break 'linhas,
-            }
-        }
-        if oversized || buf.len() > MCP_MAX_LINE {
+        let read = match read_limited_line(&mut reader) {
+            Ok(r) => r,
+            Err(_) => break 'linhas,
+        };
+        // `None` = acima do teto: linha drenada (`Oversized`) OU acima do
+        // teto por 1 byte com `\n` (`Line` de len MAX+1) — o MESMO erro
+        // estruturado nos dois casos.
+        let raw = match read {
+            LineIn::Eof => break 'linhas,
+            LineIn::Oversized => None,
+            LineIn::Line(buf) => Some(buf).filter(|b| b.len() <= MCP_MAX_LINE),
+        };
+        let Some(raw) = raw else {
             send(&json!({"jsonrpc":"2.0","id":null,
                 "error":{"code":-32602,
                     "message":format!("linha JSON-RPC acima de MCP_MAX_LINE ({MCP_MAX_LINE} bytes); linha descartada"),
                     "data":{"code":"invalid_params","max_line_bytes":MCP_MAX_LINE}}}));
-            continue;
-        }
-        let line = match std::str::from_utf8(&buf) {
+            continue 'linhas;
+        };
+        let line = match std::str::from_utf8(&raw) {
             Ok(s) => s.trim_end_matches(['\r', '\n']),
             Err(_) => {
                 send(&json!({"jsonrpc":"2.0","id":null,

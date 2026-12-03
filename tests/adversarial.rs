@@ -7,6 +7,12 @@
 //!
 //! Regra da casa: cada teste pina o comportamento CORRETO — se falhar, é bug
 //! (e vira fix com a mutação provada).
+//!
+//! Gate no_std (padrão de `lock.rs`/`open_cost.rs`): o arquivo usa backends
+//! gated (`FileStorage`/`TickvFile`, que implicam `std`), então só compila com
+//! `file-storage`. O fuzz de wire types que aqui usa `InMemory` roda no gate
+//! no_std pelo `src/wire_fuzz.rs` (11 wire types) — sem perda de cobertura.
+#![cfg(feature = "file-storage")]
 
 use neural_sgdb::{
     encode_record, scan_volume, AuditEntry, ConflictRecord, FileStorage, InMemory, MemoryDoc,

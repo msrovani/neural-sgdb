@@ -1702,7 +1702,8 @@ impl Sgdb {
         }
         e.probes = e.probes.saturating_add(1);
         e.last_tick = now;
-        self.engine.storage_put(key.as_bytes(), &e.encode())?;
+        let bytes = e.try_encode().map_err(SgdbError::Invalid)?;
+        self.engine.storage_put(key.as_bytes(), &bytes)?;
         Ok(e.probes)
     }
 
@@ -2295,7 +2296,8 @@ impl Sgdb {
             pattern: pattern.to_string(),
             namespaces: uniq,
         };
-        self.engine.storage_put(sk.as_bytes(), &rule.encode())?;
+        self.engine
+            .storage_put(sk.as_bytes(), &rule.try_encode().map_err(SgdbError::Invalid)?)?;
         Ok(())
     }
 
@@ -2534,7 +2536,7 @@ impl Sgdb {
         }
         self.metrics.recalls += 1;
         let k = k.max(1);
-        let mut pool: alloc::collections::BTreeMap<String, usize> =
+        let mut pool: alloc::collections::BTreeMap<String, (usize, MemoryState)> =
             alloc::collections::BTreeMap::new();
         for ent in entities {
             let Some(keys) = self.engine.entity_index.get(*ent) else {
@@ -2542,47 +2544,64 @@ impl Sgdb {
             };
             let keys: Vec<String> = keys.clone();
             for sk in &keys {
-                // item 7 — scope DENTRO do pool. `enforce_legacy_scope=false`
-                // para o pool de `recall_entities_dims` (filtro multi-dim depois).
-                if enforce_legacy_scope && !self.allows_scope_filter_checked(sk, scope)? {
-                    continue;
+                // Audit-triade A-16: scope e estado são POR DOC (não por par
+                // (entity, doc)) — checam UMA vez, na primeira aparição; as
+                // ocorrências seguintes só somam o overlap. Antes, um doc
+                // citado por 3 entidades pagava 3 travessias de scope (cada
+                // uma lendo a meta do doc e as primárias do companion) e 3
+                // reads de estado, com o MESMO resultado.
+                use alloc::collections::btree_map::Entry;
+                match pool.entry(sk.clone()) {
+                    Entry::Occupied(mut e) => {
+                        e.get_mut().0 += 1;
+                    }
+                    Entry::Vacant(e) => {
+                        // item 7 — scope DENTRO do pool. `enforce_legacy_scope=false`
+                        // para o pool de `recall_entities_dims` (filtro multi-dim depois).
+                        if enforce_legacy_scope
+                            && !self.allows_scope_filter_checked(sk, scope)?
+                        {
+                            continue;
+                        }
+                        // active-only — estado POR DOC (companions não são indexados)
+                        let st = self.engine.get_state_checked(sk)?;
+                        if active_only && st != MemoryState::Active {
+                            continue;
+                        }
+                        e.insert((1usize, st));
+                    }
                 }
-                // active-only — estado POR DOC (companions não são indexados)
-                if active_only
-                    && self.engine.get_state_checked(sk)? != MemoryState::Active
-                {
-                    continue;
-                }
-                *pool.entry(sk.clone()).or_insert(0) += 1;
             }
         }
         let n_ents = entities.len().max(1);
         // rank: overlap desc → importância desc → key asc (determinístico)
-        let mut ranked: Vec<(usize, f32, String)> = Vec::with_capacity(pool.len());
-        for (sk, overlap) in pool {
+        let mut ranked: Vec<(usize, f32, String, MemoryState)> =
+            Vec::with_capacity(pool.len());
+        for (sk, (overlap, state)) in pool {
             let imp = self
                 .engine
                 .read_meta_checked(&sk)?
                 .map(|m| m.importance)
                 .unwrap_or(0.0);
-            ranked.push((overlap, imp, sk));
+            ranked.push((overlap, imp, sk, state));
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
         ranked.truncate(k);
         // companion L2 text em batch (S3 — mesma convenção do recall semântico)
         let companion_keys: Vec<String> = ranked
             .iter()
-            .map(|(_, _, sk)| companion_key(sk))
+            .map(|(_, _, sk, _)| companion_key(sk))
             .collect();
         let texts = self.engine.get_texts_batch(&companion_keys)?;
         let mut out = Vec::with_capacity(ranked.len());
-        for (i, (overlap, _imp, sk)) in ranked.into_iter().enumerate() {
+        for (i, (overlap, _imp, sk, st)) in ranked.into_iter().enumerate() {
             // dist = fração de entidades NÃO cobertas (0 = casa todas)
             let dist = 1.0 - (overlap as f32 / n_ents as f32);
             // provenance: layer do doc + estado + meta (v1.1.6: + reinforce/scope/entities)
+            // Audit-triade A-16: o estado vem do POOL (lido 1×) — a releitura
+            // por hit morreu.
             let (prov, ct_fallback, declared, type_scores) = match self.engine.get_by_storage_key(&sk)? {
                 Some(doc) => {
-                    let st = self.engine.get_state_checked(&sk)?;
                     // v1.1.25: a camada decide se o payload é vetor — um L3 de
                     // prosa com len % 4 == 0 NÃO é Embedding(len/4).
                     let ct = payload_content_type(&sk, &doc.payload, doc.bitvec.is_some());
@@ -3542,21 +3561,47 @@ impl Sgdb {
     }
 
     /// Distância 1−cos em escala u32 (0 = idêntico). Sem floats no payload → None.
-    fn fp32_dist_u32(query: &[f32], payload: &[u8]) -> Option<u32> {
+    /// Audit-triade A-15: `scratch` reusa o buffer de decode do payload entre
+    /// candidatos — o rescore roda até `cand` vezes por recall e alocava um
+    /// `Vec<f32>` novo por candidato.
+    fn fp32_dist_u32_scratch(
+        query: &[f32],
+        payload: &[u8],
+        scratch: &mut Vec<f32>,
+    ) -> Option<u32> {
         let n = payload.len() / 4;
-        let mut doc = Vec::with_capacity(n);
+        scratch.clear();
+        scratch.reserve(n);
+        let mut doc_finite = true;
         for i in 0..n {
             let o = i * 4;
-            doc.push(f32::from_le_bytes([
+            let x = f32::from_le_bytes([
                 payload[o],
                 payload[o + 1],
                 payload[o + 2],
                 payload[o + 3],
-            ]));
+            ]);
+            if !x.is_finite() {
+                doc_finite = false;
+            }
+            scratch.push(x);
         }
-        if doc.is_empty() || query.is_empty() {
+        if !doc_finite {
+            // Audit-triade V-2: um payload envenenado (NaN/Inf) que entrou por
+            // `put_many_raw` + `rebuild_indices` (o guard de `put_inner` não
+            // roda ali) — ou por um `.db` alterado (o CRC32 NÃO é chaveado) —
+            // chegava até aqui: `sqrt_f32(NaN) = 0` → `denom = 1e-8` →
+            // `cos = NaN` → `(NaN * 1e4) as u32 = 0` (cast saturante) = o
+            // MELHOR score de todo recall. `None` volta ao fallback Hamming
+            // (escala bounded): o doc segue no pool, só deixa de liderar com
+            // um "score perfeito" falso. A query já é validada finita no
+            // `recall_impl_probe`; o lado do DOC era o furo.
             return None;
         }
+        if scratch.is_empty() || query.is_empty() {
+            return None;
+        }
+        let doc: &[f32] = scratch;
         let n = query.len().min(doc.len());
         // v1.7.5-fix (campanha adversarial, "cosseno forjado pelo clamp"):
         // com magnitudes extremas (f32::MAX legítimo — passa no
@@ -4074,6 +4119,8 @@ impl Sgdb {
         // v1.1.3 S3: companions L2 buscados em BATCH (uma passada por N keys,
         // sem attach_meta) em vez de um get_by_storage_key por hit (N×2 reads).
         let mut companion_keys: Vec<String> = Vec::new();
+        // Audit-triade A-15: um scratch só, reusado por candidato no rescore.
+        let mut rescore_scratch: Vec<f32> = Vec::new();
         for (id, ham) in hits {
             let Some(sk) = self.engine.storage_key_of(id).map(String::from) else {
                 continue;
@@ -4082,7 +4129,7 @@ impl Sgdb {
             let (score, dist, provenance, ct_fallback, declared, type_scores) =
                 match self.engine.get_by_storage_key(&sk) {
                     Ok(Some(doc)) => {
-                    let (score, dist) = match Self::fp32_dist_u32(query, &doc.payload) {
+                    let (score, dist) = match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
                         Some(d) => (d, d as f32 / 10_000.0),
                         None => (ham, (ham as f32 / ham_max).min(1.0)),
                     };
@@ -5476,7 +5523,11 @@ impl Sgdb {
         scope: Option<&str>,
         enforce_legacy_scope: bool,
     ) -> Result<Vec<Hit>, SgdbError> {
-        let scored = self.engine.lexical.search(query_text, k.max(1));
+        // Audit-triade A-4: busca com oversample 4× e trunca no `k` DEPOIS
+        // dos filtros — antes, `search(k)` devolvia só o top-k do BM25 e os
+        // filtros de estado/scope encolhiam o resultado SEM reabastecer
+        // (k=3 podia devolver 2 mesmo com 8 matches válidos além do rank 3).
+        let scored = self.engine.lexical.search(query_text, k.max(1).saturating_mul(4));
         let max = scored.first().map(|(_, s, _)| *s).unwrap_or(0.0).max(1e-6);
         let mut out = Vec::with_capacity(scored.len());
         for (sk, score, matched_terms) in scored {
@@ -5558,6 +5609,9 @@ impl Sgdb {
                 });
             }
         }
+        // Audit-triade A-4: o pool agora tem até 4× k; o contrato é devolver
+        // no máximo `k` DEPOIS dos filtros.
+        out.truncate(k.max(1));
         Ok(out)
     }
 
@@ -5621,14 +5675,19 @@ impl Sgdb {
             Some(s) => self.recall_scoped(query_emb, k, s)?,
             None => self.recall(query_emb, k)?,
         };
+        // Audit-triade V-3: a identidade de fusão é a MEMÓRIA — a MESMA
+        // regra da 1.5.10 (`fusion_key`, `rel ?? key`), reusada aqui em vez de
+        // duplicada. O hit semântico é `md/L4/<id>` e o lexical é o companion
+        // `md/L2/<id>`: keys DISTINTAS para a mesma memória — dedupe por
+        // `key` devolvia o mesmo datum duas vezes.
         let mut seen: alloc::collections::BTreeSet<String> =
-            out.iter().map(|h| h.key.clone()).collect();
+            out.iter().map(Self::fusion_key).collect();
         let lex = match scope {
             Some(s) => self.recall_lexical_scoped(query_text, k.max(1).saturating_mul(4), s)?,
             None => self.recall_lexical(query_text, k.max(1).saturating_mul(4))?,
         };
         for h in lex {
-            if seen.insert(h.key.clone()) {
+            if seen.insert(Self::fusion_key(&h)) {
                 out.push(h);
             }
         }
@@ -6230,6 +6289,8 @@ impl Sgdb {
         let ham_max = (self.engine.bq.words_per_vec.max(1) * 64) as f32;
         let mut pending: Vec<(u32, String, f32, MemoryState, u64)> = Vec::new();
         let mut companion_keys: Vec<String> = Vec::new();
+        // Audit-triade A-15: um scratch só, reusado por candidato no rescore.
+        let mut rescore_scratch: Vec<f32> = Vec::new();
         for (id, ham) in wide {
             let Some(sk) = self.engine.storage_key_of(id).map(String::from) else {
                 continue;
@@ -6245,7 +6306,7 @@ impl Sgdb {
             let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
                 continue;
             };
-            let (score, dist) = match Self::fp32_dist_u32(query, &doc.payload) {
+            let (score, dist) = match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
                 Some(d) => (d, d as f32 / 10_000.0),
                 None => (ham, (ham as f32 / ham_max).min(1.0)),
             };
@@ -9150,6 +9211,49 @@ mod tests {
         assert!(db.scan_prefix("md/L4/").unwrap().is_empty());
     }
 
+    /// Audit-triade V-2: o guard de `put_inner` não cobre o caminho CRU —
+    /// `put_many_raw` + `rebuild_indices` (ou um `.db` alterado: o CRC32 não
+    /// é chaveado) insere o payload NaN direto no BQ. Antes, o rescore
+    /// devolvia `dist 0.0` para o doc envenenado (`sqrt_f32(NaN)=0 →
+    /// cos=NaN → (NaN*1e4) as u32 = 0`) = melhor score de TODO recall. O
+    /// rescore agora volta ao fallback Hamming (bounded). Mutação: remover a
+    /// guarda de `doc_finite` faz este teste morrer (`dist == 0.0`).
+    #[test]
+    fn nan_payload_via_raw_write_never_ranks_first() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let emb = vec![1.0f32, -1.0, 1.0, -1.0];
+        db.remember_semantic("bom", "memoria boa de verdade", &emb).unwrap();
+        // doc envenenado: payload com NaN + bitvec DISTANTE da query
+        // (quantize([-1,1,-1,1]) = 0b1010 vs query 0b0101 → hamming 4)
+        let payload: Vec<u8> = [1.0f32, f32::NAN, 1.0, -1.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let mut poison = crate::memory_doc::MemoryDoc::new(
+            crate::memory_doc::MemoryLayer::L4Semantic,
+            "poison",
+            payload,
+        );
+        poison.bitvec = Some(crate::bq::quantize_f32(&[-1.0, 1.0, -1.0, 1.0]));
+        let sk = "md/L4/poison";
+        // escrita CRUA: nenhum guard de embedding roda aqui (por design —
+        // é o mecanismo documentado de migração de era)
+        db.put_many_raw(&[(sk, &poison.encode())]).unwrap();
+        db.rebuild_indices().unwrap();
+        let hits = db.recall(&emb, 5).unwrap();
+        let poisoned = hits
+            .iter()
+            .find(|h| h.key == sk)
+            .expect("doc envenenado segue no pool (o BQ é derivado)");
+        assert!(
+            poisoned.dist > 0.0,
+            "NaN não pode virar score 0 ('melhor de tudo'): dist={}",
+            poisoned.dist
+        );
+        // e o doc legítimo continua em primeiro
+        assert_eq!(hits[0].key, "md/L4/bom");
+    }
+
     #[test]
     fn recall_weighted_total_cmp_nan_does_not_break_order() {
         // P1-1: pesos NaN devem produzir ordem total definida (total_cmp),
@@ -9715,6 +9819,44 @@ mod tests {
         let keys: Vec<&str> = hy.iter().map(|h| h.key.as_str()).collect();
         assert!(keys.contains(&"md/L2/doc/quicksort") || keys.contains(&"md/L4/doc/quicksort"));
         assert_eq!(hy.len(), hy.iter().map(|h| &h.key).collect::<alloc::collections::BTreeSet<_>>().len(), "híbrido não deve duplicar chaves");
+    }
+
+    /// Audit-triade A-4: o lexical busca com oversample e trunca no `k`
+    /// DEPOIS dos filtros — o top-k do BM25 podia ser consumido por docs
+    /// filtrados (inactive/scope) e o resultado encolhia SEM reabastecer.
+    /// Mutação: voltar `search(k)` faz este teste morrer (2 hits em vez de 3).
+    #[test]
+    fn recall_lexical_refills_after_filtered_top_hits() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        // 8 memórias com o MESMO termo; a que repete 3× lidera o BM25 (tf).
+        for i in 0..8u32 {
+            let text = if i == 0 {
+                "cacatua cacatua cacatua unica"
+            } else {
+                "cacatua unica"
+            };
+            db.remember_text_with(
+                &format!("f{i:03}"),
+                text,
+                RememberOptions {
+                    scope: None,
+                    entities: &[],
+                    content_type: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        // a líder do ranking vira Superseded → o filtro active-only a descarta
+        db.set_state("md/L3/f000", MemoryState::Superseded).unwrap();
+        let hits = db.recall_lexical("cacatua", 3).unwrap();
+        assert_eq!(
+            hits.len(),
+            3,
+            "k respeitado mesmo com o topo do BM25 filtrado: {:?}",
+            hits.iter().map(|h| h.key.clone()).collect::<Vec<_>>()
+        );
+        assert!(!hits.iter().any(|h| h.key == "md/L3/f000"));
     }
 
     #[test]
@@ -12055,6 +12197,23 @@ mod tests {
             .unwrap();
         db.remember_semantic("outra", "protocolo de sync entre agentes", &emb)
             .unwrap();
+        // Fato SÓ-lexical (L3, sem vetor): é o que mantém o path Lexical
+        // exercitado com grounding pós V-3 — o hit lexical de uma memória JÁ
+        // presente no semântico (`exata`) é o companion da MESMA memória e o
+        // dedupe por `fusion_key` o absorve (comportamento CORRETO: o datum
+        // não pode vir 2×). Atualização de expectativa com asserção
+        // FORTALECIDA (a de dedupe abaixo), não afrouxada.
+        db.remember_text_with(
+            "fato",
+            "cacatua fossil registrada",
+            RememberOptions {
+                scope: None,
+                entities: &[],
+                content_type: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let q = vec![1.0, -1.0, 1.0, -1.0];
         let hits = db.recall_hybrid(&q, "cacatua exato", 10).unwrap();
         assert!(hits.len() >= 2, "semântico + lexical não-duplicado: {}", hits.len());
@@ -12067,8 +12226,41 @@ mod tests {
         }
         assert!(
             hits.iter().any(|h| h.path == RecallPath::Lexical && !h.matched_terms.is_empty()),
-            "pelo menos um hit lexical com grounding"
+            "pelo menos um hit lexical com grounding (o fato L3)"
         );
+        // V-3: nenhuma memória aparece 2× no híbrido — o hit lexical de
+        // `exata` é o companion `md/L2/exata` da MESMA memória de
+        // `md/L4/exata` (fusion_key igual) e não pode somar um segundo hit.
+        let mems: Vec<String> = hits.iter().map(Sgdb::fusion_key).collect();
+        let uniq: alloc::collections::BTreeSet<&String> = mems.iter().collect();
+        assert_eq!(
+            mems.len(),
+            uniq.len(),
+            "memória duplicada no híbrido: {mems:?}"
+        );
+    }
+
+    /// Audit-triade V-3: o dedupe do `recall_hybrid` é pela MEMÓRIA
+    /// (`fusion_key`, `rel ?? key`), não pela key. O mesmo datum chega pelas
+    /// DUAS rotas com keys distintas (`md/L4/<id>` no semântico,
+    /// `md/L2/<id>` no lexical) — dedupe por `key` devolvia a memória 2×.
+    /// Mutação: voltar `seen.insert(h.key.clone())` mata este teste
+    /// (2 hits para 1 memória).
+    #[test]
+    fn hybrid_dedupes_by_memory_not_by_key() {
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        let emb = vec![1.0, -1.0, 1.0, -1.0];
+        db.remember_semantic("unica", "cacatua exata casa semanticamente", &emb)
+            .unwrap();
+        let hits = db.recall_hybrid(&emb, "cacatua exata", 5).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "1 memória, 1 hit — a mesma memória não pode vir como md/L4 e md/L2: {hits:?}"
+        );
+        // e é o hit SEMÂNTICO que sobrevive (o doc: semantic primeiro)
+        assert_eq!(hits[0].key, "md/L4/unica");
+        assert_eq!(hits[0].path, RecallPath::Semantic);
     }
 
     #[test]

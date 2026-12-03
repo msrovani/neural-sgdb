@@ -4,6 +4,81 @@ All notable changes to this project. Format based on
 [Keep a Changelog](https://keepachangelog.com/), versions follow
 [SemVer](https://semver.org/).
 
+## [1.7.8] — 2026-12-03 (auditoria tríade: half-write, NaN no rescore, hybrid dedupe, teto NO read do MCP)
+
+### Corrigido
+
+- **V-1 — half-write em `put_inner`**: o doc ia para o storage ANTES de
+  `persist_meta` validar a meta COMPOSTA (que copia `doc.clock.overflow`);
+  uma falha de encode/storage deixava doc persistido sem meta e sem índice,
+  com `Err` devolvido. `persist_meta` agora valida e devolve os writes; doc +
+  `sys/version/` + `sys/meta/` vão num ÚNICO `put_many` (rollback do lote no
+  FileStorage). Testes: `overflow_clock_beyond_eight_persists_meta`,
+  `failing_meta_batch_leaves_doc_and_meta_consistent`.
+- **V-1b — bound falso do overflow de clock**: `MemoryMeta::try_encode`
+  recusava `clock_overflow.len() > 8` com o comentário "impossível pela
+  construção" — FALSO (`MAX_OVERFLOW_NODES` = 248 e `set_counter` registra
+  nós 9..=255). Qualquer relógio de 9+ nós não conseguia persistir meta.
+- **V-2 — NaN no rescore pelo caminho cru**: payload envenenado via
+  `put_many_raw` + `rebuild` (ou `.db` alterado — CRC32 sem chave) dava
+  `sqrt_f32(NaN)=0 → cos=NaN → (NaN*1e4) as u32 = 0` = melhor score de TODO
+  recall. O rescore agora volta ao fallback Hamming (bounded).
+  Teste: `nan_payload_via_raw_write_never_ranks_first`.
+- **V-3 — `recall_hybrid` devolvia a memória 2×**: dedupe por `key`, não por
+  memória — o hit semântico é `md/L4/<id>` e o lexical é o companion
+  `md/L2/<id>`. Dedupe pela MESMA regra da 1.5.10 (`fusion_key`, `rel ?? key`),
+  reusada (não duplicada). Teste: `hybrid_dedupes_by_memory_not_by_key`.
+- **V-4 — `.idx` não-confiado sem validação de faixa**: um `vlen`/`rec_off`
+  mentiroso (CRC32 recalculável) chegava a `read_value`, que aloca
+  `12 + key.len() + vlen` ANTES de revalidar — até 4 GiB de alocação, e o
+  valor vivo virava `None`. `load_index` valida `vlen ≤ MAX_VLEN` e
+  `rec_off+12+klen+vlen ≤ file_len`; entrada inválida cai no recovery
+  completo. Teste: `forged_idx_vlen_falls_back_to_full_recovery`.
+- **V-5 — teto NO read do MCP**: `read_until` cru lia a linha INTEIRA antes
+  do check `> MCP_MAX_LINE` — o pico de memória continuava sendo o tamanho
+  da linha. Novo `read_limited_line` (`take(MCP_MAX_LINE+1)` + `skip_until`
+  para drenar), com 7 testes de unidade no exemplo.
+- **V-6 — TOCTOU no `Drop` do `DbLock`**: soltar o flock e SÓ DEPOIS remover
+  o `.lock` permitia dois donos de inode (B locka entre o `take()` e o
+  `remove_file`; C faz `create_new` e locka um inode NOVO). Unlink agora
+  acontece com o lock vivo (o default `share_mode` do std no Windows inclui
+  `FILE_SHARE_DELETE` — doc de `OpenOptionsExt`). Teste:
+  `drop_leaves_no_orphan_lock_and_reacquire_is_clean`.
+
+### Corrigido (mecânico)
+
+- **A-1b/A-4/A-6/A-7/A-8/A-10/A-11/A-15/A-16/A-22**: bound do overflow de
+  clock em `try_encode`; oversample 4× no `recall_lexical` (o top-k do BM25
+  era consumido por docs filtrados sem reabastecer); `checked_add` nos 15
+  sítios sem disciplina (MDM1/TMB2/CFL1); `put_delete_tombstone` recusa em
+  vez de truncar silenciosamente; `try_encode` em `AbsenceEntry`/`TriggerRule`;
+  log de era divergente (bitvec vs payload) no `put`; `put(k, b"")` ==
+  tombstone em TODOS os backends (o contrato do bughunt #11 faltava em
+  `InMemory`/`SnapshotStorage`); scratch buffer reusado no rescore FP32
+  (zero alloc por candidato); scope+estado checam 1× por DOC (não por par
+  entity×doc) no `recall_entities`; `#[doc(hidden)]` + aviso nos 5
+  `encode()` que panica em overflow de wire.
+- **Gate no_std quebrado no HEAD** (classe v1.1.15/v1.2.1):
+  `tests/adversarial.rs` importava `FileStorage`/`TickvFile` sem
+  `#![cfg(feature = "file-storage")]` — entrou no próprio commit de release
+  1.7.7. Padrão da casa aplicado.
+- **Clippy 1.100**: `assertions_on_constants` em `crdt.rs` virou
+  `const { assert! }` (verificação em tempo de compilação).
+
+### Notas
+
+- **Contrato MCP → 1.7.8**, fechando o drift pré-existente: `MCP_CONTRACT_VERSION`,
+  `contract.json` e `EXPECTED_CONTRACT` estavam em **1.7.6** contra um crate
+  1.7.7 — o hot test (`serverInfo.version == CARGO_PKG_VERSION`) falharia na
+  1.7.7. Os quatro pins vão no mesmo commit.
+- **Comportamento observável que muda** (patch de bug): `put`/`import_record`
+  de relógio com 9–256 nós PERSISTE a meta (antes: `Err` pós-escrita; o lado
+  OS precisa ler `noverflow` variável — o decoder deste crate nunca teve
+  cap); `recall_hybrid` devolve a memória 1× (antes: 2×); `recall_lexical`
+  reabastece após filtros.
+- `wire_fuzz` cobre 11 wire types (prosa de `ci.yml`/`AGENTS.md`/`codemap.md`
+  atualizada de 9/10 para 11).
+
 ## [1.7.7] — 2026-12-01 (auditoria de fronteira: doutrina local e telepatia)
 
 ### Corrigido

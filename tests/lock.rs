@@ -86,3 +86,35 @@ fn stale_lock_from_dead_pid_is_reclaimed() {
     assert!(!lock_path(&path).exists());
     cleanup(&path);
 }
+
+/// Audit-triade V-6: o `.lock` sai com o lock AINDA VIVO (unlink antes de
+/// soltar o handle). Mutação: voltar a ordem antiga (`take()` antes do
+/// `remove_file`) não mata este teste — a janela TOCTOU entre soltar o
+/// flock e deslinkar é de microssegundos e só existe entre PROCESSOS (dois
+/// donos de inode). O que este teste pina é o INVARIANTE visível: nenhum
+/// `.lock` órfão sobrevive ao drop e um ciclo acquire→drop→acquire reabre
+/// limpo no mesmo path.
+#[test]
+fn drop_leaves_no_orphan_lock_and_reacquire_is_clean() {
+    let path = tmp("cycle.db");
+    for cycle in 0..32u32 {
+        let mut db = Sgdb::open(FileStorage::open(&path).unwrap()).unwrap();
+        db.remember_episodic("u", &format!("ciclo {cycle}"), cycle as u64)
+            .unwrap();
+        // enxerga o próprio dado antes de soltar
+        assert!(!db.scan_prefix("md/").unwrap().is_empty());
+        drop(db);
+        assert!(
+            !lock_path(&path).exists(),
+            "nenhum .lock órfão após o drop (ciclo {cycle})"
+        );
+    }
+    let mut db = Sgdb::open(FileStorage::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        db.scan_prefix("md/").unwrap().len(),
+        64,
+        "nada se perdeu (32 ciclos × L1+L2 episódicos)"
+    );
+    drop(db);
+    cleanup(&path);
+}

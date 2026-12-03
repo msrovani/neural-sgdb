@@ -262,6 +262,17 @@ fn parse_rel_storage_key(s: &str) -> Option<(RelationKind, String, String)> {
     Some((kind, a.to_string(), b.to_string()))
 }
 
+/// Resultado de `persist_meta` (audit-triade V-1): meta ANTERIOR (produtor de
+/// resolução), meta NOVA, entidades da meta antiga a remover do índice
+/// derivado, e os writes (`sys/version/` + `sys/meta/`) prontos para o MESMO
+/// lote do doc. Alias evita `type_complexity` na assinatura.
+type PersistedMeta = (
+    Option<MemoryMeta>,
+    MemoryMeta,
+    Vec<String>,
+    Vec<(Vec<u8>, Vec<u8>)>,
+);
+
 pub struct AiosDatabaseEngine {
     pub art: ArtIndex,
     pub bq: BqFlatIndex,
@@ -480,6 +491,25 @@ impl AiosDatabaseEngine {
             if dim > crate::limits::MAX_EMBEDDING_DIM {
                 return Err(SgdbError::Invalid("embedding above MAX_EMBEDDING_DIM"));
             }
+            // Audit-triade A-10: bitvec e payload em dims divergentes são o
+            // mecanismo DOCUMENTADO de migração de era (ADR-0007: put cru com
+            // bitvec de outra largura + rebuild_indices) — mas o `put` cru é
+            // aceito em QUALQUER momento, então um `words_per_vec` travado
+            // com payload de outra dim entraria sem sinal nenhum (candidato
+            // selecionado por N bits, rescore sobre M floats). O core não
+            // recusa (a migração é legítima); AVISA.
+            if let Some(bv) = &doc.bitvec {
+                let payload_dim = doc.payload.len() / 4;
+                if doc.payload.len() >= 4 && bv.len().saturating_mul(64) != payload_dim {
+                    sgdb_log!(
+                        "put: era divergente em {} — bitvec de {} bits vs payload de {} f32 \
+                         (migração de era? rode rebuild_indices/era_report)",
+                        doc.storage_key(),
+                        bv.len().saturating_mul(64),
+                        payload_dim
+                    );
+                }
+            }
         }
         if doc.key.contains('#') || doc.key.contains('\0') {
             return Err(SgdbError::Invalid("key contains # or NUL"));
@@ -553,21 +583,46 @@ impl AiosDatabaseEngine {
             }
         }
 
-        // ORDEM (AUD-W1-06): doc → meta → indice → resolucao → media →
-        // tombstone. Nenhum delta de media/tombstone antes do write do doc.
-        if is_ram_layer(doc.layer) {
+        // Audit-triade V-1: `persist_meta` valida a meta COMPOSTA e devolve os
+        // writes prontos — nada é gravado ali. O doc + `sys/version/` +
+        // `sys/meta/` vão num ÚNICO `put_many`, então uma falha de encode ou
+        // de storage no meio do lote não deixa doc no storage sem meta (o
+        // append-log rola back o lote inteiro, AUD-W1-11).
+        let (prior_meta, new_meta, old_entities, meta_writes) =
+            self.persist_meta(&sk, &doc, tick_local)?;
+
+        // Audit-triade V-1: doc + `sys/version/` + `sys/meta/` num UNICO
+        // `put_many` (RAM: só as metas, o doc fica no tier L0/L1 até o
+        // checkpoint). Construção por iterador — zero push pós-criação.
+        let ram = is_ram_layer(doc.layer);
+        let writes: Vec<(&[u8], &[u8])> = if ram {
+            meta_writes
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect()
+        } else {
+            core::iter::once((sk.as_bytes(), blob.as_slice()))
+                .chain(
+                    meta_writes
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice())),
+                )
+                .collect()
+        };
+        self.storage.put_many(&writes)?;
+        if ram {
             self.ram_l0l1.insert(sk.clone(), blob);
             self.ram_puts = self.ram_puts.saturating_add(1);
-        } else {
-            self.storage.put(sk.as_bytes(), &blob)?;
         }
         if let Some(v) = old_vec {
             self.unnote_vec(&v);
         }
-
-        // `persist_meta` ja le a meta existente: devolve (prior, escrita) para
-        // o produtor de resolucao NAO pagar leituras extras no caminho quente.
-        let (prior_meta, new_meta) = self.persist_meta(&sk, &doc, tick_local)?;
+        // Índice derivado de entidades SÓ depois do write confirmado: uma
+        // falha de storage não pode deixar entity_index apontando para um doc
+        // que não entrou. A lista antiga já veio de `persist_meta`
+        // (`old_entities`, capturado antes do match) — zero gets extras, a
+        // regra v1.6.0-fix (S1) preservada, só movida para depois do commit.
+        self.reindex_entities(&sk, &old_entities, &new_meta);
 
         // Indice ANTES das side-tables de resolucao: se a resolucao falhar, o
         // doc continua visivel para `recall`/`validate` (sem
@@ -631,7 +686,7 @@ impl AiosDatabaseEngine {
         sk: &str,
         doc: &MemoryDoc,
         bump_version: bool,
-    ) -> Result<(Option<MemoryMeta>, MemoryMeta), SgdbError> {
+    ) -> Result<PersistedMeta, SgdbError> {
         let existing = match self.storage.get(&meta_key(sk)) {
             Ok(Some(b)) => MemoryMeta::decode(&b).ok(),
             _ => None,
@@ -718,14 +773,17 @@ impl AiosDatabaseEngine {
         // Serializa (e valida) ANTES de qualquer write: um meta inválido não
         // pode deixar half-state no storage (AUD-W1-02).
         let meta_bytes = m.try_encode().map_err(SgdbError::Invalid)?;
-        self.storage
-            .put(&version_key(&vid), &encode_version_entry(sk, &m)?)?;
-        self.storage.put(&meta_key(sk), &meta_bytes)?;
-        // v1.6.0-fix (auditoria, S1): persist_meta JÁ TEM a meta antiga em
-        // mãos (`old_entities`, capturado antes do match) — zero gets extras;
-        // remove só as entidades dela em vez de varrer o índice inteiro.
-        self.reindex_entities(sk, &old_entities, &m);
-        Ok((prior_meta, m))
+        // Audit-triade V-1: NADA é gravado aqui. Os writes (`sys/version/` +
+        // `sys/meta/`) voltam como lote para o caller, que os envia JUNTOS com
+        // o doc num único `put_many` — uma falha de encode ou de storage no
+        // meio do lote não pode deixar doc no storage sem meta (FileStorage
+        // rola back o lote inteiro, AUD-W1-11). O `reindex_entities` também
+        // sai daqui: índice derivado só depois do write confirmado.
+        let writes: Vec<(Vec<u8>, Vec<u8>)> = alloc::vec![
+            (version_key(&vid), encode_version_entry(sk, &m)?),
+            (meta_key(sk), meta_bytes),
+        ];
+        Ok((prior_meta, m, old_entities, writes))
     }
 
     /// Re-indexa as entidades de `sk` no `entity_index` (derivado da meta —
@@ -2144,12 +2202,19 @@ fn create_resolution_record_if_concurrent(
         let mut v = Vec::with_capacity(12 + memory_id.len() + version_id.len());
         v.extend_from_slice(b"TMB1");
         v.extend_from_slice(&tick.to_le_bytes());
-        let ml = u16::try_from(memory_id.len()).unwrap_or(u16::MAX);
+        // Audit-triade A-7: acima de u16::MAX o encode antigo truncava
+        // SILICIOSAMENTE (`[..65535]`) — campo length-prefixed com header
+        // mentindo, a classe exata do AUD-W1-02 que virou `try_encode` em
+        // todo o resto. Hoje inatingível (ids são 32-hex), mas a API é
+        // pública: recusa em vez de gravar torto.
+        let ml = u16::try_from(memory_id.len())
+            .map_err(|_| SgdbError::Invalid("memory_id too long for deltomb"))?;
         v.extend_from_slice(&ml.to_le_bytes());
-        v.extend_from_slice(&memory_id.as_bytes()[..ml as usize]);
-        let vl = u16::try_from(version_id.len()).unwrap_or(u16::MAX);
+        v.extend_from_slice(memory_id.as_bytes());
+        let vl = u16::try_from(version_id.len())
+            .map_err(|_| SgdbError::Invalid("version_id too long for deltomb"))?;
         v.extend_from_slice(&vl.to_le_bytes());
-        v.extend_from_slice(&version_id.as_bytes()[..vl as usize]);
+        v.extend_from_slice(version_id.as_bytes());
         self.storage.put(&deltomb_key(sk), &v)
     }
 
@@ -3080,11 +3145,11 @@ mod tests {
         doc.clock.tick(1);
         doc.meta = Some(meta_with_parents("a", 100));
         // ramo (None, Some(d)): primeira meta do slot
-        let (_prior, first) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
+        let (_prior, first, _, _) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
         assert_eq!(first.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
         assert_eq!(first.parent_ids.last().map(String::as_str), Some("a99"));
         // ramo (Some(e), Some(d)): merge com a meta existente
-        let (_prior, second) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
+        let (_prior, second, _, _) = e.persist_meta("md/L3/win/001", &doc, false).unwrap();
         assert_eq!(second.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
 
         // `write_meta` (add_parents) aplica a mesma janela.
@@ -3097,6 +3162,109 @@ mod tests {
         let m = e.read_meta(&sk2).unwrap();
         assert_eq!(m.parent_ids.len(), crate::limits::MAX_PARENT_IDS);
         assert_eq!(m.parent_ids.last().map(String::as_str), Some("b99"));
+    }
+
+    /// Audit-triade V-1 (A-1b): o overflow do relogio vai ate
+    /// `MAX_OVERFLOW_NODES` (248), mas `MemoryMeta::try_encode` recusava >8
+    /// com o comentario "impossivel pela construcao" — FALSO
+    /// (`set_counter` registra nos 9..=255 no overflow, e `persist_meta`
+    /// copia `doc.clock.overflow` inteiro). Um doc com 12 nos no overflow
+    /// fazia o `put` devolver `Err` DEPOIS do doc ja gravado. Mutacao: voltar
+    /// o bound para 8 mata este teste (o `.unwrap()` do put morre).
+    #[test]
+    fn overflow_clock_beyond_eight_persists_meta() {
+        let mut db = crate::Sgdb::open(crate::storage::InMemory::new()).unwrap();
+        let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "ov12", alloc::vec![1, 2, 3, 4]);
+        // 1..=8 preenchem os SLOTS FIXOS; 9..=20 (12 nós) caem no OVERFLOW —
+        // `set_counter` usa os fixos primeiro, então o overflow só cresce
+        // depois do 8º nó distinto (lição do primeiro run: 5 ≠ 12).
+        for n in 1..=20u8 {
+            doc.clock.set_counter(n, 1);
+        }
+        // (sem tick aqui: o próprio `put_inner` ticka o nó local)
+        db.put(doc).unwrap();
+        let m = db.meta("md/L4/ov12").unwrap().expect("meta persistiu");
+        assert_eq!(
+            m.clock_overflow.len(),
+            12,
+            "o overflow inteiro persiste na meta (o NMD1 so guarda os 72B)"
+        );
+        // e o overflow re-funde no get via `attach_meta_checked`
+        let d = db.get(MemoryLayer::L4Semantic, "ov12").unwrap().unwrap();
+        assert_eq!(d.clock.counter_of(20), 1, "no 20 sobrevive pela meta");
+        assert_eq!(
+            d.clock.counter_of(1),
+            2,
+            "no local: 1 do set_counter + 1 tick do put_inner"
+        );
+    }
+
+    /// Audit-triade V-1: doc + `sys/version/` + `sys/meta/` vao num UNICO
+    /// `put_many`. Um backend que falha o lote INTEIRO nao pode deixar o doc
+    /// gravado com a meta velha. Mutacao: voltar o `storage.put(sk, &blob)`
+    /// separado (doc antes de `persist_meta`) mata este teste — o doc v2
+    /// entra no storage enquanto o lote "falha" (no espy o put nunca falha,
+    /// entao o put v2 inteiro sucede e o payload vaza).
+    #[test]
+    fn failing_meta_batch_leaves_doc_and_meta_consistent() {
+        struct BatchFailSpy {
+            inner: crate::storage::InMemory,
+            batches: u32,
+        }
+        impl crate::storage::Storage for BatchFailSpy {
+            fn name(&self) -> &'static str {
+                "batch-fail-spy"
+            }
+            fn put(&mut self, k: &[u8], v: &[u8]) -> Result<(), SgdbError> {
+                self.inner.put(k, v)
+            }
+            fn get(&mut self, k: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
+                self.inner.get(k)
+            }
+            fn scan_prefix(&mut self, p: &[u8]) -> Result<crate::storage::ScanResult, SgdbError> {
+                self.inner.scan_prefix(p)
+            }
+            fn delete(&mut self, k: &[u8]) -> Result<(), SgdbError> {
+                self.inner.delete(k)
+            }
+            // O espy falha o SEGUNDO lote ANTES de escrever qualquer item —
+            // é o rollback que o FileStorage dá por construção (AUD-W1-11).
+            fn put_many(&mut self, items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
+                self.batches = self.batches.saturating_add(1);
+                if self.batches == 2 {
+                    return Err(SgdbError::Storage("injected batch failure"));
+                }
+                for (k, v) in items {
+                    self.inner.put(k, v)?;
+                }
+                Ok(())
+            }
+        }
+        let mut db = crate::Sgdb::open(BatchFailSpy {
+            inner: crate::storage::InMemory::new(),
+            batches: 0,
+        })
+        .unwrap();
+        let mut d1 = MemoryDoc::new(MemoryLayer::L4Semantic, "k", alloc::vec![1, 1, 1, 1]);
+        d1.clock.tick(1);
+        db.put(d1).unwrap(); // lote 1: doc + meta gravados
+        let v1_version = db.version_of("md/L4/k").unwrap().expect("meta da v1");
+        let mut d2 = MemoryDoc::new(MemoryLayer::L4Semantic, "k", alloc::vec![2, 2, 2, 2]);
+        d2.clock.tick(1);
+        d2.clock.tick(1);
+        // Lote 2 falha INTEIRO: nada da v2 pode vazar (doc, version, meta).
+        assert!(db.put(d2).is_err(), "o 2o lote foi injetado para falhar");
+        let got = db.get(MemoryLayer::L4Semantic, "k").unwrap().unwrap();
+        assert_eq!(
+            got.payload,
+            alloc::vec![1, 1, 1, 1],
+            "doc v2 nao vazou (lote atomico, rollback do backend)"
+        );
+        assert_eq!(
+            db.version_of("md/L4/k").unwrap().as_deref(),
+            Some(v1_version.as_str()),
+            "meta continua a v1 (nenhum write parcial)"
+        );
     }
 
     /// O caso que MOTIVA a tolerância: somas f64 corretas mas acumuladas em

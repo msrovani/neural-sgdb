@@ -76,6 +76,21 @@ impl AbsenceEntry {
         out
     }
 
+    /// Audit-triade A-8: validação do wire ANTES de serializar. Todo campo do
+    /// NDG1 é u16 de comprimento; acima de 65.535 o header mentia e o record
+    /// ficava ilegível para sempre (a classe do AUD-W1-02, que virou
+    /// `try_encode` em todo o resto). Inatingível hoje (`note_absence` capava
+    /// em MAX_KLEN), mas a API é pública.
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.scope.len() > u16::MAX as usize {
+            return Err("absence scope too long");
+        }
+        if self.query.len() > u16::MAX as usize {
+            return Err("absence query too long");
+        }
+        Ok(self.encode())
+    }
+
     /// Decodifica com bounds-check em cada campo (nunca panics; entrada
     /// truncada/corrompida → `None`). Devolve também os bytes consumidos.
     pub fn decode(data: &[u8]) -> Option<(Self, usize)> {
@@ -90,12 +105,12 @@ impl AbsenceEntry {
             data[17], data[18], data[19], data[20], data[21], data[22], data[23], data[24],
         ]);
         let mut off = 25usize;
-        let slen = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+        let slen = u16::from_le_bytes([*data.get(off)?, *data.get(off.checked_add(1)?)?]) as usize;
         off += 2;
         let scope_bytes = data.get(off..off.checked_add(slen)?)?;
         let scope = core::str::from_utf8(scope_bytes).ok()?.into();
         off += slen;
-        let qlen = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+        let qlen = u16::from_le_bytes([*data.get(off)?, *data.get(off.checked_add(1)?)?]) as usize;
         off += 2;
         let query_bytes = data.get(off..off.checked_add(qlen)?)?;
         let query = core::str::from_utf8(query_bytes).ok()?.into();

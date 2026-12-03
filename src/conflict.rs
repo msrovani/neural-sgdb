@@ -84,7 +84,7 @@ fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), &'static str> {
 fn read_str(data: &[u8], off: &mut usize) -> Result<String, &'static str> {
     let len = rd_u16(data, *off).ok_or("trunc slen")? as usize;
     *off += 2;
-    if *off + len > data.len() {
+    if off.checked_add(len).ok_or("trunc s")? > data.len() {
         return Err("trunc s");
     }
     let s = core::str::from_utf8(&data[*off..*off + len]).map_err(|_| "utf8 s")?;
@@ -150,6 +150,12 @@ impl ConflictRecord {
 
     /// Encode para uso interno (panic em overflow — os call-sites de
     /// produção devem usar [`ConflictRecord::try_encode`] e propagar erro).
+    ///
+    /// Audit-triade A-22: este método PANICA (`expect`) em campo que não cabe
+    /// no wire — é conveniência de testes/goldens, não rota de produção.
+    /// `#[doc(hidden)]`: fora da documentação pública; quem integra deve
+    /// usar `try_encode`.
+    #[doc(hidden)]
     pub fn encode(&self) -> Vec<u8> {
         self.try_encode().expect("conflict wire overflow")
     }
