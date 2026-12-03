@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **515 / 531 / 431** (+ **21** de integração
+`nsgdb://session`. Hot test **236/0**. Lib tests **524 / 540 / 439** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1193,9 +1193,9 @@ Apache-2.0**. OS interop via byte-identical NMD1 and TKLV formats.
    rustdoc + goldens + wire_fuzz + target no_std + conectores + host crates +
    hot test, imprime o resumo de **todas** as quebras (não para na primeira) e
    sai != 0 se qualquer uma falhar. `SKIP_HOT=1` pula o hot test (o lento).
-   Matriz atual: **478** default, **494** `--features p2p`, **406**
+   Matriz atual: **524** default, **540** `--features p2p`, **439**
    `--no-default-features`, **21** integração, **4** goldens, hot test
-   **230/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
+   **236/0**. Clippy/rustdoc com `-D warnings`; `cargo fmt` **não** é gate (o
    repo não é rustfmt-clean).
    *Por que um script e não "lembre-se de rodar": na 1.4.5, três gates do CI
    estavam vermelhos e nenhum tinha rodado (job `--shuffle` quebrado,
@@ -1238,7 +1238,7 @@ let facts = db.scan_prefix("md/L3/")?;                 // ART prefix scan
 ```bash
 cargo run --release --example bench        # benchmarks (ART/BQ/recall vs FP32)
 cargo run --release --example mcp_server   # MCP server for AI agents
-cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (230/0)
+cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (236/0)
 cargo run --release --example agent_protocol  # DECISION PROTOCOL (itens 2–6 + P1–P6): como o agente USA o DB
 cargo run --release --example two_ai_protocol # PROTOCOLO MÁQUINA→MÁQUINA (v1.1.6 itens 1–5): IA-A grava datum declarado, IA-B lê tipado
 cargo run --release --example memory_arena_eval # MEMORY-ARENA EVAL (P7): utilidade da memória em tarefas interdependentes
@@ -1263,9 +1263,9 @@ hash, not a semantic model). Restart opencode after changing the config.
 ## Running tests
 
 ```bash
-cargo test                                 # 478+2 tests (InMemory/FileStorage/TickvFile)
-cargo test --features p2p                  # 494 (includes CRDT sync + mesh harness)
-cargo test --no-default-features           # 396+2 (no_std core, host test harness)
+cargo test --lib                           # 524 tests
+cargo test --features p2p --lib            # 540 (includes CRDT sync + mesh harness)
+cargo test --no-default-features --lib     # 439 (no_std core, host test harness)
 cargo check --no-default-features --target x86_64-unknown-none   # no_std gate
 cargo clippy --all-targets --all-features -- -D warnings          # lint gate (P0-5)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                   # doc gate (P0-6/P0-10)
@@ -1733,8 +1733,12 @@ independentemente até a 1.7.2). Cada fix com teste que MORRE sem ele
   tríade viu `DEFAULT=0` num cargo test que tinha 1 falha. Delayed
   expansion: `cmd /v:on /c "... & echo !errorlevel!"` (ou
   `$LASTEXITCODE` direto no PowerShell, sem redirecionar stderr para o
-  pipeline — o `2>&1` em NativeCommandError devolve -1 cosmético). E a
-  mesma rodada provou o inverso: `git diff --check` pega inserções CRLF
+  pipeline — o `2>&1` em NativeCommandError devolve -1 cosmético). **O
+  `bash` do PATH aqui é o stub `C:\WINDOWS\system32\bash.exe` (WSL) SEM
+  coreutils** — `scripts/*.sh` morrem com "dirname/sed/grep: command not
+  found". Use o bash do Git: `C:\Users\msrov\.local\share\git\bin\bash.exe
+  -lc 'cd <repo> && bash scripts/gate-all.sh'`. E a mesma rodada provou o
+  inverso: `git diff --check` pega inserções CRLF
   num arquivo que o índice trata como LF (`mcp_server.rs`) — normalizar
   byte-a-byte antes do commit.
 

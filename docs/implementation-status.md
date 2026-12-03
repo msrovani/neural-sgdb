@@ -1,6 +1,9 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-11-30, v1.7.6 — Onda 3 de `docs/AUDIT-1.7.1.md` + auditoria tríade portada + campanha adversarial).** Capability matrix vs the shipped
+> **Current snapshot (2026-12-03, v1.7.8 — auditoria tríade: half-write em
+> `put_inner`, NaN no rescore cru, dedupe do hybrid por memória, teto NO read
+> do MCP, `.idx` não-confiado, TOCTOU do lock; Onda 3 de
+> `docs/AUDIT-1.7.1.md` + auditoria tríade portada + campanha adversarial).** Capability matrix vs the shipped
 > codebase. For the public contract see [`docs/api.md`](api.md); for architecture
 > narrative see [`docs/architecture/README.md`](architecture/README.md).
 > v1.4.3 = DX release (P0.1 semantic-on with a real embedder; P0.3 structured
@@ -28,12 +31,12 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Default tests | `cargo test --lib` | **478** (+2 doc-tests) |
-| P2P tests | `cargo test --features p2p --lib` | **494** |
-| no_std tests | `cargo test --no-default-features --lib` | **406** |
+| Default tests | `cargo test --lib` | **524** (+2 doc-tests) |
+| P2P tests | `cargo test --features p2p --lib` | **540** |
+| no_std tests | `cargo test --no-default-features --lib` | **439** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
-| Hot test (MCP) | `cargo run --release --example mcp_client` | **230/0 exit 0** |
+| Hot test (MCP) | `cargo run --release --example mcp_client` | **236/0 exit 0** |
 | AI-user sim | `cargo run --release --example agent_sim` | loop real, scope isolado |
 | Machine protocol | `cargo run --release --example two_ai_protocol` | **16/16 exit 0** |
 | Agent protocol | `cargo run --release --example agent_protocol` | **25/25 exit 0** |

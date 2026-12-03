@@ -91,9 +91,9 @@ derivado** (`index_fingerprint`, ADR-0011) + **recall adaptativo** (ADR-0012) +
 **`ScopeDims` autoritativo** (ADR-0013), **ledger de negativos** (ADR-0014),
 **batch write + dedup guard** (`memories[]`, `if_exists`) e **write path
 agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
-`Cargo.toml`: **1.7.6**.
+`Cargo.toml`: **1.7.8**.
 
-- `cargo test --lib` on host: **515** (p2p **531**, no_std **431**; `multi_agent` **21**)
+- `cargo test --lib` on host: **524** (p2p **540**, no_std **439**; `multi_agent` **21**)
 - hot test MCP: **236/0**; `agent_protocol`: **25/0**
 - `cargo check --no-default-features --target x86_64-unknown-none`: **clean**
 - **Concorrência** (`bench_concurrent`, Gap 0 do seekdb): mediana sub-ms em
