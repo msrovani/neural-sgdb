@@ -147,7 +147,7 @@ jobs:
       # 32 bits) quebra este step no COMPILE, antes de qualquer teste.
       - name: thumbv7em (no_std, 32-bit sem atomico de 64)
         run: cargo check --no-default-features --target thumbv7em-none-eabihf
-      - name: i686 (32-bit com std: default + file-storage)
+      - name: "i686 (32-bit com std: default + file-storage)"
         run: |
           cargo check --target i686-unknown-linux-gnu
           cargo check --target i686-unknown-linux-gnu --features file-storage
