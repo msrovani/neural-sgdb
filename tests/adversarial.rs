@@ -34,10 +34,12 @@ fn lcg(state: &mut u64) -> u64 {
 }
 
 fn tmp_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("neural_sgdb_adversarial");
+    let dir = std::env::temp_dir().join(format!("neural_sgdb_adversarial_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let p = dir.join(name);
     let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(p.with_file_name(format!("{name}.lock")));
+    let _ = std::fs::remove_file(p.with_file_name(format!("{name}.idx")));
     p
 }
 

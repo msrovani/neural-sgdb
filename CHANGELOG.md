@@ -8,6 +8,37 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.7.9] — 2026-12-04 (robustez adversarial + memória)
+
+### Corrigido
+
+- **`tests/adversarial.rs` `tmp_path`**: temp dir por PID
+  (`neural_sgdb_adversarial_<pid>`) + limpeza `.lock`/`.idx`. Fecha a falha
+  `filestorage_truncated_at_every_offset_stays_consistent`
+  (`Storage("open recover")`) quando `cargo test --all-features` rodava
+  concorrente com `scripts/gate-all.sh check`. Não há mudança de produção.
+
+### Contrato
+
+- **MCP contract → 1.7.9** (`MCP_CONTRACT_VERSION == CARGO_PKG_VERSION`),
+  `contract.json`, `EXPECTED_CONTRACT`, `examples/mcp_client.rs`,
+  `docs/generated/mcp-surface.md`, `docs/generated/gate-matrix.json`, pins de
+  versão. Sem mudança de wire (NMD1/TKLV byte-idêntico).
+
+### Processo / memória
+
+- Lição `docs-version-gate`: `previous` = 2ª heading `[x.y.z]`; manter **uma
+  seção por release**; bump atual + pins no mesmo commit.
+- Lição lock: `DbLock` **um writer por `memory.db`**; `memory.db.lock` +
+  lock de arquivo OS; PID só diagnóstico; `mcp_server` duplicado / `opencode`
+  em vários projetos / `cargo test` concorrente → `AlreadyLocked`. Reiniciar
+  `mcp_server`/`opencode service restart`; **não** apagar `memory.db`.
+- Lição PowerShell: `2>&1 | Select-String` + NativeCommandError cosmético;
+  `$LASTEXITCODE`, `cmd /v:on /c ... !errorlevel!`. `opencode` não no PATH;
+  `/reload`, `/mcps`. `neural-sgdb` indisponível → não memorizar via MCP.
+- Lição `adversarial`: caminhos temp fixos + `.lock`/`.idx`; não rodar `cargo`
+  concorrente.
+
 ## [1.7.8] — 2026-12-03 (auditoria tríade: half-write, NaN no rescore, hybrid dedupe, teto NO read do MCP)
 
 ### Corrigido

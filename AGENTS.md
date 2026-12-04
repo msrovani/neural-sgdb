@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.8 (agentic MCP contract 1.7.8):** Vocabulário ÚNICO
+**Shipped crate is 1.7.9 (agentic MCP contract 1.7.9):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -1883,6 +1883,8 @@ opt-in).
 Estado verificado: crate/contrato **1.6.2**; lib **468/0**, p2p **484/0**,
 no_std **396/0**, multi_agent **21/0**, hot test **230/0**; bare-metal, clippy,
 `gen-mcp-surface.sh check` e `docs-version-gate.sh` limpos; conectores 5/5.
+
+**Lição 1.7.9 — adversarial + memória:** `tests/adversarial.rs` `tmp_path` usa temp dir por PID + remove `.lock`/`.idx`; `filestorage_truncated_at_every_offset_stays_consistent` falhava com `Storage("open recover")` quando `cargo test --all-features` corria concorrente com `gate-all`. Não rodar `cargo` concorrente. `memory.db` = **um writer por DB**; `memory.db.lock` side-file + lock OS; PID só diagnóstico; `mcp_server` duplicado → `AlreadyLocked`; reiniciar `mcp_server`/`opencode service restart`; não apagar `memory.db`. `docs-version-gate previous` = 2ª heading; bump `MCP_CONTRACT_VERSION`==`CARGO_PKG_VERSION` + pins no mesmo commit. PowerShell `2>&1` NativeCommandError cosmético; `$LASTEXITCODE`. `neural-sgdb` indisponível → memorizar em `AGENTS.md`.
 
 **Licao de EOL (corrige a nota anterior):** `AGENTS.md` e CRLF como o resto do
 repo (1628/1628 linhas), NAO LF; e o repo NAO e uniformemente CRLF — `src/tickv.rs`
