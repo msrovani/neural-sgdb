@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-12-05, v1.8.1 - 30 itens aprovados: contratos MCP
+> **Current snapshot (2026-12-05, v1.8.2 - 30 itens aprovados: contratos MCP
 > aditivos (`decide question=`, `recall hits[]` sempre, hints de zero-hit, era
 > nomeado, `--version`), gates novos (ci-yml, live-numbers, tokenizer,
 > audit-divergence), lexical sem clone por posting, snapshot AUTO; mantem a
@@ -194,7 +194,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.8.1**.
+MCP contract corrente = **1.8.2**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -247,12 +247,12 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.8.1) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.8.2) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |
 | Cadeia de resolucao | `sys/resolution/<id>/<tick>`, `changes_since(include_resolution)` | `ResolutionRecord`, `resolution_chain`, produtor no `put_inner` | `v170_resolution_chain_appends_per_version`, `v170_changes_since_with_resolution_is_opt_in_and_shares_cursor` | `MIGRATIONS.md`, `docs/BENCHMARKS.md` | IMPLEMENTED (L4/L5; L0-L3 fora por medição) |
-| Foco/atencao | `curate op=set_attention/ack_attention/attention`, `health(view=attention)` | `attention::*` (ATN1), `Sgdb::{set,ack,attention_of,list}_attention` | `attention_eval` PASS; golden/roundtrip/estado/ciclo | `docs/attention-experimental.md`, `docs/MCP.md` | **EXPERIMENTAL** (graduacao em 1.8.1) |
+| Foco/atencao | `curate op=set_attention/ack_attention/attention`, `health(view=attention)` | `attention::*` (ATN1), `Sgdb::{set,ack,attention_of,list}_attention` | `attention_eval` PASS; golden/roundtrip/estado/ciclo | `docs/attention-experimental.md`, `docs/MCP.md` | **EXPERIMENTAL** (graduacao pendente) |
 | Delete replicado (tombstone set) | — | — | — | Doc 04 §7 | REMAINING (exige desenho de formato) |
 | Transporte autenticado | `SignedEnvelope` seam | referência em `signed_peer` | reference flow | `SECURITY.md`, ADR-0006 | REMAINING (host-side) |
 | Avaliação agêntica (P4) | — | `memory_arena_eval` (protocolo v2) | quiz 3/3 + SR/sPS | `docs/doctrine.md` | PARTIAL (harness ok, sem eval real) |

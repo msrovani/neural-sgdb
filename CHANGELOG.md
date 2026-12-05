@@ -8,6 +8,26 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.2] - 2026-12-05 (interning do lexical + acumulador denso, ordem do live-numbers)
+
+### Performance
+
+- **Lexical: doc keys internadas em u32** (`key_to_id`/`keys` + free-list; o
+  overwrite quente recicla ids) e **acumulador denso por id** no lugar do
+  `BTreeMap` por entrada de posting. Medido (`bench_hotpaths`, k=10,
+  n=10000): **9,57 -> 3,2-3,4 ms (~2,9x)**; ranking BM25 inalterado (goldens
+  de ranking verdes).
+
+### Corrigido
+
+- **docs-version-gate**: borda do token e `v?X.Y.Z` seguido de nao-digito (o
+  `\b` nao casava `v1.7.9` porque `v` e `1` sao word chars).
+- **live-numbers no modo `gen`**: compara com a MEDICAO corrente (arquivo
+  candidato), nao com a matriz anterior (que ainda esta no repo antes do gen).
+
+### Matriz
+
+- lib / p2p / no_std / adversarial / hot: ver `docs/generated/gate-matrix.json`.
 ## [1.8.1] - 2026-12-05 (dual-era MCP 2026-07-28, embedder HTTP, snapshot dirty-marker)
 
 ### MCP (dual-era, aditivo)
