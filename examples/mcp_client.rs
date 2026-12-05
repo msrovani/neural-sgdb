@@ -2641,8 +2641,16 @@ fn main() {
         json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
     );
     rep.check(
-        "tools/list moderno devolve resultType=complete",
+        // O cliente moderno VALIDA o resultado: resultType + cache fields.
+        // Sem ttlMs/cacheScope ele derruba a conexao ("Invalid result for
+        // tools/list") - foi o achado ao vivo de 2026-12-05.
+        "tools/list moderno: resultType + ttlMs + cacheScope",
         r["result"]["resultType"] == "complete"
+            && r["result"]["ttlMs"].as_u64().is_some()
+            && matches!(
+                r["result"]["cacheScope"].as_str(),
+                Some("public" | "private")
+            )
             && r["result"]["tools"].as_array().map(|a| a.len()) == Some(5),
         r.to_string(),
     );

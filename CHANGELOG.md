@@ -8,6 +8,20 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.3] - 2026-12-05 (resultados de lista no MCP moderno)
+
+### Corrigido
+
+- **Cliente MODERNO recusava os resultados de LISTA**: na revisão MCP
+  2026-07-28 o resultado de `tools/list`/`resources/list` precisa de `ttlMs`
+  (number) e `cacheScope` (public|private); sem eles o cliente derrubava a
+  conexão com "Invalid result for tools/list". `modern_cache_fields` injeta
+  os campos em pedido moderno (o legado não os conhece). Hot test cobre
+  `resultType` + `ttlMs` + `cacheScope`.
+
+### Matriz
+
+- lib / p2p / no_std / adversarial / hot: ver `docs/generated/gate-matrix.json`.
 ## [1.8.2] - 2026-12-05 (interning do lexical + acumulador denso, ordem do live-numbers)
 
 ### Performance

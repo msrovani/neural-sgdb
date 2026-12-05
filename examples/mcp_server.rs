@@ -965,7 +965,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.8.2";
+const MCP_CONTRACT_VERSION: &str = "1.8.3";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -1447,6 +1447,19 @@ fn mcp_tool_result(text: &str, structured: Value, is_error: bool) -> Value {
         "structuredContent": structured,
         "isError": is_error
     })
+}
+
+/// Campos de cache que o cliente MODERNO (MCP 2026-07-28) exige nos
+/// resultados de LISTA: `ttlMs` (number) e `cacheScope` (public|private).
+/// Sem eles a validação do resultado derruba a conexão ("Invalid result for
+/// tools/list"). Só injeta em pedido moderno: o legado não conhece os campos.
+fn modern_cache_fields(result: &mut Value) {
+    if MODERN_REQ.with(|c| c.get()) {
+        if let Some(obj) = result.as_object_mut() {
+            obj.entry("ttlMs").or_insert(json!(3_600_000u64));
+            obj.entry("cacheScope").or_insert(json!("public"));
+        }
+    }
 }
 
 /// A single error envelope for all tool-level failures. `isError` is supplied
@@ -2590,7 +2603,9 @@ fn main() {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
             }
             "tools/list" => {
-                send(&json!({"jsonrpc":"2.0","id":id,"result":{"tools": mcp_listed_tools()}}));
+                let mut result = json!({"tools": mcp_listed_tools()});
+                modern_cache_fields(&mut result);
+                send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
             }
             "resources/list" => {
                 // #8: expõe as memórias como resources `memory://{layer}/{key}`
@@ -2630,6 +2645,7 @@ fn main() {
                 if let Some(n) = next {
                     result["nextCursor"] = json!(n);
                 }
+                modern_cache_fields(&mut result);
                 send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
             }
             "resources/read" => {
