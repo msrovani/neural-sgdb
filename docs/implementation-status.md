@@ -1,10 +1,10 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-12-03, v1.7.9 — auditoria tríade: half-write em
-> `put_inner`, NaN no rescore cru, dedupe do hybrid por memória, teto NO read
-> do MCP, `.idx` não-confiado, TOCTOU do lock; higiene de gate do remote
-> (adversarial na matriz, fmt gate, perf do lexical); Onda 3 de
-> `docs/AUDIT-1.7.1.md` + campanha adversarial).** Capability matrix vs the shipped
+> **Current snapshot (2026-12-05, v1.8.0 - 30 itens aprovados: contratos MCP
+> aditivos (`decide question=`, `recall hits[]` sempre, hints de zero-hit, era
+> nomeado, `--version`), gates novos (ci-yml, live-numbers, tokenizer,
+> audit-divergence), lexical sem clone por posting, snapshot AUTO; mantem a
+> auditoria triade da 1.7.8 e a higiene de gate do remote).** Capability matrix vs the shipped
 > codebase. For the public contract see [`docs/api.md`](api.md); for architecture
 > narrative see [`docs/architecture/README.md`](architecture/README.md).
 > v1.4.3 = DX release (P0.1 semantic-on with a real embedder; P0.3 structured
@@ -32,9 +32,9 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Default tests | `cargo test --lib` | **525** (+2 doc-tests) |
-| P2P tests | `cargo test --features p2p --lib` | **541** |
-| no_std tests | `cargo test --no-default-features --lib` | **440** |
+| Default tests | `cargo test --lib` | **526** (+2 doc-tests) |
+| P2P tests | `cargo test --features p2p --lib` | **542** |
+| no_std tests | `cargo test --no-default-features --lib` | **441** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
 | Hot test (MCP) | `cargo run --release --example mcp_client` | **236/0 exit 0** |
@@ -44,7 +44,7 @@
 | Claw sandbox | `scripts/claw-sandbox.ps1` (host-side, MCP) | **25/25 exit 0** |
 | Clippy / doc gates | `-D warnings` | green |
 | Benchmark público (v1.5.7) | IMPLEMENTED | `examples/longmemeval.rs` + `scripts/bench-longmemeval.sh`: LongMemEval-S, 500 perguntas, hit@5 **0.956** component / **0.950** pipeline (lexical), sha256 pinado |
-| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/hot/bare-metal/clippy/surface/docs = **10** gates) |
+| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/hot/bare-metal/clippy/surface/docs/**ci-yml**/**live-numbers** = **12** gates) |
 | Formatação | `cargo fmt --all -- --check` | gate no CI e no `release-gate.sh` (árvore formatada no commit isolado da pós-pull) |
 | Campanha adversarial | `cargo test --test adversarial` | **14** testes (13 default + 1 `p2p`); entra na matriz desde pós-pull |
 
@@ -194,7 +194,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.7.9**.
+MCP contract corrente = **1.8.0**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -247,7 +247,7 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.7.9) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.8.0) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |

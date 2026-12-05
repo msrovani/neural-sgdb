@@ -81,6 +81,16 @@ python -m unittest discover -s connectors/tests -v
 O teste cobre handshake, lista exata das cinco tools MCP, store/recall/forget,
 isolamento de scope, health e lock single-writer.
 
+**PowerShell**: o servidor loga em stderr (`[neural-sgdb] ...`), e o PowerShell
+converte stderr de processo nativo em `NativeCommandError` com exit code falso
+não-zero mesmo quando `Ran 5 tests ... OK`. Confie no texto final (`OK`/`FAILED`)
+ou em `$LASTEXITCODE`, não no exit do pipeline:
+
+```powershell
+python -m unittest discover -s connectors/tests -v 2>$null
+if ($LASTEXITCODE -ne 0) { throw "connectors falharam" }
+```
+
 ## Exclusão single-writer
 
 Cada cliente que inicia um server dedicado cria atomicamente:

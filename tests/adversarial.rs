@@ -309,7 +309,19 @@ fn filestorage_truncated_at_every_offset_stays_consistent() {
     }
     let data = std::fs::read(&p).unwrap();
     assert!(data.len() > 100);
-    for cut in 0..=data.len() {
+    // Custo: cada offset abre o DB e reindexa. `ADV_TRUNCATE_STRIDE` amostra
+    // os offsets: o gate rapido usa stride > 1; o release-gate roda exaustivo
+    // (default 1). O ultimo offset (arquivo inteiro) e' sempre testado.
+    let stride: usize = std::env::var("ADV_TRUNCATE_STRIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|s: &usize| *s > 0)
+        .unwrap_or(1);
+    let mut cuts: Vec<usize> = (0..=data.len()).step_by(stride).collect();
+    if cuts.last() != Some(&data.len()) {
+        cuts.push(data.len());
+    }
+    for cut in cuts {
         let p2 = tmp_path("adv_truncate_work.db");
         std::fs::write(&p2, &data[..cut]).unwrap();
         if let Ok(mut db) = Sgdb::open(FileStorage::open(&p2).unwrap()) {
@@ -318,8 +330,13 @@ fn filestorage_truncated_at_every_offset_stays_consistent() {
             assert!(db.validate().is_empty(), "truncate {cut}: pós-write acusou");
         }
         let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(p2.with_file_name("adv_truncate_work.db.lock"));
+        let _ = std::fs::remove_file(p2.with_file_name("adv_truncate_work.db.idx"));
     }
     let _ = std::fs::remove_file(&p);
+    // O DIR por PID fica: os testes rodam em PARALELO no mesmo processo e
+    // apagar o dir no fim de um deles quebraria os outros. Cada arquivo e
+    // removido pelo proprio teste; o dir vazio e' descartado pelo SO.
 }
 
 #[test]

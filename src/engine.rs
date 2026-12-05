@@ -503,7 +503,9 @@ impl AiosDatabaseEngine {
             // recusa (a migração é legítima); AVISA.
             if let Some(bv) = &doc.bitvec {
                 let payload_dim = doc.payload.len() / 4;
-                if doc.payload.len() >= 4 && bv.len().saturating_mul(64) != payload_dim {
+                // A dim EXATA do bitvec nao e persistida: 1 word cobre 1..=64
+                // dims (o BQ preenche). Divergencia de era = bucket diferente.
+                if doc.payload.len() >= 4 && era_bucket_diverges(bv.len(), payload_dim) {
                     sgdb_log!(
                         "put: era divergente em {} — bitvec de {} bits vs payload de {} f32 \
                          (migração de era? rode rebuild_indices/era_report)",
@@ -2981,6 +2983,14 @@ fn corpus_add(map: &mut BTreeMap<usize, (Vec<f64>, u64)>, v: &[f32]) {
     *count = count.saturating_add(1);
 }
 
+/// Divergencia de era entre a largura do bitvec (words de 64 bits) e a dim do
+/// payload f32. 1 word cobre 1..=64 dims (o BQ preenche os bits restantes),
+/// entao a comparacao e por BUCKET: `ceil(dim/64) != words`. Comparar
+/// `words*64 != dim` acusava todo embedding de dim < 64 (falso positivo).
+fn era_bucket_diverges(bitvec_words: usize, payload_dim: usize) -> bool {
+    payload_dim.div_ceil(64) != bitvec_words
+}
+
 /// Mesma magnitude relativa dentro de `CORPUS_SUM_REL_TOL` (com piso absoluto
 /// de `1.0` para o caso de cancelamento total — soma ~0).
 fn sums_within_tolerance(a: &[f64], b: &[f64]) -> bool {
@@ -3320,5 +3330,16 @@ mod tests {
     #[test]
     fn tolerance_rejects_length_mismatch() {
         assert!(!sums_within_tolerance(&[1.0, 2.0], &[1.0]));
+    }
+
+    /// Era: 1 word cobre 1..=64 dims. Dim < 64 com 1 word NÃO é divergência
+    /// (o BQ preenche); bucket diferente É.
+    #[test]
+    fn era_bucket_only_flags_real_width_mismatch() {
+        assert!(!era_bucket_diverges(1, 4), "4 f32 cabem em 1 word");
+        assert!(!era_bucket_diverges(1, 64));
+        assert!(!era_bucket_diverges(16, 1024));
+        assert!(era_bucket_diverges(16, 4), "bitvec 1024 vs payload 4 = era");
+        assert!(era_bucket_diverges(1, 128), "payload maior que o bitvec");
     }
 }

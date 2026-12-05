@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.7.9 (agentic MCP contract 1.7.9):** Vocabulário ÚNICO
+**Shipped crate is 1.8.0 (agentic MCP contract 1.8.0):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **236/0**. Lib tests **525 / 541 / 440** (+ **21** de integração
+`nsgdb://session`. Hot test **239/0**. Lib tests **526 / 542 / 441** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -1209,6 +1209,31 @@ intocados; MDM1 **sem** bump). Contrato MCP → **1.1.24**.
   "vazio" se NENHUM token existir (a primeira versão do teste usou
   `…neste-banco` e achou um doc por causa de `banco`).
 
+## Release 1.8.0 - 30 itens aprovados (2026-12-05)
+
+Contratos MCP ADITIVOS (sem quebra): `decide` aceita `question: "..."` (atalho
+de evidence_sufficient; `ask` e um enum de INTENCAO), `recall` sempre devolve
+`hits[]` no structuredContent, hints de zero-hit para entities/path,
+`health(view=era)` com objeto nomeado, `mcp_server --version` (sai antes de
+abrir o DB).
+
+- **Falso positivo de era** em `put_inner`: `words*64 != dim` acusa todo
+  embedding de dim < 64; a regra certa e por BUCKET (`ceil(dim/64)`).
+- **docs-version-gate**: previous = maior versao do CHANGELOG < atual (a 2a
+  heading quebrava com duas secoes da mesma versao).
+- **CI invalido**: `: ` em scalar YAML = workflow rejeitado, runs com ZERO
+  jobs. Gate novo `scripts/ci-yml-gate.sh` (e actions pinadas por SHA).
+- **Gates novos**: `scripts/live-numbers-gate.py` (contagens vivas vs
+  gate-matrix), `scripts/check-tokenizer-change.sh`, `scripts/audit-divergence.sh`,
+  `scripts/rebuild-mcp.sh` (mata server, rebuilda, reinstala, `--version`).
+- **Adversarial**: dir temp por PID + `.lock`/`.idx`; `ADV_TRUNCATE_STRIDE`
+  (gate=4 amostrado; release-gate exaustivo).
+- **Perf**: lexical `accumulate` com `&str` (sem clone por posting); fast-mount
+  IDX2 medido 1.7-2.3x no open, mas NAO promovido a default: o mount nao
+  valida atualidade (restart com writes pos-persist deixa docs fora do ART).
+- **Regra permanente**: toda fachada publica com >=1 teste que passe POR ela
+  (rote-errada-5a); guard do Box cobre TODO o trait (box-forwarding).
+
 ## Repository Map
 
 A full codemap is available at `codemap.md` in the project root.
@@ -1884,7 +1909,7 @@ Estado verificado: crate/contrato **1.6.2**; lib **468/0**, p2p **484/0**,
 no_std **396/0**, multi_agent **21/0**, hot test **230/0**; bare-metal, clippy,
 `gen-mcp-surface.sh check` e `docs-version-gate.sh` limpos; conectores 5/5.
 
-**Lição 1.7.9 — adversarial + memória:** `tests/adversarial.rs` `tmp_path` usa temp dir por PID + remove `.lock`/`.idx`; `filestorage_truncated_at_every_offset_stays_consistent` falhava com `Storage("open recover")` quando `cargo test --all-features` corria concorrente com `gate-all`. Não rodar `cargo` concorrente. `memory.db` = **um writer por DB**; `memory.db.lock` side-file + lock OS; PID só diagnóstico; `mcp_server` duplicado → `AlreadyLocked`; reiniciar `mcp_server`/`opencode service restart`; não apagar `memory.db`. `docs-version-gate previous` = 2ª heading; bump `MCP_CONTRACT_VERSION`==`CARGO_PKG_VERSION` + pins no mesmo commit. PowerShell `2>&1` NativeCommandError cosmético; `$LASTEXITCODE`. `neural-sgdb` indisponível → memorizar em `AGENTS.md`.
+**Lição 1.7.9 — adversarial + memória:** `tests/adversarial.rs` `tmp_path` usa temp dir por PID + remove `.lock`/`.idx`; `filestorage_truncated_at_every_offset_stays_consistent` falhava com `Storage("open recover")` quando `cargo test --all-features` corria concorrente com `gate-all`. Não rodar `cargo` concorrente. `memory.db` = **um writer por DB**; `memory.db.lock` side-file + lock OS; PID só diagnóstico; `mcp_server` duplicado → `AlreadyLocked`; reiniciar `mcp_server`/`opencode service restart`; não apagar `memory.db`. `docs-version-gate previous` = maior versao < atual (e `v?X.Y.Z`, nao `\b`); bump `MCP_CONTRACT_VERSION`==`CARGO_PKG_VERSION` + pins no mesmo commit. PowerShell `2>&1` NativeCommandError cosmético; `$LASTEXITCODE`. `neural-sgdb` indisponível → memorizar em `AGENTS.md`.
 
 **Licao de EOL (corrige a nota anterior):** `AGENTS.md` e CRLF como o resto do
 repo (1628/1628 linhas), NAO LF; e o repo NAO e uniformemente CRLF — `src/tickv.rs`

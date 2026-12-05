@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.7.9)
+## Contrato atual (v1.8.0)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.7.9` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.8.0` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -27,6 +27,8 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Ativação por caminho (v1.5.0, ADR-0020) | `curate op=set_trigger` (`pattern`, `namespaces`)/`forget_trigger`/`triggers` (`path` opcional) + `recall(path=)`: o host diz em que arquivo está, o core devolve/ativa os namespaces (as MESMAS strings de entity do `remember`). Sem regra que case = **vazio** (nunca o pool global). **v1.5.6:** honra `scope=` e `scope_user/agent/app/run` (antes descartava o filtro e memória escopada ficava invisível) |
 | Cold-start em 1 chamada (v1.5.6) | `recall(all_scopes=true, query=...)`: percorre `scopes_to_probe` + `scopes_to_probe_dims` com retrieval LEXICAL e devolve cada hit com o `scope` de origem (`hit_count`, `total_before_cap`, `scopes_scanned`, `scopes_with_hits`, `errors`). Exclusivo com `path=`/`entities=`/`embedding=`/`mode` vetorial; null-scoping intacto |
 | DB default | `NEURAL_SGDB_DB=.nsgdb/memory.db` (relativo ao cwd do processo) |
+| Um writer por DB | O `memory.db` tem lock exclusivo (`<db>.lock`, lock de arquivo do SO): DUAS instancias do server no mesmo DB = `already locked`. Para N projetos abertos, use um DB por projeto (ou `pool: true` no cliente quando o protocolo MCP suportar conexao compartilhada). |
+| Versao do binario | `mcp_server --version` imprime versao+contrato e sai SEM abrir DB (descobre binario velho sem handshake). `scripts/rebuild-mcp.sh` mata o server, rebuilda e reinstala todos os caminhos. |
 | Default scope | Preferir **por workspace** (`.cursor/mcp.json`). Global `~\.cursor\mcp.json` **não** deve forçar `DEFAULT_SCOPE` de outro repo no mesmo DB. |
 
 ### Tools (5 + aliases)
@@ -53,7 +55,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.7.9`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.8.0`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 

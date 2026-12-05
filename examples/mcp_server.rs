@@ -89,6 +89,13 @@ fn load_index_snapshot_policy() -> IndexSnapshotPolicy {
         Ok("off") => IndexSnapshotPolicy::Off,
         Ok("always") => IndexSnapshotPolicy::Always,
         Ok("auto") => IndexSnapshotPolicy::Auto,
+        // 2026-12-05: default OFF. O fast-mount e' 1.7-2.3x mais rapido no
+        // open (medido), MAS o mount nao valida que o snapshot esta atual em
+        // relacao ao storage: apos restart com writes posteriores ao ultimo
+        // persist, docs ficam fora do ART e o `validate` acusa "doc missing
+        // from ART index" (o hot test pegou). AUTO so pode virar default
+        // quando o snapshot tiver um marcador de "fechamento limpo" (dirty
+        // marker) ou uma prova O(1) de atualidade.
         _ => IndexSnapshotPolicy::Off,
     }
 }
@@ -823,7 +830,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.7.9";
+const MCP_CONTRACT_VERSION: &str = "1.8.0";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -1255,8 +1262,9 @@ fn mcp_listed_tools() -> Value {
         {"name":"decide",
          "description":"System-One control (ADR-0017): N perguntas com espacos de resposta FECHADOS -> respostas tipadas num round trip (Jev-Mem J(S,Q)). ask=evidence_sufficient (adaptive stop do ADR-0012 como resposta), temporal_relation (before/after/same_time por timestamp), valid_at (janela bi-temporal), candidate_relevance (sinais DECOMPOSTOS: sim_vec, lex_overlap, shared_entities, recency, rrf). Deterministico — o core responde, nunca gera texto.",
          "inputSchema":{"type":"object","properties":{
+           "question":{"type":"string","description":"Atalho v1.8: equivale a questions:[{ask:\"evidence_sufficient\", query:<question>}] (scope= do topo se aplica). Use questions[] para os outros ask."},
            "questions":{"type":"array","items":{"type":"object","properties":{
-             "ask":{"type":"string","enum":["evidence_sufficient","temporal_relation","valid_at","candidate_relevance"]},
+             "ask":{"type":"string","enum":["evidence_sufficient","temporal_relation","valid_at","candidate_relevance"],"description":"INTENCAO (o espaco de resposta), nao a pergunta: evidence_sufficient usa query=; temporal_relation usa a_created/b_created; valid_at usa at=; candidate_relevance usa query= e devolve sinais decompostos."},
              "query":{"type":"string"},
              "key":{"type":"string"},
              "at":{"type":"integer"},
@@ -1264,7 +1272,7 @@ fn mcp_listed_tools() -> Value {
              "b_created":{"type":"integer"},
              "entities":{"type":"array","items":{"type":"string"}}
            },"required":["ask"]}}
-         },"required":["questions"]},
+         }},
          "annotations":{"readOnlyHint":true}}
     ])
 }
@@ -2205,6 +2213,18 @@ fn main() {
         println!("{}", mcp_surface_fragment());
         return;
     }
+    // `--version`/`-V`: descobre QUAL binario esta instalado sem handshake
+    // (o `.nsgdb/bin` de 30 dias era invisivel ate o initialize falhar).
+    // Sai ANTES de abrir DB: nunca disputa o lock.
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!(
+            "neural-sgdb mcp_server {} (MCP contract {}, {} tools)",
+            env!("CARGO_PKG_VERSION"),
+            MCP_CONTRACT_VERSION,
+            LISTED_TOOLS.len()
+        );
+        return;
+    }
     let db_path = std::env::var("NEURAL_SGDB_DB").unwrap_or_else(|_| "sgdb_memory.db".into());
 
     // v1.2.1 (passo 1 do plano de otimizações): TickvFile BUFFERED opt-in —
@@ -2875,8 +2895,12 @@ fn main() {
                                 "scopes_scanned": scanned,
                                 "scopes_with_hits": with_hits.iter().map(|(s, n)| json!({"scope": s, "hits": n})).collect::<Vec<_>>(),
                                 "truncated": total > rows.len(),
+                                // all_scopes e SEMPRE lexical por desenho (varre
+                                // escopos com BM25); declarar no retorno evita
+                                // o consumidor interpretar como hybrid.
                                 "mode": "lexical",
                                 "all_scopes": true,
+                                "note": "all_scopes e lexical-only: cada escopo e varrido com BM25 (sem embedding); hits trazem o scope de origem",
                                 "errors": errors,
                                 "hits": rows.iter().map(|(s, h)| {
                                     let mut v = hit_json(h);
@@ -2961,7 +2985,14 @@ fn main() {
                                 preview_text(&mut hits, mb as usize);
                             }
                             let zero_hit_hint = if hits.is_empty() {
-                                zero_hit_scope_hint(&mut db)
+                                let base = if namespaces.is_empty() {
+                                    Some(format!(
+                                        "nenhuma trigger rule casa com '{path}' (registre: curate op=set_trigger)"
+                                    ))
+                                } else {
+                                    zero_hit_scope_hint(&mut db)
+                                };
+                                base
                             } else {
                                 None
                             };
@@ -3216,7 +3247,16 @@ fn main() {
                                 }
                             }
                         } else {
-                            json!({"hit_count": page.len(), "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
+                            // `hits` SEMPRE no structuredContent (nao so com
+                            // format=json): o consumidor maquina nao depende de
+                            // lembrar o flag para achar o array. Projetado do
+                            // page JA com preview/causal (o `hits_value` acima
+                            // e anterior ao preview e sem ancestry).
+                            let hits_after: Value = match &causal_rows_json {
+                                Some(rows) => json!(rows),
+                                None => json!(page.iter().map(hit_json).collect::<Vec<_>>()),
+                            };
+                            json!({"hits": hits_after, "hit_count": page.len(), "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
                         };
                         let mut result = mcp_tool_result(&text, structured, false);
                         if let Some(n) = next {
@@ -3491,7 +3531,20 @@ fn main() {
                                     page.iter().map(fmt_hit).collect::<Vec<_>>().join("\n")
                                 };
                                 let zero_hit_hint = if hs.is_empty() {
-                                    zero_hit_scope_hint(&mut db)
+                                    let scope_hint = zero_hit_scope_hint(&mut db);
+                                    // entities sem scope ve SO globais (null-scoping):
+                                    // dizer isso evita ler o 0 como "nao existe".
+                                    let scoped_note = if scope.is_empty()
+                                        && dims_filter.is_global_only()
+                                    {
+                                        Some("busca sem scope ve SO memoria global (null-scoping): passe scope= ou scope_user/agent/app/run se a memoria for escopada")
+                                    } else {
+                                        None
+                                    };
+                                    match (scope_hint, scoped_note) {
+                                        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                                        (a, b) => a.or(b.map(str::to_string)),
+                                    }
                                 } else {
                                     None
                                 };
@@ -5048,12 +5101,27 @@ fn main() {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         let mut answers: Vec<Value> = Vec::new();
-                        let questions = args["questions"].as_array().cloned().unwrap_or_default();
+                        // Açúcar v1.8: `question: "..."` equivale a
+                        // questions:[{ask:"evidence_sufficient", query}].
+                        // O contrato fechado (ask enum) continua valendo em
+                        // questions[]; isto so poupa o consumidor de lembrar
+                        // o shape mínimo.
+                        let mut questions =
+                            args["questions"].as_array().cloned().unwrap_or_default();
+                        if questions.is_empty() {
+                            if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
+                                let mut item = json!({"ask": "evidence_sufficient", "query": q});
+                                if let Some(s) = args["scope"].as_str() {
+                                    item["scope"] = json!(s);
+                                }
+                                questions.push(item);
+                            }
+                        }
                         if questions.is_empty() {
                             send(&error_response(
                                 &id,
                                 -32602,
-                                "decide requer questions[] (perguntas com espaços fechados)",
+                                "decide requer questions[] (perguntas com espaços fechados) ou question: \"...\" (atalho para ask=evidence_sufficient)",
                             ));
                             continue;
                         }
@@ -5416,9 +5484,29 @@ fn main() {
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                         }
                     }
-                    "era_report" => match db.era_report_lines() {
-                        Ok(lines) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
-                                "content":[{"type":"text","text":lines.join("\n")}],"isError":false}})),
+                    "era_report" => match db.era_report() {
+                        // Objeto NOMEADO no structuredContent (mesma forma dos
+                        // outros views do health): a prosa continua sendo a
+                        // leitura humana.
+                        Ok(r) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                        "content":[{"type":"text","text":neural_sgdb::era::era_report_lines(&r).join("\n")}],
+                        "isError":false,
+                        "structuredContent":{
+                            "verdict": r.verdict,
+                            "indexed_dims": r.indexed_dims,
+                            "docs_per_dim": r.docs_per_dim.iter().map(|(d, c)| json!({"dim": d, "docs": c})).collect::<Vec<_>>(),
+                            "model_ids": r.model_ids,
+                            "docs_per_model": r.docs_per_model.iter().map(|(m, c)| json!({"model_id": m, "docs": c})).collect::<Vec<_>>(),
+                            "bq_words_per_vec": r.bq_words_per_vec,
+                            "companion_coverage": r.companion_coverage,
+                            "text_bytes": r.text_bytes,
+                            "plan": r.plan,
+                            "estimate": {
+                                "docs_to_reembed": r.estimate.docs_to_reembed,
+                                "db_side_ns": r.estimate.db_side_ns,
+                                "formula": r.estimate.formula
+                            }
+                        }}})),
                         Err(e) => send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "content":[{"type":"text","text":mcp_actionable_error(e)}],"isError":true,"structuredContent":mcp_error_data(&e)}})),
                     },

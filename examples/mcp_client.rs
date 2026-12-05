@@ -383,6 +383,26 @@ fn main() {
     }
     rep.phase("tools/list", &t);
 
+    // ---------- --version (sem handshake, sem abrir DB) ----------
+    let t = Instant::now();
+    let ver = Command::new(&bin)
+        .arg("--version")
+        .env("NEURAL_SGDB_DB", &db)
+        .output()
+        .ok();
+    let ver_txt = ver
+        .as_ref()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    rep.check(
+        "mcp_server --version imprime versao+contrato sem handshake",
+        ver.as_ref().is_some_and(|o| o.status.success())
+            && ver_txt.contains(env!("CARGO_PKG_VERSION"))
+            && ver_txt.contains("MCP contract"),
+        ver_txt,
+    );
+    rep.phase("--version", &t);
+
     // ---------- doutrina persistida (MCP seed) ----------
     let t = Instant::now();
     let (txt, is_err) = srv.tool(
@@ -2132,6 +2152,20 @@ fn main() {
             && answers[0]["answer"]["hits"] == 0,
         r.to_string(),
     );
+    // v1.8 (item 13): atalho `question: "..."` = evidence_sufficient no query.
+    let r = srv.rpc(
+        "tools/call",
+        json!({"name": "decide", "arguments": {"question": "hot test alpha"}}),
+    );
+    let answers = r["result"]["structuredContent"]["answers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    rep.check(
+        "decide: question= atalho vira evidence_sufficient com query",
+        answers.len() == 1 && answers[0]["ask"] == "evidence_sufficient",
+        r.to_string(),
+    );
     // Movimento 3: prefetch de candidatos com sinais decompostos (Eq. 8/23).
     let r = srv.rpc(
         "tools/call",
@@ -2810,6 +2844,14 @@ fn main() {
         "recall lexical devolve structuredContent com recall/status",
         r["result"]["structuredContent"]["recall"]["status"].is_string()
             && r["result"]["structuredContent"]["recall"]["mode"].as_str() == Some("lexical"),
+        r.to_string(),
+    );
+    // v1.8 (item 14): `hits` no structuredContent SEM format=json.
+    rep.check(
+        "recall default: structuredContent traz hits[] (nao so com format=json)",
+        r["result"]["structuredContent"]["hits"]
+            .as_array()
+            .is_some(),
         r.to_string(),
     );
     // semantic/hybrid/causal exigem vetor sem embedder configurado (ADR-0008) — erro tipado

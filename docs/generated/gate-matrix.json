@@ -1,17 +1,19 @@
 {
   "generated_by": "scripts/gate-all.sh",
-  "crate": "1.7.9",
-  "mcp_contract": "1.7.9",
+  "crate": "1.8.0",
+  "mcp_contract": "1.8.0",
   "checks": {
-    "lib": { "command": "cargo test --lib", "total": 525, "failed": 0 },
-    "p2p": { "command": "cargo test --features p2p --lib", "total": 541, "failed": 0 },
-    "no_std": { "command": "cargo test --no-default-features --lib", "total": 440, "failed": 0 },
+    "lib": { "command": "cargo test --lib", "total": 526, "failed": 0 },
+    "p2p": { "command": "cargo test --features p2p --lib", "total": 542, "failed": 0 },
+    "no_std": { "command": "cargo test --no-default-features --lib", "total": 441, "failed": 0 },
     "multi_agent": { "command": "cargo test --test multi_agent", "total": 21, "failed": 0 },
     "adversarial": { "command": "cargo test --test adversarial", "total": 14, "failed": 0 },
-    "hot_test": { "command": "cargo run --example mcp_client", "total": 236, "failed": 0 },
+    "hot_test": { "command": "cargo run --example mcp_client", "total": 239, "failed": 0 },
     "bare_metal": { "command": "cargo check --no-default-features --target x86_64-unknown-none", "result": "clean" },
     "clippy": { "command": "cargo clippy --all-targets --all-features -- -D warnings", "result": "clean" },
     "gen_mcp_surface": { "command": "bash scripts/gen-mcp-surface.sh check", "result": "clean" },
-    "docs_version_gate": { "command": "bash scripts/docs-version-gate.sh", "result": "clean" }
+    "docs_version_gate": { "command": "bash scripts/docs-version-gate.sh", "result": "clean" },
+    "ci_yml": { "command": "bash scripts/ci-yml-gate.sh", "result": "clean" },
+    "live_numbers": { "command": "python scripts/live-numbers-gate.py", "result": "clean" }
   }
 }

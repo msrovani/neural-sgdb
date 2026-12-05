@@ -77,6 +77,12 @@ run "lib-serial"    cargo test --lib -- --test-threads=1
 run "p2p"           cargo test --features p2p
 run "no-std-tests"  cargo test --no-default-features
 run "integration"   cargo test --test multi_agent
+# 2026-12-04: `ci.yml:150` tinha YAML invalido (`: ` em scalar) e o GitHub
+# rejeitava o workflow inteiro -> runs `failure` com ZERO jobs, sem log. Gate
+# local de YAML custa 1 comando e pega a classe antes do push.
+run "ci-yml"        bash scripts/ci-yml-gate.sh
+# Licao audit174/ghost-numbers: prosa com contagem envelhece em silencio.
+run "live-numbers"  "$PY" scripts/live-numbers-gate.py
 # Campanha adversarial (1.7.5): nao tinha grupo proprio (so' rodava dentro de
 # `cargo test --features p2p`, sem contagem pinada). Gate que nao conta o teste
 # nao ve o teste sumir.

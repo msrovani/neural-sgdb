@@ -38,6 +38,11 @@ MA_T=0;   MA_F=0
 ADV_T=0;  ADV_F=0
 HOT_T=0;  HOT_F=0
 BARE=failed; CLIPPY=failed; SURFACE=failed; DOCSV=failed
+CIY=failed; NUMS=failed
+
+# Python do CI (ubuntu) e o do Windows nem sempre tem o mesmo nome.
+PY=python3
+if ! "$PY" --version >/dev/null 2>&1; then PY=python; fi
 
 ok()  { printf '  %-18s %s\n' "$1" "$2"; }
 bad() { printf '  %-18s FALHOU (log %s)\n' "$1" "$2"; tail -6 "$2" | sed 's/^/      /'; FAIL=1; }
@@ -110,7 +115,10 @@ MA_T=$G_T;    MA_F=$G_F
 # Campanha adversarial (1.7.5): so' rodava de carona em `cargo test --features p2p`;
 # sem chave propria na matriz o drift de contagem (teste sumindo/ignorado) era
 # invisivel. `file-storage` esta' no default, entao conta 12 aqui.
-run_suite adversarial "$LOGS/adversarial.log" cargo test --test adversarial
+# 2026-12-04: a varredura de truncamento domina o tempo do gate; aqui ela roda
+# AMOSTRADA (stride 4) e o release-gate.sh roda exaustiva (default 1).
+ADV_TRUNCATE_STRIDE="${ADV_TRUNCATE_STRIDE:-4}" \
+  run_suite adversarial "$LOGS/adversarial.log" cargo test --test adversarial
 ADV_T=$G_T;   ADV_F=$G_F
 run_hot "$LOGS/hot_test.log"
 
@@ -139,6 +147,18 @@ if bash scripts/docs-version-gate.sh >"$LOGS/docs.log" 2>&1; then
 else
   bad docs_version_gate "$LOGS/docs.log"
 fi
+# 2026-12-04: ci.yml com YAML invalido = runs com ZERO jobs (sem log).
+if bash scripts/ci-yml-gate.sh >"$LOGS/ci_yml.log" 2>&1; then
+  CIY=clean; ok ci_yml clean
+else
+  bad ci_yml "$LOGS/ci_yml.log"
+fi
+# Licao audit174/ghost-numbers: numero vivo em prosa diverge da matriz.
+if "$PY" scripts/live-numbers-gate.py >"$LOGS/live_numbers.log" 2>&1; then
+  NUMS=clean; ok live_numbers clean
+else
+  bad live_numbers "$LOGS/live_numbers.log"
+fi
 
 TMP_MATRIX="$LOGS/gate-matrix.json"
 cat >"$TMP_MATRIX" <<EOF
@@ -156,14 +176,16 @@ cat >"$TMP_MATRIX" <<EOF
     "bare_metal": { "command": "cargo check --no-default-features --target x86_64-unknown-none", "result": "$BARE" },
     "clippy": { "command": "cargo clippy --all-targets --all-features -- -D warnings", "result": "$CLIPPY" },
     "gen_mcp_surface": { "command": "bash scripts/gen-mcp-surface.sh check", "result": "$SURFACE" },
-    "docs_version_gate": { "command": "bash scripts/docs-version-gate.sh", "result": "$DOCSV" }
+    "docs_version_gate": { "command": "bash scripts/docs-version-gate.sh", "result": "$DOCSV" },
+    "ci_yml": { "command": "bash scripts/ci-yml-gate.sh", "result": "$CIY" },
+    "live_numbers": { "command": "python scripts/live-numbers-gate.py", "result": "$NUMS" }
   }
 }
 EOF
 
-# A matriz tem de ser um documento COMPLETO: dez gates, nada de arquivo vazio
+# A matriz tem de ser um documento COMPLETO: doze gates, nada de arquivo vazio
 # (o bug do "check OK" comparando dois vazios). Se faltar chave, o gate falhou.
-if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 10 ]; then
+if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 12 ]; then
   echo "gate-all: matriz incompleta em $TMP_MATRIX — abortando"
   exit 1
 fi

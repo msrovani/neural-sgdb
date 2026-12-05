@@ -12,8 +12,19 @@
 set -uo pipefail
 
 cur=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-# previous released version = the 2nd '## [x.y.z]' heading in CHANGELOG.
-prev=$(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | sed -n '2p' | tr -d '#[] ')
+# Previous release = a MAIOR versão do CHANGELOG estritamente menor que a
+# atual. A regra antiga (2ª heading) quebrava quando o CHANGELOG tinha duas
+# seções da MESMA versão (merge de linhas independentes): o gate derivava
+# previous=current e acusava o próprio release como stale.
+prev=""
+while IFS= read -r v; do
+  [ -z "$v" ] && continue
+  [ "$v" = "$cur" ] && continue
+  # ordena (v, cur) com -V: se v vem primeiro, v < cur.
+  if [ "$(printf '%s\n%s\n' "$v" "$cur" | sort -V | head -1)" = "$v" ]; then
+    prev="$v"
+  fi
+done < <(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '#[] ' | sort -Vu)
 if [ -z "$prev" ]; then
   echo "docs-version-gate: não achei a versão anterior no CHANGELOG"; exit 0
 fi
@@ -31,6 +42,10 @@ live=(
 )
 # Escapa o ponto do semver para regex.
 pat="${prev//./\\.}"
+# `\b` NAO serve aqui: em `v1.7.9` o `v` e o `1` sao ambos word chars, entao
+# `\b1` nunca casa e a mencao com prefixo `v` ESCAPAVA do gate (achado
+# 2026-12-05). A borda e' o token inteiro: `v?X.Y.Z` seguido de nao-digito.
+vpat="v?${pat}([^0-9]|$)"
 # Exceção NOMEADA: o plano da auditoria carrega a versao no FILENAME
 # (`docs/AUDIT-1.7.1.md`) e citar o arquivo e' historia, nao drift (mesma regra
 # do CHANGELOG/ADR). O caminho e' removido antes de casar; uma mencao solta a
@@ -38,9 +53,9 @@ pat="${prev//./\\.}"
 hits=""
 for f in "${live[@]}"; do
   [ -f "$f" ] || continue
-  m=$(grep -nE "\b${pat}\b" "$f" | while IFS= read -r line; do
+  m=$(grep -nE "$vpat" "$f" | while IFS= read -r line; do
     rest=${line//AUDIT-$prev.md/}
-    if printf '%s' "$rest" | grep -qE "\b${pat}\b"; then printf '%s\n' "$line"; fi
+    if printf '%s' "$rest" | grep -qE "$vpat"; then printf '%s\n' "$line"; fi
   done)
   if [ -n "$m" ]; then
     hits="${hits}${f}:\n${m}\n"

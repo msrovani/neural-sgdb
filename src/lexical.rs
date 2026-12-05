@@ -297,8 +297,11 @@ impl LexicalIndex {
     /// Os termos casados NAO sao coletados aqui: so' os k hits devolvidos
     /// precisam do grounding, e o caminho antigo alocava um `Vec<String>` por
     /// doc do pool inteiro (25 ms/query @10k docs, medido no bench_hotpaths).
-    fn accumulate(&self, uniq: &BTreeMap<String, ()>) -> BTreeMap<String, f32> {
-        let mut scores: BTreeMap<String, f32> = BTreeMap::new();
+    fn accumulate(&self, uniq: &BTreeMap<String, ()>) -> BTreeMap<&str, f32> {
+        // `&str` (emprestado das postings) como chave: o laco abaixo roda uma
+        // vez por ENTRADA de posting, e clonar o doc-key ali era O(postings)
+        // alocacoes por query. So os k hits finais viram `String`.
+        let mut scores: BTreeMap<&str, f32> = BTreeMap::new();
         let n = self.n_docs.max(1) as f32;
         // avgdl: comprimento medio do corpus. Corpus vazio/1 doc cai em 1.0
         // (sem avgdl o denominador viraria 0 e o score, NaN).
@@ -317,7 +320,7 @@ impl LexicalIndex {
                 let dl = *self.doc_len.get(key).unwrap_or(&1) as f32;
                 let norm = 1.0 - BM25_B + BM25_B * (dl / avgdl);
                 let s = idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm);
-                *scores.entry(key.clone()).or_insert(0.0) += s;
+                *scores.entry(key.as_str()).or_insert(0.0) += s;
             }
         }
         scores
@@ -339,11 +342,11 @@ impl LexicalIndex {
     /// frente em O(n) e so' os k escolhidos sao ordenados (O(k log k)). O
     /// resultado e' byte-identico ao `sort` completo + `truncate`, porque o
     /// comparador e' uma ORDEM TOTAL (score desc, key asc) e as keys sao unicas.
-    fn top_k(mut scored: Vec<(String, f32)>, k: usize) -> Vec<(String, f32)> {
-        let ord = |a: &(String, f32), b: &(String, f32)| {
+    fn top_k(mut scored: Vec<(&str, f32)>, k: usize) -> Vec<(&str, f32)> {
+        let ord = |a: &(&str, f32), b: &(&str, f32)| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(core::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.0.cmp(b.0))
         };
         if k == 0 || scored.is_empty() {
             return Vec::new();
@@ -369,8 +372,8 @@ impl LexicalIndex {
         scored
             .into_iter()
             .map(|(key, s)| {
-                let terms = self.matched_terms_of(&uniq, &key);
-                (key, s, terms)
+                let terms = self.matched_terms_of(&uniq, key);
+                (String::from(key), s, terms)
             })
             .collect()
     }
@@ -381,6 +384,9 @@ impl LexicalIndex {
     pub fn search_fast(&self, query: &str, k: usize) -> Vec<(String, f32)> {
         let uniq = Self::query_terms(query);
         Self::top_k(self.accumulate(&uniq).into_iter().collect(), k)
+            .into_iter()
+            .map(|(key, s)| (String::from(key), s))
+            .collect()
     }
 }
 

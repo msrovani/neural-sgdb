@@ -1536,6 +1536,7 @@ impl Storage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec; // no_std test build: `vec!` não está no prelude
 
     #[test]
     fn crc32_known_vector() {
@@ -1557,12 +1558,17 @@ mod tests {
     }
 
     #[test]
-    fn box_forwards_optional_storage_methods() {
-        // Fix pós-1.6.0: `AiosDatabaseEngine` guarda `Box<dyn Storage>` e chama os
-        // métodos OPCIONAIS do trait. Sem forward explícito no
-        // `impl Storage for Box<dyn Storage>`, a resolução cai no default do
-        // trait — `compact()` virava no-op e `Sgdb::compact()` era placebo.
-        // Backend espião registra o que atravessa o Box.
+    fn box_forwards_every_storage_method() {
+        // Fix pós-1.6.0: `AiosDatabaseEngine` guarda `Box<dyn Storage>` e chama
+        // os métodos do trait. Sem forward explícito no
+        // `impl Storage for Box<dyn Storage>`, a resolução do Rust acha o
+        // DEFAULT do trait ANTES do deref para `dyn Storage` — `compact()`
+        // virava no-op e `Sgdb::compact()` era placebo.
+        //
+        // Lição audit161/box-forwarding: o guard tem de COBRIR TODO o trait,
+        // não só os métodos que quebraram uma vez. O Spy sobrescreve cada
+        // método (default incluído) com um valor sentinela próprio; o teste
+        // chama tudo ATRAVÉS do Box e compara com as sentinelas.
         use core::sync::atomic::{AtomicUsize, Ordering};
         static COMPACTS: AtomicUsize = AtomicUsize::new(0);
         static BATCHES: AtomicUsize = AtomicUsize::new(0);
@@ -1574,13 +1580,26 @@ mod tests {
             fn put(&mut self, _k: &[u8], _v: &[u8]) -> Result<(), SgdbError> {
                 Ok(())
             }
-            fn get(&mut self, _k: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
-                Ok(None)
+            fn get(&mut self, k: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
+                Ok(Some(k.to_vec()))
             }
             fn scan_prefix(&mut self, _p: &[u8]) -> Result<ScanResult, SgdbError> {
-                Ok(Vec::new())
+                Ok(vec![(b"p".to_vec(), b"v".to_vec())])
+            }
+            fn scan_prefix_visit(
+                &mut self,
+                _p: &[u8],
+                visit: &mut VisitFn<'_>,
+            ) -> Result<(), SgdbError> {
+                visit(b"visit", b"v")
             }
             fn delete(&mut self, _k: &[u8]) -> Result<(), SgdbError> {
+                Ok(())
+            }
+            fn durability(&self) -> Durability {
+                Durability::Durable
+            }
+            fn sync_durable(&mut self) -> Result<(), SgdbError> {
                 Ok(())
             }
             fn compact(&mut self) -> Result<(), SgdbError> {
@@ -1590,13 +1609,57 @@ mod tests {
             fn supports_compact(&self) -> bool {
                 true
             }
+            fn capacity_bytes(&self) -> Option<u64> {
+                Some(111)
+            }
+            fn used_bytes(&self) -> Option<u64> {
+                Some(22)
+            }
+            fn recovery_skipped_bytes(&self) -> u64 {
+                33
+            }
+            fn recovery_after_gap(&self) -> bool {
+                true
+            }
+            fn recovery_recovered_records(&self) -> u64 {
+                44
+            }
             fn put_many(&mut self, _items: &[(&[u8], &[u8])]) -> Result<(), SgdbError> {
                 BATCHES.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         }
         let mut boxed: Box<dyn Storage> = Box::new(Spy);
+        assert_eq!(boxed.name(), "spy");
+        assert_eq!(boxed.get(b"k").unwrap(), Some(b"k".to_vec()));
+        assert_eq!(boxed.scan_prefix(b"").unwrap().len(), 1);
+        let mut visited = Vec::new();
+        boxed
+            .scan_prefix_visit(b"", &mut |k: &[u8], _v: &[u8]| {
+                visited.push(k.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            visited,
+            vec![b"visit".to_vec()],
+            "Box engoliu scan_prefix_visit"
+        );
+        assert_eq!(
+            boxed.durability(),
+            Durability::Durable,
+            "Box engoliu durability"
+        );
         assert!(boxed.supports_compact(), "Box engoliu supports_compact");
+        assert_eq!(
+            boxed.capacity_bytes(),
+            Some(111),
+            "Box engoliu capacity_bytes"
+        );
+        assert_eq!(boxed.used_bytes(), Some(22), "Box engoliu used_bytes");
+        assert_eq!(boxed.recovery_skipped_bytes(), 33);
+        assert!(boxed.recovery_after_gap());
+        assert_eq!(boxed.recovery_recovered_records(), 44);
         boxed.compact().unwrap();
         boxed.put_many(&[(b"k" as &[u8], b"v" as &[u8])]).unwrap();
         assert_eq!(COMPACTS.load(Ordering::SeqCst), 1, "Box engoliu compact");

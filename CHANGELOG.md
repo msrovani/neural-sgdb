@@ -8,6 +8,70 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.0] — 2026-12-05 (30 itens aprovados: contratos MCP aditivos, gates novos, perf)
+
+### MCP (contratos ADITIVOS)
+
+- **`decide` aceita `question: "..."`** (atalho = `questions:[{ask:"evidence_sufficient", query}]`);
+  o schema documenta que `ask` é INTENÇÃO (enum), não a pergunta.
+- **`recall` sempre devolve `hits[]` no `structuredContent`** (antes só com
+  `format=json`); `all_scopes` declara `note` lexical-only.
+- **Hints de zero-hit**: `entities` sem scope avisa null-scoping; `path=` sem
+  regra avisa "nenhuma trigger rule casa".
+- **`health(view=era)`** devolve objeto NOMEADO no `structuredContent`
+  (`verdict/indexed_dims/docs_per_dim/...`) além da prosa.
+- **`mcp_server --version` / `-V`**: imprime versão+contrato e sai SEM abrir DB
+  (descobre binário velho sem handshake).
+
+### Corrigido
+
+- **Falso positivo de era** (`put_inner`): a comparação era `words*64 != dim`,
+  que acusa TODO embedding de dim < 64 (1 word cobre 1..=64). Agora compara por
+  bucket (`ceil(dim/64)`), com teste. Era o ruído `era divergente` do bench.
+- **`docs-version-gate`**: `previous` = maior versão do CHANGELOG estritamente
+  menor que a atual (a regra da 2ª heading quebrava com duas seções da mesma
+  versão, exatamente o caso do merge 1.7.8).
+- **CI inválido**: `ci.yml:150` tinha `: ` em scalar não-quotado → workflow
+  rejeitado, runs `failure` com ZERO jobs desde `b640d63`. Nome quotado +
+  actions do job `no-std-32bit` pinadas por SHA.
+- **`tests/adversarial.rs`**: dir temp por PID + limpeza `.lock`/`.idx`; a
+  varredura de truncamento aceita `ADV_TRUNCATE_STRIDE` (gate usa 4, release
+  gate exaustivo) e o dir por PID não é apagado (testes rodam em paralelo).
+
+### Performance
+
+- **Lexical sem clone por posting**: `accumulate` usa `&str` emprestado das
+  postings; só os k hits finais viram `String`. Ranking BM25 inalterado
+  (golden de ranking verde).
+- **Fast-mount IDX2 medido** (nao promovido a default): 1.7-2.3x no open
+  (`bench_index_snapshot`, fingerprint identico nos 3 caminhos; 89->51 ms @ 8k).
+  O mount NAO valida atualidade do snapshot: apos crash/restart com writes
+  posteriores ao persist, docs ficam fora do ART (hot test: `validate` acusou).
+  Default segue `off` ate existir dirty-marker ou prova O(1) de atualidade.
+
+### Ferramentas / gates
+
+- `scripts/ci-yml-gate.sh` (YAML dos workflows) e `scripts/live-numbers-gate.py`
+  (contagens vivas vs `gate-matrix.json`) entram no `gate-all.sh` (12 gates) e
+  no `release-gate.sh`.
+- `scripts/check-tokenizer-change.sh` (checklist da lição tokenize-consumers),
+  `scripts/audit-divergence.sh` (auditorias divergentes fix-a-fix),
+  `scripts/rebuild-mcp.sh` (mata o server, rebuilda e reinstala os binários,
+  imprime `--version`).
+- Guard do `Box<dyn Storage>` cobre TODO o trait (não só compact/put_many).
+
+### Adequações
+
+- `connectors/README.md`: stderr do server no PowerShell vira
+  `NativeCommandError` com exit falso não-zero (use `$LASTEXITCODE`).
+- Curadoria do DB vivo: `expire_old`, `consolidate`, `audit_checkpoint`
+  (decay omitido de propósito: counter-tick ≠ wall-clock). `hygiene` reporta
+  33 grupos de textos duplicados em `md/L3/mcp/...` (append-history de outros
+  projetos) — NÃO apagados: decisão do host.
+- Embedder real (`multilingual`) segue não plugado no exemplo MCP: exige linkar
+  `crates/nsgdb-embed` (crate host). O servidor avisa honestamente quando o
+  label não está plugado.
+
 ## [1.7.9] — 2026-12-04 (robustez adversarial + memória)
 
 ### Corrigido
