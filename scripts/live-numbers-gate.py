@@ -15,6 +15,11 @@ import sys
 ROOT = "."
 MATRIX = f"{ROOT}/docs/generated/gate-matrix.json"
 
+# Caminho opcional (argv[1]): o `gate-all.sh` passa a MEDIÇÃO corrente, porque
+# no modo `gen` a matriz do repo ainda é a ANTERIOR quando este gate roda
+# (comparar com ela dava "clean" um release atrás).
+MATRIX_ARG = sys.argv[1] if len(sys.argv) > 1 else MATRIX
+
 
 def read(path):
     try:
@@ -26,7 +31,7 @@ def read(path):
 
 def main():
     try:
-        with open(MATRIX, encoding="utf-8") as fh:
+        with open(MATRIX_ARG, encoding="utf-8") as fh:
             matrix = json.load(fh)["checks"]
     except FileNotFoundError:
         # `gate-all.sh gen` remove a matriz antes de medir (o hot test nao pode

@@ -2622,7 +2622,31 @@ fn main() {
 
     // ---------- fase 9: caminhos de erro ----------
     let t = Instant::now();
+    // Dual-era (MCP 2026-07-28): server/discover e servido, nao -32601.
     let r = srv.rpc("server/discover", json!({}));
+    rep.check(
+        "server/discover anuncia as duas eras (2026-07-28 + 2025-11-25)",
+        r["result"]["supportedVersions"]
+            .as_array()
+            .is_some_and(|a| {
+                a.iter().any(|v| v == "2026-07-28") && a.iter().any(|v| v == "2025-11-25")
+            })
+            && r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "neural-sgdb",
+        r.to_string(),
+    );
+    // Pedido MODERNO (revisao em _meta, sem initialize): o resultado carrega
+    // `resultType`, o discriminador da revisao.
+    let r = srv.rpc(
+        "tools/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+    );
+    rep.check(
+        "tools/list moderno devolve resultType=complete",
+        r["result"]["resultType"] == "complete"
+            && r["result"]["tools"].as_array().map(|a| a.len()) == Some(5),
+        r.to_string(),
+    );
+    let r = srv.rpc("foo/bar", json!({}));
     rep.check(
         "method desconhecido → -32601",
         r["error"]["code"] == -32601,

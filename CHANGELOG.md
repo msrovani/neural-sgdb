@@ -8,6 +8,34 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.1] - 2026-12-05 (dual-era MCP 2026-07-28, embedder HTTP, snapshot dirty-marker)
+
+### MCP (dual-era, aditivo)
+
+- **server/discover** (MCP 2026-07-28): o servidor anuncia `supportedVersions`
+  [`2026-07-28`, `2025-11-25`] + capabilities + serverInfo. Pedidos MODERNOS
+  (revisao em `_meta`, sem `initialize`) sao servidos stateless e o resultado
+  carrega `resultType: "complete"`; o caminho legado (`initialize` 2025-11-25)
+  segue intacto. Habilita conexao compartilhada (`pool`) no cliente.
+- **Embedder HTTP zero-dep** (`NEURAL_SGDB_EMBEDDER=http` +
+  `NEURAL_SGDB_EMBEDDER_URL=http://host:port`): `POST /embed` -> embedding.
+  O modelo roda FORA do crate (ADR-0008); timeout de 10s, dim e finitude
+  validadas.
+
+### Corrigido
+
+- **Seed da doutrina usava DemoEmbedder (256) sempre**: num DB novo isso
+  definia a era do BQ e recusava todo embedding de modelo real (ex.: 384).
+  Agora usa o embedder ATIVO (contrato P4); Demo so quando nao ha embedder.
+- **Snapshot de indice sem prova de atualidade**: marcador
+  `sys/idx/snapshot/state` - open grava `dirty`, encerramento LIMPO grava
+  `clean` (apos o persist final), mount exige `clean`. Crash/writes nao
+  persistidos => rebuild. Com isso `NEURAL_SGDB_INDEX_SNAPSHOT` default vira
+  **auto** (fast-mount medido 1.7-2.3x no open).
+
+### Matriz
+
+- lib / p2p / no_std / adversarial / hot: ver `docs/generated/gate-matrix.json`.
 ## [1.8.0] — 2026-12-05 (30 itens aprovados: contratos MCP aditivos, gates novos, perf)
 
 ### MCP (contratos ADITIVOS)

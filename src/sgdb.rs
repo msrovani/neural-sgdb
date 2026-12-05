@@ -3250,6 +3250,13 @@ impl Sgdb {
         self.engine.persist_index_snapshot(now)
     }
 
+    /// Marca o snapshot como CONFIÁVEL: só num encerramento LIMPO, DEPOIS do
+    /// persist final. O `open_with_snapshot` grava `dirty` ao abrir, então o
+    /// mount só aceita um snapshot que o processo anterior fechou limpo.
+    pub fn mark_index_snapshot_clean(&mut self) -> Result<(), SgdbError> {
+        self.engine.mark_index_snapshot_clean()
+    }
+
     /// Abre com fast-mount do snapshot IDX1 persistido (`persist_index_
     /// snapshot`): monta ART/entidades/era/counts SEM ler os docs, valida o
     /// fingerprint interno e cai para o full rebuild em qualquer inconsistência
@@ -3275,7 +3282,11 @@ impl Sgdb {
         backend: impl Storage + 'static,
     ) -> Result<Self, SgdbError> {
         let mut engine = AiosDatabaseEngine::new(node_id, Box::new(backend));
+        // Mount LÊ o marcador do fechamento anterior (`clean` = snapshot atual).
+        // Só DEPOIS de decidir é que este processo suja: a partir daqui há um
+        // writer, e um crash sem encerramento limpo deixa `dirty`.
         let (mounted, ms) = timed_ms(|| engine.try_mount_index_snapshot());
+        engine.mark_index_snapshot_dirty();
         let metrics = match mounted? {
             Some(n) => {
                 crate::sgdb_log!(
@@ -14302,6 +14313,8 @@ mod tests {
             .unwrap();
             let fp = db.index_fingerprint();
             db.persist_index_snapshot(100).unwrap();
+            // Encerramento LIMPO: o mount exige o marcador `clean`.
+            db.mark_index_snapshot_clean().unwrap();
             fp
         };
 

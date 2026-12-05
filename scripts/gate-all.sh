@@ -154,7 +154,13 @@ else
   bad ci_yml "$LOGS/ci_yml.log"
 fi
 # Licao audit174/ghost-numbers: numero vivo em prosa diverge da matriz.
-if "$PY" scripts/live-numbers-gate.py >"$LOGS/live_numbers.log" 2>&1; then
+# Compara contra a MEDIÇÃO corrente (não contra a matriz do repo: no modo
+# `gen` ela ainda é a anterior e o gate daria "clean" um release atrás).
+LIVE_CAND="$LOGS/live-numbers-candidate.json"
+cat >"$LIVE_CAND" <<EOF
+{"checks":{"lib":{"total":$LIB_T},"p2p":{"total":$P2P_T},"no_std":{"total":$NOSTD_T},"hot_test":{"total":$HOT_T}}}
+EOF
+if "$PY" scripts/live-numbers-gate.py "$LIVE_CAND" >"$LOGS/live_numbers.log" 2>&1; then
   NUMS=clean; ok live_numbers clean
 else
   bad live_numbers "$LOGS/live_numbers.log"

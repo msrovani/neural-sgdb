@@ -42,6 +42,24 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
             eprintln!("[neural-sgdb] embedder: demo (trigram hash, EXPLICITO)");
             Some(Box::new(DemoEmbedder))
         }
+        // 2026-12-05 (item 2b): embedder HTTP zero-dep. O modelo roda FORA do
+        // crate (ADR-0008); aqui so o contrato do trait contra um endpoint.
+        Ok(s) if s == "http" => {
+            let url = std::env::var("NEURAL_SGDB_EMBEDDER_URL").unwrap_or_default();
+            match parse_http_base(&url) {
+                Some((host, port)) => {
+                    eprintln!("[neural-sgdb] embedder: http ({url})");
+                    Some(Box::new(HttpEmbedder { host, port }))
+                }
+                None => {
+                    eprintln!(
+                        "[neural-sgdb] embedder 'http' exige \
+                         NEURAL_SGDB_EMBEDDER_URL=http://host:port (recebido '{url}')"
+                    );
+                    None
+                }
+            }
+        }
         Ok(other) if !other.is_empty() => {
             eprintln!(
                 "[neural-sgdb] embedder '{other}' ainda nao plugado — sem host embedder \
@@ -53,6 +71,110 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
             eprintln!("[neural-sgdb] embedder: none (ADR-0008 lexical-first)");
             None
         }
+    }
+}
+
+/// `http://host:port` → (host, port). Sem path: o contrato é `POST /embed`.
+fn parse_http_base(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("http://")?;
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = rest.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// Embedder via HTTP/1.1 cru (zero-dep, std): `POST /embed {"text": ...}` →
+/// `{"embedding": [...]}`. Espelha `examples/embedder_http.rs`; o modelo é
+/// externo por contrato (ADR-0008).
+struct HttpEmbedder {
+    host: String,
+    port: u16,
+}
+
+/// Corpo JSON de uma resposta HTTP/1.1 (por `Content-Length`).
+fn http_body(buf: &[u8]) -> Option<&str> {
+    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
+    let len = head
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Content-Length:")
+                .or_else(|| l.strip_prefix("content-length:"))
+        })?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let body_start = head_end + 4;
+    if buf.len() >= body_start + len {
+        std::str::from_utf8(&buf[body_start..body_start + len]).ok()
+    } else {
+        None
+    }
+}
+
+impl Embedder for HttpEmbedder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, neural_sgdb::SgdbError> {
+        use std::io::{Read, Write};
+        let body = serde_json::json!({ "text": text }).to_string();
+        let mut stream = std::net::TcpStream::connect((self.host.as_str(), self.port))
+            .map_err(|_| neural_sgdb::SgdbError::Storage("http embed connect"))?;
+        // Um endpoint morto NÃO pode pendurar o servidor MCP inteiro.
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let req = format!(
+            "POST /embed HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.host,
+            self.port,
+            body.len()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|_| neural_sgdb::SgdbError::Storage("http embed write"))?;
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    resp.extend_from_slice(&chunk[..n]);
+                    if resp.len() > 65_536 {
+                        break;
+                    }
+                }
+            }
+        }
+        let body_str = http_body(&resp).ok_or(neural_sgdb::SgdbError::Invalid(
+            "HttpEmbedder: resposta sem Content-Length",
+        ))?;
+        let v: Value = serde_json::from_str(body_str)
+            .map_err(|_| neural_sgdb::SgdbError::Invalid("HttpEmbedder: resposta não-JSON"))?;
+        let arr = v["embedding"]
+            .as_array()
+            .ok_or(neural_sgdb::SgdbError::Invalid(
+                "HttpEmbedder: sem campo embedding",
+            ))?;
+        if arr.is_empty() || arr.len() > neural_sgdb::MAX_EMBEDDING_DIM {
+            return Err(neural_sgdb::SgdbError::Invalid(
+                "HttpEmbedder: dimensionalidade fora do contrato",
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for x in arr {
+            let f = x.as_f64().ok_or(neural_sgdb::SgdbError::Invalid(
+                "HttpEmbedder: embedding não numérico",
+            ))? as f32;
+            if !f.is_finite() {
+                return Err(neural_sgdb::SgdbError::Invalid(
+                    "HttpEmbedder: embedding não-finito",
+                ));
+            }
+            out.push(f);
+        }
+        Ok(out)
     }
 }
 
@@ -89,14 +211,12 @@ fn load_index_snapshot_policy() -> IndexSnapshotPolicy {
         Ok("off") => IndexSnapshotPolicy::Off,
         Ok("always") => IndexSnapshotPolicy::Always,
         Ok("auto") => IndexSnapshotPolicy::Auto,
-        // 2026-12-05: default OFF. O fast-mount e' 1.7-2.3x mais rapido no
-        // open (medido), MAS o mount nao valida que o snapshot esta atual em
-        // relacao ao storage: apos restart com writes posteriores ao ultimo
-        // persist, docs ficam fora do ART e o `validate` acusa "doc missing
-        // from ART index" (o hot test pegou). AUTO so pode virar default
-        // quando o snapshot tiver um marcador de "fechamento limpo" (dirty
-        // marker) ou uma prova O(1) de atualidade.
-        _ => IndexSnapshotPolicy::Off,
+        // 2026-12-05: default AUTO. O fast-mount e' 1.7-2.3x mais rapido no
+        // open (medido), e o furo de atualidade esta fechado pelo marcador
+        // `sys/idx/snapshot/state`: open grava `dirty`; so um encerramento
+        // LIMPO (persist final no EOF) grava `clean`; o mount exige `clean`.
+        // Crash/writes nao persistidos => dirty => rebuild completo.
+        _ => IndexSnapshotPolicy::Auto,
     }
 }
 
@@ -452,6 +572,10 @@ thread_local! {
     /// resultado à mão) sem repetir a lógica 20 vezes.
     static CLAMP_NOTES: std::cell::RefCell<Vec<(&'static str, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// MCP 2026-07-28 (moderno): o pedido CORRENTE declarou a revisao moderna.
+    /// `send` injeta `resultType: "complete"` (o discriminador do resultado
+    /// nessa revisao). Um ponto de injeção cobre todos os handlers.
+    static MODERN_REQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// AUD-W2-05: clampa, NO PEDIDO, os campos que viram tamanho de trabalho.
@@ -486,24 +610,35 @@ fn clamp_request(msg: &mut Value) -> usize {
 fn send(msg: &Value) {
     // AUD-W2-05: o eco do clamp entra no `structuredContent` do resultado.
     let echo = CLAMP_NOTES.with(|c| !c.borrow().is_empty());
+    let modern = MODERN_REQ.with(|c| c.get());
     let has_structured = msg
         .get("result")
         .and_then(|r| r.get("structuredContent"))
         .map(|s| s.is_object())
         .unwrap_or(false);
+    let needs_result_type = modern
+        && msg
+            .get("result")
+            .and_then(|r| r.as_object())
+            .is_some_and(|r| !r.contains_key("resultType"));
     let owned;
-    let msg = if echo && has_structured {
+    let msg = if (echo && has_structured) || needs_result_type {
         owned = {
             let mut m = msg.clone();
-            let notes: Vec<(&'static str, u64)> = CLAMP_NOTES.with(|c| c.borrow().clone());
-            if let Some(sc) = m
-                .get_mut("result")
-                .and_then(|r| r.get_mut("structuredContent"))
-                .and_then(|s| s.as_object_mut())
-            {
-                sc.insert("clamped".to_string(), json!(true));
-                for (k, v) in notes {
-                    sc.insert(k.to_string(), json!(v));
+            if let Some(res) = m.get_mut("result").and_then(|r| r.as_object_mut()) {
+                // MCP 2026-07-28: discriminador do resultado.
+                res.entry("resultType").or_insert(json!("complete"));
+                if echo && res.get("structuredContent").is_some_and(|s| s.is_object()) {
+                    let notes: Vec<(&'static str, u64)> = CLAMP_NOTES.with(|c| c.borrow().clone());
+                    if let Some(sc) = res
+                        .get_mut("structuredContent")
+                        .and_then(|s| s.as_object_mut())
+                    {
+                        sc.insert("clamped".to_string(), json!(true));
+                        for (k, v) in notes {
+                            sc.insert(k.to_string(), json!(v));
+                        }
+                    }
                 }
             }
             m
@@ -830,7 +965,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.8.0";
+const MCP_CONTRACT_VERSION: &str = "1.8.1";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -1980,7 +2115,7 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "unseen_scope_dims": tensions.get("unseen_scope_dims").cloned().unwrap_or(json!([])),
         "single_writer": "Um processo mcp_server por ficheiro NEURAL_SGDB_DB. Desde 1.7.1 o storage cria <db>.lock com o lock de ARQUIVO do SO (LockFileEx/flock): o segundo open recebe AlreadyLocked sem tocar no log, o Drop liberta e o SO libera o lock quando o dono morre (sem PID reciclado, sem lock orfao). Partilha de ficheiro = memorias comuns, nao sync CRDT.",
         "telepathy_when": "Dois ou mais Sgdb com DBs/nos distintos → cargo run --release --example p2p_telepathy --features p2p",
-        "embedder_host": "Semantic/hybrid: embedding= nas tools, ou NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), ou examples/embedder_http / crates/nsgdb-embed (ADR-0008 — nunca no core)"
+        "embedder_host": "Semantic/hybrid: embedding= nas tools, NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), http (+ NEURAL_SGDB_EMBEDDER_URL=http://host:port, POST /embed), ou crates/nsgdb-embed (ADR-0008 — nunca no core)"
     });
     json!({
         "resource": "nsgdb://session",
@@ -2322,8 +2457,15 @@ fn main() {
     } else {
         "none".to_string()
     };
-    // Doutrina: seed L4 com DemoEmbedder interno (texto canônico, não o default do produto).
-    match DemoEmbedder.embed(DOCTRINE) {
+    // Doutrina: seed L4 com o embedder ATIVO (contrato P4: o mesmo modelo na
+    // escrita e na busca). DemoEmbedder só quando não há embedder de host —
+    // antes o seed fixo em 256 dims definia a era do BQ e recusava todo
+    // embedding de um modelo real (ex.: 384) num DB novo.
+    let doctrine_emb = match embedder.as_deref() {
+        Some(e) => e.embed(DOCTRINE),
+        None => DemoEmbedder.embed(DOCTRINE),
+    };
+    match doctrine_emb {
         Ok(emb) => match db.ensure_doctrine(&emb) {
             Ok(true) => eprintln!("[neural-sgdb] doctrine seeded (scope={DOCTRINE_SCOPE})"),
             Ok(false) => eprintln!("[neural-sgdb] doctrine already present"),
@@ -2399,12 +2541,35 @@ fn main() {
         let _ = clamp_request(&mut msg);
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        // MCP 2026-07-28 (moderno): a revisao viaja em _meta por pedido, sem
+        // initialize. Marca o pedido corrente para o `send` injetar
+        // `resultType`. Versoes sao data-like (YYYY-MM-DD): compare lexical.
+        let modern = msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+            .as_str()
+            .is_some_and(|v| v >= "2026-07-28");
+        MODERN_REQ.with(|c| c.set(modern));
 
         match method {
+            // Dual-era (MCP 2026-07-28): o probe moderno pergunta as versoes.
+            // Declarar as duas mantem o caminho legado (initialize) vivo para
+            // clientes antigos e permite ao moderno seguir stateless.
+            "server/discover" => {
+                send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                    "resultType":"complete",
+                    "supportedVersions":["2026-07-28","2025-11-25"],
+                    "capabilities":{"tools":{},"resources":{}},
+                    "instructions": DOCTRINE,
+                    "ttlMs": 3600000,
+                    "cacheScope": "public",
+                    "_meta":{"io.modelcontextprotocol/serverInfo":{
+                        "name":"neural-sgdb",
+                        "version":MCP_CONTRACT_VERSION
+                    }}
+                }}));
+            }
             "initialize" => {
-                // Version negotiation: respondemos o legado estável 2025-11-25
-                // (clients 2026 modernos fazem fallback ao ver -32601 em
-                // server/discover antes do initialize).
+                // Version negotiation LEGADA: respondemos o estavel 2025-11-25.
+                // Clientes modernos (2026-07-28) usam server/discover acima.
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{
                     "protocolVersion":"2025-11-25",
                     "capabilities":{"tools":{},"resources":{}},
@@ -5547,13 +5712,28 @@ fn main() {
                 send(&error_response(&id, -32600, "Invalid request"));
             }
             _ => {
-                // -32601 em server/discover → client moderno faz fallback p/ initialize
+                // Metodo desconhecido. server/discover JA e servido (dual-era);
+                // clientes legados que sondarem recebem DiscoverResult e seguem.
                 send(&error_response(&id, -32601, "Method not found"));
             }
         }
     }
-    // EOF no stdin = shutdown
-    eprintln!("[neural-sgdb] stdin fechado — encerrando");
+    // EOF no stdin = shutdown LIMPO: com snapshot ligado, persiste o estado
+    // final e marca `clean` (o mount só aceita clean; open grava dirty).
+    if snapshot_policy != IndexSnapshotPolicy::Off {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match db
+            .persist_index_snapshot(now)
+            .and_then(|()| db.mark_index_snapshot_clean())
+        {
+            Ok(()) => eprintln!("[neural-sgdb] snapshot final persistido (clean)"),
+            Err(e) => eprintln!("[neural-sgdb] snapshot final falhou: {e}"),
+        }
+    }
+    eprintln!("[neural-sgdb] stdin fechado - encerrando");
 }
 
 #[cfg(test)]

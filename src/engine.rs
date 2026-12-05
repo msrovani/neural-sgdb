@@ -1397,6 +1397,46 @@ impl AiosDatabaseEngine {
     /// Chave canônica do snapshot de índice (side-table derivada).
     pub const IDX_SNAPSHOT_KEY: &'static str = "sys/idx/snapshot";
 
+    /// Marcador de FECHAMENTO LIMPO do snapshot (2026-12-05).
+    ///
+    /// O mount do snapshot NÃO valida que ele está atual em relação ao
+    /// storage (é o preço do fast-mount). Sem marcador, um restart após
+    /// crash/writes não persistidos montava um índice mais velho e o
+    /// `validate` acusava "doc missing from ART index" (hot test).
+    ///
+    /// Contrato: qualquer `open` grava `dirty`; só um encerramento LIMPO
+    /// (depois do persist final) grava `clean`. Mount exige `clean`
+    /// (ausente = dirty, conservador).
+    pub const IDX_SNAPSHOT_STATE_KEY: &'static str = "sys/idx/snapshot/state";
+    pub const IDX_SNAPSHOT_DIRTY: &'static [u8] = b"dirty";
+    pub const IDX_SNAPSHOT_CLEAN: &'static [u8] = b"clean";
+
+    /// Marca o snapshot como NÃO confiável (chamado no open). Falha é
+    /// log-only: se o storage não aceita escrita, nenhum doc novo entra e o
+    /// snapshot antigo continua válido.
+    pub fn mark_index_snapshot_dirty(&mut self) {
+        if self
+            .storage
+            .put(
+                Self::IDX_SNAPSHOT_STATE_KEY.as_bytes(),
+                Self::IDX_SNAPSHOT_DIRTY,
+            )
+            .is_err()
+        {
+            crate::sgdb_log!("idx snapshot: falha ao marcar dirty (storage read-only?)");
+        }
+    }
+
+    /// Marca o snapshot como CONFIÁVEL (só depois do persist final, num
+    /// encerramento limpo). Erro sobe: mentir "clean" habilitaria um mount
+    /// velho.
+    pub fn mark_index_snapshot_clean(&mut self) -> Result<(), SgdbError> {
+        self.storage.put(
+            Self::IDX_SNAPSHOT_STATE_KEY.as_bytes(),
+            Self::IDX_SNAPSHOT_CLEAN,
+        )
+    }
+
     /// Coleta o estado derivado ATUAL como `IndexSnapshot` (sem tocar storage).
     /// O fingerprint vai dentro — é o oráculo do mount (ADR-0011).
     pub fn collect_index_snapshot(&self) -> crate::idx_snapshot::IndexSnapshot {
@@ -1495,6 +1535,12 @@ impl AiosDatabaseEngine {
     /// de ART keys via storage scan quando as contagens divergem).
     pub fn try_mount_index_snapshot(&mut self) -> Result<Option<usize>, SgdbError> {
         use crate::idx_snapshot::IndexSnapshot;
+        // Marcador de fechamento limpo: ausente/dirty = o snapshot pode estar
+        // atrás do storage (crash, writes não persistidos) → rebuild.
+        match self.storage.get(Self::IDX_SNAPSHOT_STATE_KEY.as_bytes())? {
+            Some(b) if b == Self::IDX_SNAPSHOT_CLEAN => {}
+            _ => return Ok(None),
+        }
         let raw = match self.storage.get(Self::IDX_SNAPSHOT_KEY.as_bytes())? {
             Some(b) => b,
             None => return Ok(None),
@@ -3138,7 +3184,26 @@ mod tests {
         let blob = idx2_join(&header, &parts).unwrap();
         let mut snap = IndexSnapshot::decode(&blob).unwrap();
         assert_eq!(snap.bq_live, 1, "um vetor vivo no BQ");
-        // Snapshot HONESTO monta.
+        // Sem marcador de fechamento limpo NAO monta (conservador: ausente =
+        // dirty). E um snapshot "dirty" explicito tambem nao.
+        assert_eq!(
+            e.try_mount_index_snapshot().unwrap(),
+            None,
+            "snapshot sem marcador clean nao pode montar"
+        );
+        e.storage
+            .put(
+                AiosDatabaseEngine::IDX_SNAPSHOT_STATE_KEY.as_bytes(),
+                AiosDatabaseEngine::IDX_SNAPSHOT_DIRTY,
+            )
+            .unwrap();
+        assert_eq!(
+            e.try_mount_index_snapshot().unwrap(),
+            None,
+            "snapshot dirty nao pode montar"
+        );
+        e.mark_index_snapshot_clean().unwrap();
+        // Snapshot HONESTO + clean monta.
         assert_eq!(e.try_mount_index_snapshot().unwrap(), Some(1));
 
         // Reescreve o snapshot com a contagem MENTINDO por um.
