@@ -258,7 +258,7 @@ fn main() {
         println!(
             "  kernel SIMD ativo: {} ({}/vec — loop SIMD real, não tail scalar)",
             hamming_kernel_name(),
-            bq.words_per_vec
+            bq.words_per_vec()
         );
         assert!(ok);
     }

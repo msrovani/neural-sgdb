@@ -3,8 +3,8 @@
 //! O core nunca gera embedding (`src/embedder.rs:Embedder` é seam). Este crate
 //! é o **host que implementa a seam** com um modelo local. Hoje é um stub
 //! determinístico 384-dim (hash trigram + FNV, sem deps, `no_std` compatível
-//! no sentido de não usar `std` além de `alloc`); amanhã a feature `candle`
-//! trocará o corpo por `candle-core`/`candle-transformers` sem mudar a API.
+//! no sentido de não usar `std` além de `alloc`); um modelo real troca o corpo
+//! sem mudar a API (`Embedder`) e vive FORA do core.
 //!
 //! ```rust
 //! use nsgdb_embed::LocalEmbedder;
@@ -47,28 +47,22 @@ pub fn model_id_for(label: &str) -> Option<&'static str> {
 ///
 /// Detalhe: não é semântico de verdade (é hash), mas é **estável por texto**
 /// e tem dim fixa — suficiente para provar `era_report`, `width-lock trap` e
-/// `backfill_helper.rs` sem rede/HTTP. Trocar para candle é só trocar o
-/// interior de `embed` (feature `candle`), a assinatura permanece.
+/// `backfill_helper.rs` sem rede/HTTP. Trocar por um modelo real é trocar o
+/// host (a assinatura `Embedder` permanece).
 ///
-/// ## ONNX / modelo real (via B — in-process, P2.1)
+/// ## Modelo real (via B — in-process)
 ///
 /// O caminho para semântica de verdade, mantendo o core zero-dep (ADR-0001):
-/// 1. `--features candle` liga o esqueleto `try_candle_embed` abaixo
-///    (candle-core/candle-nn/tokenizers — já no cache offline);
-/// 2. coloque o modelo em `./models/multilingual/`:
-///    `model.safetensors` + `tokenizer.json` de
-///    `paraphrase-multilingual-MiniLM-L12-v2` (ONNX/transformers, 384-dim);
-///    declare `NEURAL_SGDB_EMBEDDER=multilingual` (ou `candle`/`onnx`/`local`);
-/// 3. `try_candle_embed` faz: tokenizer → forward → mean-pooling →
-///    L2-normalize → `Vec<f32>` 384-dim. `model_id` da era =
-///    [`MULTILINGUAL_MODEL_ID`] (o `model_id_for` mapeia os rótulos).
-///
-/// **Dor conhecida no Windows:** a árvore de deps do candle puxa `getrandom`,
-/// cujo build chama `dlltool.exe` — precisa de binutils (mingw) instalado.
-/// Sem isso, o build falha AQUI no `--features candle` (verificado). Alternativas:
-/// Linux/macOS (sem dlltool), ou via C (`examples/embedder_http` → ollama/
-/// llama.cpp, zero dep Rust), ou via A (caller `embedding=` de um modelo que o
-/// host já tem). A queda final é o hash/Lexical (honesto, ADR-0008).
+/// 1. um runtime de inferência (ONNX, candle, llama.cpp) vive FORA deste crate.
+///    A feature `candle` foi REMOVIDA em 2026-12-05 (AUDIT-1.8.3 A-20): ela
+///    compilava (1m40), mas `try_candle_embed` devolvia `Err` incondicionalmente
+///    e o resultado era idêntico ao stub — ao custo de ~200 crates e de
+///    advisories (`paste`, `number_prefix`);
+/// 2. `examples/embedder_http.rs` prova o caminho C (ollama/llama.cpp, zero dep
+///    Rust); o caminho A é o caller passar `embedding=` no write/recall;
+/// 3. declare `NEURAL_SGDB_EMBEDDER=multilingual` (ou `candle`/`onnx`/`local`)
+///    para o `model_id` da era = [`MULTILINGUAL_MODEL_ID`] (o `model_id_for`
+///    mapeia os rótulos) e use o MESMO modelo na busca (mesma dim).
 ///
 /// O core NUNCA linka runtime de inferência; quem fornece usa o MESMO modelo
 /// dos dois lados (o `recall` é LOUD em dim mismatch, S1).
@@ -105,15 +99,6 @@ impl LocalEmbedder {
 
 impl Embedder for LocalEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>, SgdbError> {
-        #[cfg(feature = "candle")]
-        {
-            // Quando --features candle, tenta MiniLM real em ./models/minilm
-            // (model.safetensors + tokenizer.json). Se não existir, cai no stub abaixo
-            // sem quebrar o build — prova o wiring sem download obrigatório.
-            if let Ok(v) = try_candle_embed(text, self.dim) {
-                return Ok(v);
-            }
-        }
         if text.is_empty() {
             return Err(SgdbError::Invalid("empty text for embed"));
         }
@@ -150,17 +135,8 @@ impl Embedder for LocalEmbedder {
     }
 }
 
-#[cfg(feature = "candle")]
-fn try_candle_embed(text: &str, dim: usize) -> Result<Vec<f32>, SgdbError> {
-    // Esqueleto: carrega tokenizer + model.safetensors em ./models/minilm
-    // Uso real:
-    // let tokenizer = tokenizers::Tokenizer::from_file("models/minilm/tokenizer.json").map_err(|_| SgdbError::Invalid("tokenizer"))?;
-    // let mut model = candle_nn::VarBuilder::from_mmaped_safetensors(&["models/minilm/model.safetensors"], candle_core::DType::F32, &candle_core::Device::Cpu)?;
-    // Pooling + normalização → Vec<f32> dim
-    // Por enquanto retorna Err para cair no stub hash sem exigir download em CI.
-    let _ = (text, dim);
-    Err(SgdbError::Invalid("candle model not found, using stub"))
-}
+// (o esqueleto `try_candle_embed` foi removido em 2026-12-05 — AUDIT-1.8.3
+// A-20: devolvia `Err` sempre, sem chamar candle; ver "Modelo real" acima.)
 
 #[cfg(test)]
 mod tests {

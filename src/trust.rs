@@ -7,7 +7,7 @@
 //! - [`Peer`] — identity + authentication status + trust state + provenance;
 //! - [`TrustStore`] — bounded registry of known peers (node_id → Peer);
 //! - [`Signer`] — trait for delta/payload authentication; the demo
-//!   [`HmacFnvSigner`] is a **development-only** keyed hash (NOT
+//!   [`DemoKeyedFnv`] is a **development-only** keyed hash (NOT
 //!   cryptographic). A production host supplies a real signer (Ed25519/HMAC
 //!   over TLS) at the transport boundary and rejects bad `auth` fields.
 //!
@@ -160,24 +160,32 @@ pub trait Signer {
     fn verify(&self, payload: &[u8], auth: &[u8]) -> bool;
 }
 
-/// Signer DEMO (v1.0) — **NÃO é criptografia**. FNV-1a 64 keyed por um
-/// segredo compartilhado, deterministic e sem deps — suficiente para testes
-/// de contrato e para provar o fluxo (assinatura → envelope → verificação).
-/// Produção: troque por Ed25519/HMAC real no transporte.
-pub struct HmacFnvSigner {
+/// Signer DEMO (v1.0) — **NÃO é criptografia e NÃO é um MAC**. FNV-1a 64
+/// keyed por um segredo compartilhado: determinístico e sem deps, suficiente
+/// para testar o FLUXO (assinatura → envelope → verificação).
+///
+/// Limitações deliberadas (AUDIT-1.8.3 A-03): `auth` tem 8 bytes (~2^32 de
+/// resistência a colisão), `verify` compara com `==` (não é constant-time) e
+/// nada prova posse da chave. Produção: Ed25519/HMAC real no transporte, pelo
+/// mesmo seam [`Signer`].
+///
+/// Correção da auditoria: a forja suposta "afim" (`S(p)·P⁸ + C`) **não** se
+/// sustenta — XOR com o byte da key seguido de multiplicação não é afim mod
+/// 2⁶⁴ (verificado numericamente). O risco real era o NOME sugerir HMAC.
+pub struct DemoKeyedFnv {
     key: u64,
 }
 
-impl HmacFnvSigner {
+impl DemoKeyedFnv {
     pub const OFFSET: u64 = 0xcbf29ce484222325;
     pub const PRIME: u64 = 0x100000001b3;
 
     pub fn new(key: u64) -> Self {
-        HmacFnvSigner { key }
+        DemoKeyedFnv { key }
     }
 }
 
-impl Signer for HmacFnvSigner {
+impl Signer for DemoKeyedFnv {
     fn sign(&self, payload: &[u8]) -> Vec<u8> {
         // FNV-1a sobre payload || key — demo, não criptográfico.
         let mut h = Self::OFFSET;
@@ -202,6 +210,26 @@ impl Signer for HmacFnvSigner {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    /// AUDIT-A03: o demo é um hash keyed de **64 bits**, não um MAC. Este
+    /// teste fixa a limitação (tamanho do auth, `==`, unauth de mudança) para
+    /// que ninguém leia o tipo como segurança. Mutação que falha: trocar
+    /// `==` por comparação constant-time ou o hash por HMAC real — aí o nome
+    /// e a doc têm de ser revistos de propósito.
+    #[test]
+    fn demo_signer_is_a_64bit_keyed_hash_not_a_mac() {
+        let s = DemoKeyedFnv::new(0x1234_5678_9abc_def0);
+        let a = s.sign(b"payload");
+        assert_eq!(a.len(), 8, "auth de 8 bytes = 64 bits");
+        assert!(s.verify(b"payload", &a));
+        assert!(!s.verify(b"payloaD", &a));
+        assert!(!s.verify(b"payload", &a[..7]));
+        assert_ne!(
+            a,
+            DemoKeyedFnv::new(0x0).sign(b"payload"),
+            "a key entra no hash"
+        );
+    }
 
     #[test]
     fn trust_store_upsert_get_and_bounded() {
@@ -266,14 +294,14 @@ mod tests {
 
     #[test]
     fn demo_signer_signs_and_verifies() {
-        let s = HmacFnvSigner::new(0xdead_beef);
+        let s = DemoKeyedFnv::new(0xdead_beef);
         let payload = b"hello trust seam";
         let auth = s.sign(payload);
         assert!(s.verify(payload, &auth));
         // payload adulterado → falha
         assert!(!s.verify(b"hello trust se@m", &auth));
         // key diferente → assinatura diferente
-        let s2 = HmacFnvSigner::new(0x1234_5678);
+        let s2 = DemoKeyedFnv::new(0x1234_5678);
         assert!(!s2.verify(payload, &auth));
         // auth de tamanho errado → falha
         assert!(!s.verify(payload, &auth[..4]));
@@ -281,8 +309,8 @@ mod tests {
 
     #[test]
     fn demo_signer_deterministic() {
-        let a = HmacFnvSigner::new(42).sign(b"payload");
-        let b = HmacFnvSigner::new(42).sign(b"payload");
+        let a = DemoKeyedFnv::new(42).sign(b"payload");
+        let b = DemoKeyedFnv::new(42).sign(b"payload");
         assert_eq!(a, b);
     }
 
@@ -292,7 +320,7 @@ mod tests {
     // O core NÃO implementa criptografia. Este teste demonstra o FLUXO que
     // um transporte com signer REAL (Ed25519/HMAC/TLS — plugado fora do
     // crate, ADR-0006) usa na fronteira: assinar → envelope → verificar →
-    // rejeitar payload adulterado e peer não-autenticado. O `HmacFnvSigner`
+    // rejeitar payload adulterado e peer não-autenticado. O `DemoKeyedFnv`
     // é o DEMO determinístico; a estrutura é idêntica para um signer real.
 
     #[test]
@@ -301,7 +329,7 @@ mod tests {
         use crate::crdt::SignedEnvelope;
 
         // host pluga um signer (produção: Ed25519/HMAC; demo: FNV keyed)
-        let signer = HmacFnvSigner::new(0xfeed_beef);
+        let signer = DemoKeyedFnv::new(0xfeed_beef);
 
         // emissor assina o payload e monta o envelope autenticável
         let payload = b"md/L4/k1".to_vec();

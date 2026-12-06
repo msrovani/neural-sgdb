@@ -6,7 +6,7 @@
 //! (`merge_remote_trusted`), e ainda assim com sanitização.
 
 use neural_sgdb::crdt::SignedEnvelope;
-use neural_sgdb::trust::{HmacFnvSigner, Signer};
+use neural_sgdb::trust::{DemoKeyedFnv, Signer};
 use neural_sgdb::{
     InMemory, MemoryDoc, MemoryLayer, MemoryMeta, MemoryRecord, MemoryState, MergeVerdict,
     ScopeDims, Sgdb, SgdbError,
@@ -61,9 +61,11 @@ fn rejects_unverified_remote_record() {
 fn rejects_authority_255_without_host_trust() {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     let rec = record(255);
-    let signer = HmacFnvSigner::new(0xfeed_beef);
+    let signer = DemoKeyedFnv::new(0xfeed_beef);
     let payload = rec.encode();
-    let env = SignedEnvelope::new(2, payload.clone(), signer.sign(&payload));
+    // AUDIT-A04: assina node_id‖seq‖payload (não o payload cru).
+    let mut env = SignedEnvelope::with_seq(2, 1, payload.clone(), Vec::new());
+    env.auth = signer.sign(&env.signing_bytes());
 
     // Peer verificado não promove a própria escrita a HITL.
     match db.merge_remote_verified(&env, &signer) {
@@ -87,9 +89,11 @@ fn rejects_authority_255_without_host_trust() {
 fn verified_envelope_is_admitted_and_tampering_rejected() {
     let mut db = Sgdb::open(InMemory::new()).unwrap();
     let rec = record(0);
-    let signer = HmacFnvSigner::new(7);
+    let signer = DemoKeyedFnv::new(7);
     let payload = rec.encode();
-    let env = SignedEnvelope::new(2, payload.clone(), signer.sign(&payload));
+    // AUDIT-A04: assina node_id‖seq‖payload (não o payload cru).
+    let mut env = SignedEnvelope::with_seq(2, 1, payload.clone(), Vec::new());
+    env.auth = signer.sign(&env.signing_bytes());
 
     let mut tampered = env.clone();
     tampered.payload.push(0);

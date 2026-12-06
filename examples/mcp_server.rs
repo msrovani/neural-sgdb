@@ -2247,19 +2247,30 @@ enum LineIn {
 /// `take(MCP_MAX_LINE + 1)`: o buffer nunca passa disso, e o excedente da
 /// linha é drenado com `skip_until` (nada é retido).
 fn read_limited_line<R: BufRead>(reader: &mut R) -> std::io::Result<LineIn> {
+    read_limited_line_cap(reader, MCP_MAX_LINE)
+}
+
+/// AUDIT-A18: o teto é o SALDO da linha inteira, não uma cota por rodada.
+///
+/// A versão anterior criava um `take(teto + 1)` NOVO a cada rodada; como
+/// `buf` acumula entre rodadas, o limite estrutural do buffer não era o teto
+/// anunciado. A cota como saldo faz o limite valer por construção, imune a
+/// rodadas curtas/parciais. O "pico de 2x" do achado não se reproduziu (a
+/// 1a rodada ja cruza o teto e devolve `Oversized`, pico = teto+1); a mudanca
+/// permanece como correcao defensiva e e o que `cap` (seam de teste) prova.
+fn read_limited_line_cap<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<LineIn> {
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     loop {
-        // Cota nova a cada rodada — o cursor do reader segue de onde a
-        // anterior parou e `buf` ACUMULA a mesma linha. Duas razões para
-        // haver mais de uma rodada: (a) EOF no meio da linha (a próxima
-        // confirma com o Ok(0)); (b) stream real, em que o fill_buf do
-        // BufReader entrega ~8 KB por vez — uma linha acima disso chega em
-        // várias rodadas e só declara Oversized ao cruzar o teto.
-        let mut limited = reader.by_ref().take((MCP_MAX_LINE + 1) as u64);
-        let n = limited.read_until(b'\n', &mut buf)?;
+        let remaining = (cap + 1).saturating_sub(buf.len());
+        if remaining == 0 {
+            reader.skip_until(b'\n')?;
+            return Ok(LineIn::Oversized);
+        }
+        let n = reader
+            .by_ref()
+            .take(remaining as u64)
+            .read_until(b'\n', &mut buf)?;
         if n == 0 {
-            // EOF do stream: o que está em `buf` é a última linha (sem `\n`)
-            // ou nada.
             return Ok(if buf.is_empty() {
                 LineIn::Eof
             } else {
@@ -2269,13 +2280,10 @@ fn read_limited_line<R: BufRead>(reader: &mut R) -> std::io::Result<LineIn> {
         if buf.last() == Some(&b'\n') {
             return Ok(LineIn::Line(buf));
         }
-        if buf.len() > MCP_MAX_LINE {
-            // A cota cruzou o teto sem `\n`: linha acima do teto. Drena o
-            // RESTO dela sem reter um byte que seja.
+        if buf.len() > cap {
             reader.skip_until(b'\n')?;
             return Ok(LineIn::Oversized);
         }
-        // Sem `\n` e ainda abaixo do teto: continua a mesma linha.
     }
 }
 
@@ -2338,6 +2346,25 @@ mod bounded_read_tests {
             LineIn::Oversized
         ));
         assert!(matches!(read_limited_line(&mut r).unwrap(), LineIn::Eof));
+    }
+
+    #[test]
+    fn reduced_cap_is_a_balance_and_resyncs() {
+        // AUDIT-A18: teto reduzido por seam. O excedente e drenado e a proxima
+        // linha volta integra; o buffer fica em `cap+1` por construcao.
+        let cap = 16usize;
+        let mut stream = vec![b'z'; 2 * 1024 * 1024];
+        stream.push(b'\n');
+        stream.extend_from_slice(b"depois\n");
+        let mut r = Cursor::new(stream);
+        assert!(matches!(
+            read_limited_line_cap(&mut r, cap).unwrap(),
+            LineIn::Oversized
+        ));
+        assert_eq!(
+            read_limited_line_cap(&mut r, cap).unwrap(),
+            LineIn::Line(b"depois\n".to_vec())
+        );
     }
 
     #[test]

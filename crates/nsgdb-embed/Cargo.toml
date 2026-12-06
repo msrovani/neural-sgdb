@@ -9,18 +9,11 @@ repository = "https://github.com/msrovani/neural-sgdb"
 [dependencies]
 neural-sgdb = { path = "../.." }
 
-[dependencies.candle-core]
-version = "0.11"
-optional = true
-
-[dependencies.candle-nn]
-version = "0.11"
-optional = true
-
-[dependencies.tokenizers]
-version = "0.20"
-optional = true
+# AUDIT-1.8.3 A-20 (2026-12-05): a feature `candle` e as tres deps opcionais
+# foram REMOVIDAS. A feature compilava (1m40), mas `try_candle_embed` devolvia
+# `Err` incondicionalmente — nenhuma API de candle era chamada — e a arvore
+# puxava advisories (`paste`, `number_prefix`). Modelo real = host externo
+# (examples/embedder_http ou caller `embedding=`), ver src/lib.rs.
 
 [features]
 default = []
-candle = ["candle-core", "candle-nn", "tokenizers"]

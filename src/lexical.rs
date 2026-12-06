@@ -73,15 +73,18 @@ pub fn bm25_idf(n_docs: f32, df: f32) -> f32 {
 /// memória sem limite.
 #[derive(Default)]
 pub struct LexicalIndex {
-    postings: BTreeMap<String, BTreeMap<u32, u32>>,
+    postings: BTreeMap<u32, BTreeMap<u32, u32>>,
     doc_len: Vec<u32>,
     keys: Vec<String>,
     key_to_id: BTreeMap<String, u32>,
     /// v1.7.0 (P3): doc -> termos UNICOS que ele publicou. O `remove` deixa
     /// de varrer o vocabulario inteiro (O(termos do doc) em vez de O(V)).
     /// Nao entra no fingerprint: e' derivavel das postings.
-    terms_of: Vec<Vec<String>>,
+    terms_of: Vec<Vec<u32>>,
     free_ids: Vec<u32>,
+    term_to_id: BTreeMap<String, u32>,
+    term_name: Vec<String>,
+    free_term_ids: Vec<u32>,
     n_docs: u32,
     /// AUD-W3-01: soma dos `doc_len` (comprimento medio do corpus, `avgdl`).
     /// Derivavel de `doc_len`, mas recomputar a cada query seria O(docs) por
@@ -115,10 +118,15 @@ impl LexicalIndex {
         for t in &toks {
             *tf.entry(t.clone()).or_insert(0) += 1;
         }
-        let terms: Vec<String> = tf.keys().cloned().collect();
-        self.terms_of[id as usize] = terms;
+        // D-5: interna termos -> ids; postings indexado por term_id.
+        let mut term_ids: Vec<u32> = Vec::with_capacity(tf.len());
+        for t in tf.keys() {
+            term_ids.push(self.intern_term(t));
+        }
+        self.terms_of[id as usize] = term_ids;
         for (t, f) in tf {
-            self.postings.entry(t).or_default().insert(id, f);
+            let tid = self.intern_term(&t);
+            self.postings.entry(tid).or_default().insert(id, f);
         }
     }
 
@@ -133,6 +141,24 @@ impl LexicalIndex {
         self.terms_of.push(Vec::new());
         id
     }
+
+    /// D-5: interna termo (retorna id estável). Recicla ids de termos cuja
+    /// posting esvaziou, para vocabulário churn não crescer sem limite.
+    fn intern_term(&mut self, term: &str) -> u32 {
+        if let Some(&id) = self.term_to_id.get(term) {
+            return id;
+        }
+        if let Some(id) = self.free_term_ids.pop() {
+            self.term_name[id as usize] = String::from(term);
+            self.term_to_id.insert(String::from(term), id);
+            return id;
+        }
+        let id = self.term_name.len() as u32;
+        self.term_name.push(String::from(term));
+        self.term_to_id.insert(String::from(term), id);
+        id
+    }
+
 
     /// Traduz a key para id (criando o slot, sem doc_len) — usado no restore.
     fn intern(&mut self, key: &str) -> u32 {
@@ -159,23 +185,32 @@ impl LexicalIndex {
         if terms.is_empty() {
             // indice restaurado de snapshot (IDX1): sem o reverso, varre.
             let mut found = Vec::new();
-            for (term, plist) in self.postings.iter_mut() {
+            for (tid, plist) in self.postings.iter_mut() {
                 if plist.remove(&id).is_some() {
-                    found.push(term.clone());
+                    found.push(*tid);
                 }
             }
-            for t in found {
-                if self.postings.get(&t).map(|p| p.is_empty()).unwrap_or(false) {
-                    self.postings.remove(&t);
+            for tid in found {
+                if self.postings.get(&tid).map(|p| p.is_empty()).unwrap_or(false) {
+                    self.postings.remove(&tid);
+                    // D-5: recicla term_id quando posting esvazia.
+                    if let Some(name) = self.term_name.get(tid as usize).cloned() {
+                        self.term_to_id.remove(&name);
+                        self.free_term_ids.push(tid);
+                    }
                 }
             }
         } else {
             // caminho normal (add/rebuild): so os termos DESTE doc
-            for t in terms {
-                if let Some(plist) = self.postings.get_mut(&t) {
+            for tid in terms {
+                if let Some(plist) = self.postings.get_mut(&tid) {
                     plist.remove(&id);
                     if plist.is_empty() {
-                        self.postings.remove(&t);
+                        self.postings.remove(&tid);
+                        if let Some(name) = self.term_name.get(tid as usize).cloned() {
+                            self.term_to_id.remove(&name);
+                            self.free_term_ids.push(tid);
+                        }
                     }
                 }
             }
@@ -191,17 +226,20 @@ impl LexicalIndex {
 
     /// Snapshot das postings em ordem canônica (fast-mount IDX1, v1.1.29).
     pub(crate) fn snapshot_postings(&self) -> Vec<(String, Vec<(String, u32)>)> {
-        self.postings
-            .iter()
-            .map(|(t, docs)| {
-                (
-                    t.clone(),
-                    docs.iter()
-                        .map(|(id, f)| (self.keys[*id as usize].clone(), *f))
-                        .collect(),
-                )
-            })
-            .collect()
+        // D-5: itera por NOME canônico (term_to_id é BTreeMap<String,u32>),
+        // preservando ordem lexicográfica do termo — idêntico ao pre-D-5.
+        let mut out = Vec::with_capacity(self.postings.len());
+        for (term, tid) in &self.term_to_id {
+            if let Some(docs) = self.postings.get(tid) {
+                let mut dv: Vec<(String, u32)> = docs
+                    .iter()
+                    .map(|(id, f)| (self.keys[*id as usize].clone(), *f))
+                    .collect();
+                dv.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push((term.clone(), dv));
+            }
+        }
+        out
     }
 
     /// Snapshot do doc_len em ordem canônica (por key; tombstones fora).
@@ -221,10 +259,13 @@ impl LexicalIndex {
     pub(crate) fn fp_mix_into(&self, mut h: u64) -> u64 {
         h = fp_mix_u64(h, self.n_docs as u64);
         h = fp_mix_u64(h, self.postings.len() as u64);
-        // Ids são locais; a ordem canônica é por KEY (a mesma de antes do
-        // interning) para o oráculo não depender da ordem de inserção.
+        // D-5: ordem canônica por NOME do termo (term_to_id é BTreeMap<String,u32>,
+        // já ordenado). Iterar term_to_id preserva a ordem anterior (term asc).
         let mut docs: Vec<(u32, u32)> = Vec::new();
-        for (term, plist) in &self.postings {
+        for (term, tid) in &self.term_to_id {
+            let Some(plist) = self.postings.get(tid) else {
+                continue;
+            };
             h = fp_mix_str(h, term);
             h = fp_mix_u64(h, plist.len() as u64);
             docs.clear();
@@ -252,12 +293,13 @@ impl LexicalIndex {
         if docs.is_empty() {
             return;
         }
+        let tid = self.intern_term(&term);
         let mut plist: BTreeMap<u32, u32> = BTreeMap::new();
         for (key, tf) in docs {
             let id = self.intern(&key);
             plist.insert(id, tf);
         }
-        self.postings.insert(term, plist);
+        self.postings.insert(tid, plist);
     }
 
     /// Restaura UMA entrada de doc_len do snapshot.
@@ -302,26 +344,28 @@ impl LexicalIndex {
             for t in &toks {
                 *tf.entry(t.clone()).or_insert(0) += 1;
             }
-            let terms: Vec<String> = tf.keys().cloned().collect();
+            let terms: Vec<u32> = tf.keys().map(|t| self.intern_term(t)).collect();
             self.terms_of[id as usize] = terms;
             for (t, f) in tf {
-                self.postings.entry(t).or_default().insert(id, f);
+                let tid = self.intern_term(&t);
+                self.postings.entry(tid).or_default().insert(id, f);
             }
             return;
         }
         let id = self.key_to_id[key];
-        let terms = &mut self.terms_of[id as usize];
         for t in key_terms {
             if t.is_empty() {
                 continue;
             }
+            let tid = self.intern_term(&t);
             self.postings
-                .entry(t.clone())
+                .entry(tid)
                 .or_default()
                 .entry(id)
                 .or_insert(1);
-            if !terms.contains(&t) {
-                terms.push(t);
+            let terms = &mut self.terms_of[id as usize];
+            if !terms.contains(&tid) {
+                terms.push(tid);
             }
         }
     }
@@ -364,7 +408,10 @@ impl LexicalIndex {
             self.total_len as f32 / self.n_docs as f32
         };
         for t in uniq.keys() {
-            let Some(plist) = self.postings.get(t) else {
+            let Some(&tid) = self.term_to_id.get(t.as_str()) else {
+                continue;
+            };
+            let Some(plist) = self.postings.get(&tid) else {
                 continue;
             };
             let idf = bm25_idf(n, plist.len() as f32);
@@ -396,7 +443,10 @@ impl LexicalIndex {
     fn matched_terms_of(&self, uniq: &BTreeMap<String, ()>, id: u32) -> Vec<String> {
         let mut terms = Vec::new();
         for t in uniq.keys() {
-            if self.postings.get(t).is_some_and(|p| p.contains_key(&id)) {
+            let Some(&tid) = self.term_to_id.get(t.as_str()) else {
+                continue;
+            };
+            if self.postings.get(&tid).is_some_and(|p| p.contains_key(&id)) {
                 terms.push(t.clone());
             }
         }
@@ -668,6 +718,33 @@ mod tests {
     }
 
     /// v1.7.0 (P3): o reverso doc->termos nao pode mudar o estado observavel.
+    /// D-5: term interning recicla ids quando postings esvaziam (churn de
+    /// vocabulario) — sem stale term_to_id / term_name e com oráculo idêntico.
+    #[test]
+    fn term_interning_recycles_ids_on_vocab_churn() {
+        use alloc::vec;
+        let mut idx = LexicalIndex::new();
+        idx.add("md/L2/a", "alpha beta gamma");
+        idx.add("md/L2/b", "beta delta");
+        // remove tudo: postings esvaziam => term ids reciclados
+        idx.remove("md/L2/a");
+        idx.remove("md/L2/b");
+        assert!(idx.is_empty());
+        assert_eq!(idx.snapshot_postings(), Vec::new());
+        // reusa os ids reciclados com vocabulario diferente
+        idx.add("md/L2/c", "gamma epsilon zeta");
+        idx.add("md/L2/d", "epsilon omega");
+        let mut fresh = LexicalIndex::new();
+        fresh.add("md/L2/c", "gamma epsilon zeta");
+        fresh.add("md/L2/d", "epsilon omega");
+        assert_eq!(idx.snapshot_postings(), fresh.snapshot_postings());
+        assert_eq!(idx.fp_mix_into(0), fresh.fp_mix_into(0));
+        let got = idx.search("epsilon gamma", 10);
+        let want = fresh.search("epsilon gamma", 10);
+        assert_eq!(got, want);
+        let _ = vec![0u8];
+    }
+
     #[test]
     fn reverse_index_remove_matches_full_rebuild() {
         use alloc::vec;

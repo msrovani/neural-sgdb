@@ -17,6 +17,8 @@ type FailPrefix = Arc<Mutex<Option<Vec<u8>>>>;
 struct FlakyStorage {
     map: Map,
     fail_prefix: FailPrefix,
+    /// AUDIT-A07: falha injetada em `delete` (o purge é o alvo).
+    fail_delete_prefix: FailPrefix,
 }
 
 impl Storage for FlakyStorage {
@@ -50,6 +52,11 @@ impl Storage for FlakyStorage {
     }
 
     fn delete(&mut self, k: &[u8]) -> Result<(), SgdbError> {
+        if let Some(prefix) = self.fail_delete_prefix.lock().unwrap().as_ref() {
+            if k.starts_with(prefix) {
+                return Err(SgdbError::Storage("injected delete failure"));
+            }
+        }
         self.map.lock().unwrap().remove(k);
         Ok(())
     }
@@ -291,4 +298,35 @@ fn crash_at_snapshot_persist_falls_back_to_storage_truth() {
         .is_some());
     let hits = db.recall_lexical("pos snapshot", 5).unwrap();
     assert!(!hits.is_empty(), "{hits:?}");
+}
+
+/// AUDIT-A07: o delete apagava o DOC antes das side-tables. Uma falha
+/// posterior devolvia Err com o registro fora do log e ART/lexical ainda
+/// apontando para ele (`get` → Corrupt). Aqui a falha é na primeira
+/// side-table: o doc tem de continuar recuperável E indexado.
+/// Mutação que falha: voltar `storage.delete(sk)` para o topo de `purge_slot`.
+#[test]
+fn purge_failure_keeps_doc_alive_and_indexed() {
+    let storage = FlakyStorage::default();
+    let fail_del = storage.fail_delete_prefix.clone();
+    let mut db = Sgdb::open(storage).unwrap();
+    db.put(doc(MemoryLayer::L3EpisodicLong, "fx/a07/001", b"vivo"))
+        .unwrap();
+
+    *fail_del.lock().unwrap() = Some(b"sys/state/".to_vec());
+    let err = db.delete("md/L3/fx/a07/001");
+    assert!(matches!(err, Err(SgdbError::Storage(_))), "{err:?}");
+
+    assert!(
+        db.get(MemoryLayer::L3EpisodicLong, "fx/a07/001")
+            .unwrap()
+            .is_some(),
+        "doc não pode sumir num delete que falhou"
+    );
+    assert!(db.validate().is_empty(), "{:?}", db.validate());
+
+    // Sem a falha, o mesmo delete completa e nada sobra.
+    *fail_del.lock().unwrap() = None;
+    assert!(db.delete("md/L3/fx/a07/001").unwrap());
+    assert!(db.validate().is_empty(), "{:?}", db.validate());
 }

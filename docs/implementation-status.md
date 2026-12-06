@@ -32,9 +32,9 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Default tests | `cargo test --lib` | **526** (+2 doc-tests) |
-| P2P tests | `cargo test --features p2p --lib` | **542** |
-| no_std tests | `cargo test --no-default-features --lib` | **441** |
+| Default tests | `cargo test --lib` | **538** (+2 doc-tests) |
+| P2P tests | `cargo test --features p2p --lib` | **554** |
+| no_std tests | `cargo test --no-default-features --lib` | **450** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
 | Hot test (MCP) | `cargo run --release --example mcp_client` | **236/0 exit 0** |
@@ -69,6 +69,8 @@
 | `payload_type` por camada (v1.1.25) | IMPLEMENTED | `ctype::payload_content_type`/`key_carries_embedding`; `Embedding(dim)` só p/ L4/L5 (antes, prosa com `len % 4 == 0` saía como `Embedding(len/4)`); teste c/ mutação provada |
 | Hybrid RRF + rerank seam (v1.1.14) | IMPLEMENTED | `recall_hybrid_rrf`, `Reranker`, `recall_reranked` |
 | Local embedder crate (v1.1.14) | IMPLEMENTED | `nsgdb-embed` 384d, `LOCAL_MODEL_ID` |
+| Onda 3 do AUDIT-1.8.3 (2026-12-05) | IMPLEMENTED | A-11 teto de recovery (`n/16+1024`; 1 MiB forjado 86,4→30,3 ms); A-17 `BqFlatIndex::from_parts` validado + getters; A-18 cota de linha como saldo; A-19 `k=0` tipado + fallback hamming normalizado; A-20/D-2 `rabitq` vira feature (279 linhas fora do default) + docs vencidos em `docs/archive/`; D-1 `SnapshotStorage` = `InMemory` (~90→56 linhas); D-4 teste de streaming do rebuild; D-6 `corpus_add(sign)`. **D-3/D-5 implementados (2026-12-06):** TickvFile map→offsets on-demand (`read_value_at`); LexicalIndex term interning + postings por term_id. **Adiados:** D-7, D-8 |
+| Features host: gate vs remoção (AUDIT-1.8.3 A-15/A-20, 2026-12-05) | DECIDED | `nsgdb-wasm --features wasm` **entrou no gate** (`host_wasm32`, `wasm32-unknown-unknown`, 10,5s); `nsgdb-embed --features candle` **removida** (compilava em 1m40 mas `try_candle_embed` devolvia `Err` sempre — nenhuma API de candle chamada); matriz 14 → 15 |
 | TTL per-key + GC (v1.1.15) | IMPLEMENTED | `sys/ttl/`, `expire_ttl`, `GcConfig/collect_garbage` |
 | Temporal event timeline (v1.1.15) | IMPLEMENTED | `sys/event/`, `set_event/close_event/recall_timeline` |
 | ANN IVF-Flat + HNSW-lite (v1.1.15) | IMPLEMENTED | `src/ann.rs`, `recall_ann_ivf`, no_std zero-dep |

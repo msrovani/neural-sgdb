@@ -86,6 +86,7 @@ pub mod limits;
 pub mod memory_doc;
 pub mod metrics;
 pub mod negative;
+#[cfg(feature = "rabitq")]
 pub mod rabitq;
 pub mod staleness;
 pub mod storage;

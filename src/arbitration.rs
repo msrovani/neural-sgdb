@@ -291,7 +291,7 @@ pub fn apply_decision(
                 // Encontrar qual candidato NÃO é o invalidado → preferir
                 let c = db
                     .conflict(conflict_id)
-                    .ok_or(SgdbError::Invalid("conflict not found"))?;
+                    .ok_or(SgdbError::NotFound("conflict"))?;
                 let winner = c
                     .candidates
                     .iter()
@@ -305,7 +305,7 @@ pub fn apply_decision(
             if let Some(ref target) = decision.merged_key {
                 let c = db
                     .conflict(conflict_id)
-                    .ok_or(SgdbError::Invalid("conflict not found"))?;
+                    .ok_or(SgdbError::NotFound("conflict"))?;
                 if c.candidates.len() >= 2 {
                     let a = c.candidates[0].clone();
                     let b = c.candidates[1].clone();

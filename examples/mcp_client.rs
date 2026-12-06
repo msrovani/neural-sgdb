@@ -243,6 +243,7 @@ fn assert_gate_matrix(server_contract: Option<&str>) {
     }
     for key in [
         "bare_metal",
+        "host_wasm32",
         "clippy",
         "gen_mcp_surface",
         "docs_version_gate",
@@ -797,6 +798,19 @@ fn main() {
         "recall_entities acha doc com overlap maior primeiro",
         !is_err && txt.contains("roteiro da reuniao"),
         txt.clone(),
+    );
+    // v1.8.0: zero-hit em `entities` SEM scope explica o null-scoping (o 0
+    // não significa "não existe", significa "vejo só globais").
+    let r = srv.rpc(
+        "tools/call",
+        json!({"name": "recall", "arguments": {"entities": ["entidade-que-nao-existe-xyz"], "k": 3}}),
+    );
+    rep.check(
+        "recall(entities=) sem scope: hint de null-scoping no zero-hit",
+        r["result"]["structuredContent"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("null-scoping")),
+        r.to_string(),
     );
     let (txt, is_err) = srv.tool(
         "recall_entities",
@@ -1621,6 +1635,18 @@ fn main() {
         "health view=era alias da era",
         !is_err && txt.contains("verdict: ok"),
         txt.clone(),
+    );
+    // v1.8.0: era_report tambem vem NOMEADO no structuredContent (objeto com
+    // verdict), nao um array solto.
+    let r = srv.rpc(
+        "tools/call",
+        json!({"name": "health", "arguments": {"view": "era"}}),
+    );
+    rep.check(
+        "health view=era: structuredContent nomeado (verdict/bq_words_per_vec)",
+        r["result"]["structuredContent"]["verdict"].is_string()
+            && r["result"]["structuredContent"]["bq_words_per_vec"].is_number(),
+        r.to_string(),
     );
     let (txt, is_err) = srv.tool("health", json!({"view": "tensions"}));
     rep.check(
@@ -2652,6 +2678,27 @@ fn main() {
                 Some("public" | "private")
             )
             && r["result"]["tools"].as_array().map(|a| a.len()) == Some(5),
+        r.to_string(),
+    );
+    // resources/list moderno: o mesmo contrato de cache (o cliente valida).
+    let r = srv.rpc(
+        "resources/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}, "pageSize": 3}),
+    );
+    rep.check(
+        "resources/list moderno: resultType + ttlMs + cacheScope",
+        r["result"]["resultType"] == "complete"
+            && r["result"]["ttlMs"].as_u64().is_some()
+            && r["result"]["cacheScope"].as_str() == Some("public"),
+        r.to_string(),
+    );
+    // Regressao: o pedido LEGADO nao ganha os campos da revisao moderna.
+    let r = srv.rpc("tools/list", json!({}));
+    rep.check(
+        "tools/list legado NAO ganha resultType/ttlMs/cacheScope",
+        r["result"].get("resultType").is_none()
+            && r["result"].get("ttlMs").is_none()
+            && r["result"].get("cacheScope").is_none(),
         r.to_string(),
     );
     let r = srv.rpc("foo/bar", json!({}));

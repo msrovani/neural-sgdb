@@ -15,6 +15,13 @@ __pycache__/
 # MCP demo db
 sgdb_memory.db
 
+# Side-files do FileStorage (AUDIT-1.8.3 A-16): abrir um DB de teste na raiz
+# deixava `.db.idx`, `.db.lock` e o tmp de compactação prontos para o commit.
+# O nome do tmp deriva do FILENAME completo (A-08), por isso o curinga largo.
+*.db.idx
+*.db.lock
+*.compact.tmp
+
 # Hot-test MCP memory (Via 1 — agent memory substrate, local-only)
 .nsgdb/
 

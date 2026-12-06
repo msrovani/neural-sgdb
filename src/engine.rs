@@ -1113,13 +1113,13 @@ impl AiosDatabaseEngine {
         }
         let exists = self.doc_exists(sk)?;
         if !exists {
-            return Err(SgdbError::Invalid(
+            return Err(SgdbError::NotFound(
                 "no memory at key (use the full canonical storage key, e.g. md/L4/<key> — remember returns it)",
             ));
         }
         let doc = self
             .get_by_storage_key(sk)?
-            .ok_or(SgdbError::Invalid(
+            .ok_or(SgdbError::NotFound(
                 "no memory at key (use the full canonical storage key, e.g. md/L4/<key> — remember returns it)",
             ))?;
         let tick = doc.clock.counter_of(self.node_id);
@@ -1533,6 +1533,25 @@ impl AiosDatabaseEngine {
     /// o fingerprint do rebuild de referência quando houver dúvida (o caminho
     /// do `open` faz exatamente isso: monta, valida contra o rebuild barato
     /// de ART keys via storage scan quando as contagens divergem).
+    /// AUDIT-A09: zera TODAS as estruturas derivadas num lugar só. Os ramos de
+    /// falha do mount listavam manualmente o que limpar e a lista divergiu
+    /// (o `bq_live` deixava `clock_index`/`sk_clocks`/`own_clock_watermark`; o
+    /// `fingerprint` deixava BQ/lexical/`sk_ids`). Regra copiada em N lugares
+    /// diverge no N-ésimo (lição v1.1.25).
+    fn clear_derived(&mut self) {
+        self.art.clear();
+        self.bq.clear();
+        self.lexical = LexicalIndex::new();
+        self.entity_index.clear();
+        self.id_to_sk.clear();
+        self.sk_ids.clear();
+        self.indexed_dims.clear();
+        self.corpus_sums.clear();
+        self.clock_index.clear();
+        self.sk_clocks.clear();
+        self.own_clock_watermark = 0;
+    }
+
     pub fn try_mount_index_snapshot(&mut self) -> Result<Option<usize>, SgdbError> {
         use crate::idx_snapshot::IndexSnapshot;
         // Marcador de fechamento limpo: ausente/dirty = o snapshot pode estar
@@ -1633,14 +1652,7 @@ impl AiosDatabaseEngine {
         // tem de bater. Diferenca = snapshot mentiroso/truncado -> rebuild
         // (o fp nao pega: ele conta vivos, nao entries).
         if snap.bq_live != self.bq_live_count() as u64 {
-            self.art.clear();
-            self.bq.clear();
-            self.entity_index.clear();
-            self.id_to_sk.clear();
-            self.sk_ids.clear();
-            self.indexed_dims.clear();
-            self.corpus_sums.clear();
-            self.lexical = LexicalIndex::new();
+            self.clear_derived();
             return Ok(None);
         }
         // Lexical: postings/doc_len/n_docs vem do snapshot — o fp cobre o
@@ -1679,12 +1691,8 @@ impl AiosDatabaseEngine {
         // (o fp não cobre bitvecs dos docs, só keys/geometry/counts — ver
         // ADR-0011), então um mount consistente reproduz o fp gravado.
         if self.index_fingerprint() != snap.fingerprint {
-            // inconsistente → limpa e manda rebuild
-            self.art.clear();
-            self.entity_index.clear();
-            self.id_to_sk.clear();
-            self.indexed_dims.clear();
-            self.corpus_sums.clear();
+            // inconsistente → limpa (TUDO) e manda rebuild
+            self.clear_derived();
             return Ok(None);
         }
         Ok(Some(n))
@@ -1794,33 +1802,17 @@ impl AiosDatabaseEngine {
     /// reinterpretado como f32 gera NaN/Inf — não contamina a média);
     /// dims além de `MAX_EMBEDDING_DIM` nunca chegam aqui (guard P1-1).
     fn note_vec(&mut self, v: &[f32]) {
-        corpus_add(&mut self.corpus_sums, v);
+        corpus_add(&mut self.corpus_sums, v, 1);
     }
 
     /// Subtrai um vetor da média do corpus (delete/overwrite L4/L5).
     /// Mesma regra de `note_vec`: não-finitos ignorados por inteiro.
     /// Contador satura em 0; entrada zerada é removida (mapa limpo).
     fn unnote_vec(&mut self, v: &[f32]) {
-        if v.is_empty() || v.iter().any(|x| !x.is_finite()) {
-            return;
-        }
-        let dim = v.len();
-        let remove = match self.corpus_sums.get_mut(&dim) {
-            Some((sum, count)) => {
-                for (i, s) in sum.iter_mut().enumerate() {
-                    let x = v[i];
-                    if x.is_finite() {
-                        *s -= x as f64;
-                    }
-                }
-                *count = count.saturating_sub(1);
-                *count == 0
-            }
-            None => false,
-        };
-        if remove {
-            self.corpus_sums.remove(&dim);
-        }
+        // AUDIT-1.8.3 D-6: a subtração é o MESMO `corpus_add` com `-1` —
+        // antes eram dois loops gêmeos que podiam divergir (o `+` ignorava
+        // não-finitos por inteiro, o `-` repetia a regra à mão).
+        corpus_add(&mut self.corpus_sums, v, -1);
     }
 
     /// Recomputa as somas do corpus DO ZERO a partir dos docs vivos no storage
@@ -1844,7 +1836,7 @@ impl AiosDatabaseEngine {
             }
             if doc.bitvec.is_some() && doc.payload.len() >= 4 {
                 if let Some(v) = Self::payload_floats(&doc.payload) {
-                    corpus_add(&mut acc, &v);
+                    corpus_add(&mut acc, &v, 1);
                 }
                 // v1.7.4: sem bitvec não alimenta mais o corpus (paridade com
                 // `index_doc` — o pendente de embedding não é vetor).
@@ -2902,30 +2894,44 @@ impl AiosDatabaseEngine {
     /// para a cascata do companion reusar o MESMO código — regra única, N sites
     /// (a cópia divergiria no N-ésimo, lição v1.1.25).
     fn purge_slot(&mut self, sk: &str) -> Result<(), SgdbError> {
-        self.storage.delete(sk.as_bytes())?;
-        self.ram_l0l1.remove(sk);
+        // AUDIT-A07: o DOC era o PRIMEIRO delete; uma falha depois deixava o
+        // registro fora do log com ART/lexical ainda apontando para ele
+        // (`get` → Corrupt até rebuild). Agora o doc é a ÚLTIMA operação de
+        // storage: todo passo que pode falhar roda antes, e as mutações de
+        // índice só começam depois que o delete do doc sucedeu. Um Err deixa
+        // o doc vivo E indexado (no máximo side-tables se foram — lazy).
+        //
+        // A meta é lida antes de sumir: dela saem version_id e entidades.
+        let got_meta = self.storage.get(&meta_key(sk))?;
+        let mut dead_entities: Vec<String> = Vec::new();
+        let mut dead_version: Option<String> = None;
+        if let Some(b) = got_meta {
+            if let Ok(m) = MemoryMeta::decode(&b) {
+                dead_version = Some(m.version_id);
+                dead_entities = m.entities;
+            }
+        }
         // side-tables da memória morrem com ela (estado + validade + meta)
         self.storage.delete(&state_key(sk))?;
         self.storage.delete(&validity_key(sk))?;
         self.storage.delete(&ttl_key(sk))?;
         self.storage.delete(&event_key(sk))?;
         // índice reverso da versão morre com a memória (DAG causal)
-        let mut dead_entities: Vec<String> = Vec::new();
-        if let Ok(Some(b)) = self.storage.get(&meta_key(sk)) {
-            if let Ok(m) = MemoryMeta::decode(&b) {
-                self.storage.delete(&version_key(&m.version_id))?;
-                dead_entities = m.entities.clone();
-            }
+        if let Some(vid) = &dead_version {
+            self.storage.delete(&version_key(vid))?;
         }
+        self.storage.delete(&meta_key(sk))?;
+        // relações L6 envolvendo a memória morta somem com ela (topologia)
+        self.remove_relations_for(sk)?;
+        // Última operação fallible: o doc. Daqui para baixo, só RAM.
+        self.storage.delete(sk.as_bytes())?;
+        self.ram_l0l1.remove(sk);
         // v1.2.1: remove SÓ as entidades declaradas por esta sk (a meta foi
         // lida acima) — o remove_entities() antigo varria o entity_index
         // INTEIRO por delete (segundo achado O(N) do bench_delete_cost).
         self.remove_entities_exact(sk, &dead_entities);
-        self.storage.delete(&meta_key(sk))?;
         self.art.delete(sk);
         self.lexical.remove(sk);
-        // relações L6 envolvendo a memória morta somem com ela (topologia)
-        self.remove_relations_for(sk)?;
         // desliga o mapeamento id → sk: candidatos BQ desses ids são pulados.
         // v1.2.1: via reverso sk_ids — O(ids do doc), não O(id_to_sk).
         let dead: Vec<u64> = self.sk_ids.remove(sk).unwrap_or_default();
@@ -3012,21 +3018,36 @@ const CORPUS_SUM_REL_TOL: f64 = 1e-9;
 /// Compartilhado por `note_vec` (incremental) e `recompute_corpus_sums`
 /// (referência do `validate`): a MESMA acumulação nos dois lados é o que torna
 /// a comparação significativa.
-fn corpus_add(map: &mut BTreeMap<usize, (Vec<f64>, u64)>, v: &[f32]) {
+fn corpus_add(map: &mut BTreeMap<usize, (Vec<f64>, u64)>, v: &[f32], sign: i64) {
     if v.is_empty() || v.iter().any(|x| !x.is_finite()) {
         return;
     }
     let dim = v.len();
-    let (sum, count) = map
-        .entry(dim)
-        .or_insert_with(|| (alloc::vec![0.0f64; dim], 0));
-    for (i, s) in sum.iter_mut().enumerate() {
-        let x = v[i];
-        if x.is_finite() {
-            *s += x as f64;
-        }
+    if sign < 0 && !map.contains_key(&dim) {
+        return; // nada a subtrair: não cria entrada zerada
     }
-    *count = count.saturating_add(1);
+    let delta = sign as f64;
+    let remove = {
+        let (sum, count) = map
+            .entry(dim)
+            .or_insert_with(|| (alloc::vec![0.0f64; dim], 0));
+        for (i, s) in sum.iter_mut().enumerate() {
+            let x = v[i];
+            if x.is_finite() {
+                *s += delta * x as f64;
+            }
+        }
+        if sign >= 0 {
+            *count = count.saturating_add(sign as u64);
+            false
+        } else {
+            *count = count.saturating_sub(sign.unsigned_abs());
+            *count == 0
+        }
+    };
+    if remove {
+        map.remove(&dim);
+    }
 }
 
 /// Divergencia de era entre a largura do bitvec (words de 64 bits) e a dim do
@@ -3219,6 +3240,34 @@ mod tests {
             None,
             "bq_live inconsistente tem de cair no rebuild"
         );
+        // AUDIT-A09: o ramo de falha limpa TAMBÉM BQ/lexical/clock — sem
+        // rebuild, `try_mount_index_snapshot` (público) não pode devolver um
+        // engine meio-populado.
+        assert_eq!(e.bq_live_count(), 0, "BQ não pode sobrar meio-populado");
+        assert_eq!(e.lexical.len(), 0);
+        assert_eq!(e.own_clock_watermark, 0);
+        assert!(e.sk_clocks.is_empty());
+        assert!(e.clock_index.is_empty());
+
+        // Agora o ramo do FINGERPRINT: bq_live correto, fp divergente.
+        snap.bq_live -= 1;
+        snap.fingerprint ^= 1;
+        let forged_fp = snap.encode();
+        let (h3, p3) = idx2_split(&forged_fp, header.written_at, header.chunk_len as usize);
+        e.storage.put(skey.as_bytes(), &h3.encode()).unwrap();
+        for (i, part) in p3.iter().enumerate() {
+            e.storage.put(idx2_part_key(i).as_bytes(), part).unwrap();
+        }
+        e.mark_index_snapshot_clean().unwrap();
+        assert_eq!(
+            e.try_mount_index_snapshot().unwrap(),
+            None,
+            "fingerprint divergente tem de cair no rebuild"
+        );
+        assert_eq!(e.bq_live_count(), 0);
+        assert_eq!(e.lexical.len(), 0);
+        assert_eq!(e.own_clock_watermark, 0);
+        assert!(e.sk_clocks.is_empty());
     }
 
     fn meta_with_parents(prefix: &str, n: usize) -> MemoryMeta {
@@ -3406,5 +3455,29 @@ mod tests {
         assert!(!era_bucket_diverges(16, 1024));
         assert!(era_bucket_diverges(16, 4), "bitvec 1024 vs payload 4 = era");
         assert!(era_bucket_diverges(1, 128), "payload maior que o bitvec");
+    }
+}
+
+#[cfg(test)]
+mod d6_corpus_sign {
+    use super::*;
+
+    /// AUDIT-1.8.3 D-6: `+1` e `-1` são a MESMA regra (não dois loops). Soma
+    /// e contagem voltam ao estado inicial; dim zerada sai do mapa.
+    #[test]
+    fn corpus_add_is_reversible() {
+        let mut map: BTreeMap<usize, (Vec<f64>, u64)> = BTreeMap::new();
+        let v = [0.5f32, -1.25, 3.0];
+        corpus_add(&mut map, &v, 1);
+        corpus_add(&mut map, &v, 1);
+        assert_eq!(map[&3].1, 2);
+        assert!((map[&3].0[0] - 1.0).abs() < 1e-12);
+        corpus_add(&mut map, &v, -1);
+        assert_eq!(map[&3].1, 1);
+        corpus_add(&mut map, &v, -1);
+        assert!(map.is_empty(), "dim zerada tem de sair do mapa");
+        // vetor com não-finito é ignorado por INTEIRO nos dois sentidos
+        corpus_add(&mut map, &[f32::NAN, 1.0], 1);
+        assert!(map.is_empty());
     }
 }

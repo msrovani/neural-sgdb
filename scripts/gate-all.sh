@@ -36,8 +36,10 @@ P2P_T=0;  P2P_F=0
 NOSTD_T=0; NOSTD_F=0
 MA_T=0;   MA_F=0
 ADV_T=0;  ADV_F=0
+REL_T=0;  REL_F=0
+SF_T=0;   SF_F=0
 HOT_T=0;  HOT_F=0
-BARE=failed; CLIPPY=failed; SURFACE=failed; DOCSV=failed
+BARE=failed; HOSTW=failed; CLIPPY=failed; SURFACE=failed; DOCSV=failed
 CIY=failed; NUMS=failed
 
 # Python do CI (ubuntu) e o do Windows nem sempre tem o mesmo nome.
@@ -120,12 +122,31 @@ MA_T=$G_T;    MA_F=$G_F
 ADV_TRUNCATE_STRIDE="${ADV_TRUNCATE_STRIDE:-4}" \
   run_suite adversarial "$LOGS/adversarial.log" cargo test --test adversarial
 ADV_T=$G_T;   ADV_F=$G_F
+# AUDIT-1.8.3 A-15: (a) nada rodava em `--release` (onde LTO/codegen-units=1/
+# overflow-checks mudam comportamento — A-02 só existia lá); (c) o fuzz de wire
+# não cobria o parser do append-log/TKLV. Dois checks novos na matriz.
+run_suite release      "$LOGS/release.log"      cargo test --release --lib
+REL_T=$G_T;   REL_F=$G_F
+run_suite storage_fuzz "$LOGS/storage_fuzz.log" cargo test --test storage_fuzz
+SF_T=$G_T;    SF_F=$G_F
 run_hot "$LOGS/hot_test.log"
 
 if cargo check --no-default-features --target x86_64-unknown-none >"$LOGS/bare_metal.log" 2>&1; then
   BARE=clean;  ok bare_metal clean
 else
   bad bare_metal "$LOGS/bare_metal.log"
+fi
+# AUDIT-1.8.3 A-15 (2026-12-05): o check do `nsgdb-wasm --features wasm` em
+# `wasm32-unknown-unknown` era a lacuna da matriz (so existia no release-gate).
+# E' a razao da crate existir e custa ~10s com as deps do Cargo.lock. Alvo
+# ausente FALHA (nao skip): `rustup target add wasm32-unknown-unknown`.
+# O `--features candle` do `nsgdb-embed` NAO entra: a feature foi REMOVIDA
+# (A-20) por ser placebo - `try_candle_embed` devolvia `Err` sempre.
+if cargo check --manifest-path crates/nsgdb-wasm/Cargo.toml --features wasm \
+    --target wasm32-unknown-unknown >"$LOGS/host_wasm32.log" 2>&1; then
+  HOSTW=clean; ok host_wasm32 clean
+else
+  bad host_wasm32 "$LOGS/host_wasm32.log"
 fi
 # MESMA invocacao do CI (`--all-targets --all-features`), nao um subconjunto: a
 # versao anterior olhava so os dois exemplos do MCP e o `utility_bench` (novo na
@@ -178,8 +199,11 @@ cat >"$TMP_MATRIX" <<EOF
     "no_std": { "command": "cargo test --no-default-features --lib", "total": $NOSTD_T, "failed": $NOSTD_F },
     "multi_agent": { "command": "cargo test --test multi_agent", "total": $MA_T, "failed": $MA_F },
     "adversarial": { "command": "cargo test --test adversarial", "total": $ADV_T, "failed": $ADV_F },
+    "release": { "command": "cargo test --release --lib", "total": $REL_T, "failed": $REL_F },
+    "storage_fuzz": { "command": "cargo test --test storage_fuzz", "total": $SF_T, "failed": $SF_F },
     "hot_test": { "command": "cargo run --example mcp_client", "total": $HOT_T, "failed": $HOT_F },
     "bare_metal": { "command": "cargo check --no-default-features --target x86_64-unknown-none", "result": "$BARE" },
+    "host_wasm32": { "command": "cargo check --manifest-path crates/nsgdb-wasm/Cargo.toml --features wasm --target wasm32-unknown-unknown", "result": "$HOSTW" },
     "clippy": { "command": "cargo clippy --all-targets --all-features -- -D warnings", "result": "$CLIPPY" },
     "gen_mcp_surface": { "command": "bash scripts/gen-mcp-surface.sh check", "result": "$SURFACE" },
     "docs_version_gate": { "command": "bash scripts/docs-version-gate.sh", "result": "$DOCSV" },
@@ -189,9 +213,11 @@ cat >"$TMP_MATRIX" <<EOF
 }
 EOF
 
-# A matriz tem de ser um documento COMPLETO: doze gates, nada de arquivo vazio
-# (o bug do "check OK" comparando dois vazios). Se faltar chave, o gate falhou.
-if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 12 ]; then
+# A matriz tem de ser um documento COMPLETO: quinze gates, nada de arquivo
+# vazio (o bug do "check OK" comparando dois vazios). Se faltar chave, o gate
+# falhou. AUDIT-1.8.3 A-15: 12 -> 14 (release + storage_fuzz) -> 15 (host_wasm32).
+# O terceiro check do A-15 (candle) foi RESOLVIDO removendo a feature: A-20.
+if ! grep -q '"checks"' "$TMP_MATRIX" || [ "$(grep -c '"command"' "$TMP_MATRIX")" -ne 15 ]; then
   echo "gate-all: matriz incompleta em $TMP_MATRIX — abortando"
   exit 1
 fi

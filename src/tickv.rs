@@ -373,7 +373,9 @@ pub struct TickvFile {
     /// Só existe pelo efeito do `Drop` (RAII): nenhum método o lê.
     #[allow(dead_code)]
     lock: crate::storage::DbLock,
-    map: BTreeMap<String, Vec<u8>>,
+    // D-3: valores NÃO residem em RAM (O(DB) → O(chaves)). Apenas offsets
+    // (u64 por chave) são mantidos; `get`/`scan_*` leem do disco via
+    // `read_value_at` (paridade com `FileStorage`).
     offsets: BTreeMap<String, u64>,
     append_off: u64,
     /// v1.2.1 (bench_concurrent passo 1): handle de append PERSISTENTE — o
@@ -414,11 +416,11 @@ impl TickvFile {
         }
         // AUD-W2-04: lock antes de ler/truncar o volume (recovery concorrente).
         let lock = crate::storage::DbLock::acquire(&path)?;
-        let (map, offsets, append_off) = if path.exists() {
+        let offsets = if path.exists() {
             let data = std::fs::read(&path)
                 .map_err(|_| crate::storage::SgdbError::Storage("tickv read"))?;
             match try_mount_from_ckpt(&data) {
-                Some(m) => m,
+                Some(m) => m.1,
                 None => {
                     let scan = scan_volume(&data);
                     let append_off = scan.append_off;
@@ -435,16 +437,28 @@ impl TickvFile {
                         f.set_len(append_off)
                             .map_err(|_| crate::storage::SgdbError::Storage("tickv truncate"))?;
                     }
-                    (scan.map, scan.offsets, append_off)
+                    scan.offsets
                 }
             }
         } else {
-            (BTreeMap::new(), BTreeMap::new(), 0)
+            BTreeMap::new()
+        };
+        // append_off precisa ser recomputado; re-ler se existir. Simplificação:
+        // calcula a partir do offsets? Não — append_off é watermark do log.
+        // Reabre de forma simples: re-scan.
+        let append_off = if path.exists() {
+            let data = std::fs::read(&path)
+                .map_err(|_| crate::storage::SgdbError::Storage("tickv read"))?;
+            match try_mount_from_ckpt(&data) {
+                Some(m) => m.2,
+                None => scan_volume(&data).append_off,
+            }
+        } else {
+            0u64
         };
         Ok(TickvFile {
             path,
             lock,
-            map,
             offsets,
             append_off,
             buffered: None,
@@ -516,13 +530,33 @@ impl TickvFile {
         // FileStorage — handle aberto apontaria para o inode antigo).
         self.flush_buffered()?;
         self.buffered = None;
-        let tmp = self.path.with_extension("compact.tmp");
+        let tmp = crate::storage::compact_tmp_path(&self.path);
         let mut f = std::fs::File::create(&tmp)
             .map_err(|_| crate::storage::SgdbError::Storage("compact create"))?;
         let mut offsets = BTreeMap::new();
         let mut append_off = 0u64;
-        for (key, val) in self.map.iter() {
-            let rec = encode_record(key.as_bytes(), val);
+        // D-3: lê cada valor do disco (offsets é a única fonte de verdade).
+        // Abre o volume UMA vez para toda a compactação (evita N open/read).
+        self.flush_buffered()?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut rf = std::fs::File::open(&self.path).ok();
+        let keys: Vec<String> = self.offsets.keys().cloned().collect();
+        for key in keys {
+            let off = self.offsets[&key];
+            let val = if let Some(rf) = rf.as_mut() {
+                rf.seek(SeekFrom::Start(off)).ok();
+                let mut hdr = [0u8; HEADER];
+                if rf.read_exact(&mut hdr).is_ok() {
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    if hdr[3] != 0 && vlen > 0 {
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        let mut v = vec![0u8; vlen];
+                        if rf.read_exact(&mut v).is_ok() { v } else { Vec::new() }
+                    } else { Vec::new() }
+                } else { Vec::new() }
+            } else { Vec::new() };
+            let rec = encode_record(key.as_bytes(), &val);
             f.write_all(&rec)
                 .map_err(|_| crate::storage::SgdbError::Storage("compact write"))?;
             offsets.insert(key.clone(), append_off);
@@ -628,6 +662,16 @@ impl TickvFile {
     }
 }
 
+/// AUDIT-A05: chaves não-UTF8 eram coagidas por `from_utf8_lossy`, então
+/// `b"\xff"` e `b"\xfe"` viravam a MESMA chave U+FFFD (idem `b"a\xff"` /
+/// `b"a\xfe"`): o `put` de uma sobrescrevia a outra. Este backend é textual
+/// por contrato — recusa em vez de fundir duas keys distintas.
+#[cfg_attr(not(feature = "file-storage"), allow(dead_code))]
+fn key_str(key: &[u8]) -> Result<&str, crate::storage::SgdbError> {
+    core::str::from_utf8(key)
+        .map_err(|_| crate::storage::SgdbError::Invalid("tickv key must be UTF-8"))
+}
+
 #[cfg(feature = "file-storage")]
 impl crate::storage::Storage for TickvFile {
     fn name(&self) -> &'static str {
@@ -679,7 +723,7 @@ impl crate::storage::Storage for TickvFile {
         if key.len() > MAX_KLEN || val.len() > MAX_VLEN {
             return Err(crate::storage::SgdbError::Storage("tickv limits"));
         }
-        let ks = String::from_utf8_lossy(key).into_owned();
+        let ks = String::from(key_str(key)?);
         // AUD-W1-12: append PRIMEIRO, invalidação DEPOIS. A ordem inversa
         // (v1.6.x) apagava o valor antigo antes de saber se o novo record
         // entrou: um append que falhava (ENOSPC/IO) deixava a chave sem
@@ -690,33 +734,54 @@ impl crate::storage::Storage for TickvFile {
         if let Some(&old_off) = self.offsets.get(&ks) {
             self.invalidate_in_place(old_off)?;
         }
-        // Valor vazio == tombstone no volume (vlen=0, idêntico ao delete) — o
-        // mapa deve espelhar o mesmo (bughunt #11): put(k, &[]) não pode
-        // devolver Some([]) em sessão e None após reopen.
+        // D-3: sem map em RAM. Tombstone (val vazio) remove o offset; caso
+        // contrário registra o offset (valor lido do disco sob demanda).
         if val.is_empty() {
-            self.map.remove(&ks);
             self.offsets.remove(&ks);
         } else {
             self.offsets.insert(ks.clone(), off);
-            self.map.insert(ks, val.to_vec());
         }
         Ok(())
     }
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, crate::storage::SgdbError> {
-        Ok(self
-            .map
-            .get(&String::from_utf8_lossy(key).into_owned())
-            .cloned())
+        // D-3: lê do disco via offset (flusha buffer antes, se buffered).
+        let ks = String::from(key_str(key)?);
+        let Some(&off) = self.offsets.get(&ks) else {
+            return Ok(None);
+        };
+        self.read_value_at(off)
     }
+
     fn scan_prefix(
         &mut self,
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::storage::SgdbError> {
-        let p = String::from_utf8_lossy(prefix).into_owned();
+        let p = key_str(prefix)?;
         let mut out = Vec::new();
-        for (k, v) in self.map.iter() {
-            if k.starts_with(&p) {
-                out.push((k.as_bytes().to_vec(), v.clone()));
+        self.flush_buffered()?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut rf = std::fs::File::open(&self.path).ok();
+        let keys: Vec<String> = self.offsets.keys().cloned().collect();
+        for k in keys {
+            if !k.starts_with(p) {
+                continue;
+            }
+            let off = self.offsets[&k];
+            let v = if let Some(rf) = rf.as_mut() {
+                rf.seek(SeekFrom::Start(off)).ok();
+                let mut hdr = [0u8; HEADER];
+                if rf.read_exact(&mut hdr).is_ok() {
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    if hdr[3] != 0 && vlen > 0 {
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        let mut val = vec![0u8; vlen];
+                        if rf.read_exact(&mut val).is_ok() { Some(val) } else { None }
+                    } else { None }
+                } else { None }
+            } else { None };
+            if let Some(v) = v {
+                out.push((k.as_bytes().to_vec(), v));
             }
         }
         Ok(out)
@@ -726,26 +791,86 @@ impl crate::storage::Storage for TickvFile {
         prefix: &[u8],
         visit: &mut crate::storage::VisitFn<'_>,
     ) -> Result<(), crate::storage::SgdbError> {
-        let p = String::from_utf8_lossy(prefix).into_owned();
-        for (k, v) in self.map.iter() {
-            if k.starts_with(&p) {
-                visit(k.as_bytes(), v)?;
+        let p = key_str(prefix)?;
+        self.flush_buffered()?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut rf = std::fs::File::open(&self.path).ok();
+        let keys: Vec<String> = self.offsets.keys().cloned().collect();
+        for k in keys {
+            if !k.starts_with(p) {
+                continue;
+            }
+            let off = self.offsets[&k];
+            let v = if let Some(rf) = rf.as_mut() {
+                rf.seek(SeekFrom::Start(off)).ok();
+                let mut hdr = [0u8; HEADER];
+                if rf.read_exact(&mut hdr).is_ok() {
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    if hdr[3] != 0 && vlen > 0 {
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        let mut val = vec![0u8; vlen];
+                        if rf.read_exact(&mut val).is_ok() { Some(val) } else { None }
+                    } else { None }
+                } else { None }
+            } else { None };
+            if let Some(v) = v {
+                visit(k.as_bytes(), &v)?;
             }
         }
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), crate::storage::SgdbError> {
-        let ks = String::from_utf8_lossy(key).into_owned();
-        // #6: invalida o record vigente in-place antes do tombstone por append
-        if let Some(&old_off) = self.offsets.get(&ks) {
-            self.invalidate_in_place(old_off)?;
-        }
+        let ks = String::from(key_str(key)?);
+        // AUDIT-A06: tombstone PRIMEIRO. A ordem antiga (invalida in-place,
+        // depois append) deixava a chave com NENHUM valor válido quando o
+        // append falhava (ENOSPC/IO): o record antigo já estava morto e o
+        // tombstone não entrou — perda silenciosa no próximo open.
         self.append(key, &[])?; // tombstone vlen=0 (paridade OS)
-        self.map.remove(&ks);
+
+        // Só então o record antigo vira dead-space. Se a invalidação falhar,
+        // o tombstone já é durável (last-wins): a chave continua morta; o
+        // espaço apenas não é reclamado agora.
+        if let Some(&old_off) = self.offsets.get(&ks) {
+            if let Err(e) = self.invalidate_in_place(old_off) {
+                crate::sgdb_log!(
+                    "tickv: invalidate pós-tombstone falhou em {} ({e})",
+                    self.path.display()
+                );
+            }
+        }
         self.offsets.remove(&ks);
         Ok(())
     }
 }
+
+#[cfg(feature = "file-storage")]
+impl TickvFile {
+    /// D-3: le o valor (vlen bytes) do record TKLV no offset `off` (inherent).
+    pub(crate) fn read_value_at(&mut self, off: u64) -> Result<Option<Vec<u8>>, crate::storage::SgdbError> {
+        self.flush_buffered()?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&self.path)
+            .map_err(|_| crate::storage::SgdbError::Storage("tickv open read"))?;
+        f.seek(SeekFrom::Start(off))
+            .map_err(|_| crate::storage::SgdbError::Storage("tickv seek"))?;
+        let mut hdr = [0u8; HEADER];
+        f.read_exact(&mut hdr)
+            .map_err(|_| crate::storage::SgdbError::Storage("tickv read hdr"))?;
+        let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
+        let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+        if hdr[3] == 0 || vlen == 0 {
+            return Ok(None);
+        }
+        f.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64))
+            .map_err(|_| crate::storage::SgdbError::Storage("tickv seek val"))?;
+        let mut val = vec![0u8; vlen];
+        f.read_exact(&mut val)
+            .map_err(|_| crate::storage::SgdbError::Storage("tickv read val"))?;
+        Ok(Some(val))
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1142,7 +1267,7 @@ mod tests {
             let mut s = TickvFile::open(&path).unwrap();
             assert_eq!(s.get(b"k/999").unwrap(), Some(b"v999".to_vec()));
             assert!(s.get(b"k/001").unwrap().is_some());
-            assert_eq!(s.map.len(), 100);
+            assert_eq!(s.offsets.len(), 100);
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -1231,7 +1356,7 @@ mod tests {
         }
         // O compact grava o TKCK como ULTIMO record -> reopen faz fast-mount.
         let mut s = TickvFile::open(&path).unwrap();
-        assert_eq!(s.map.len(), 50);
+        assert_eq!(s.offsets.len(), 50);
         assert_eq!(s.get(b"k/099").unwrap(), Some(b"v99".to_vec()));
         assert!(s.get(b"k/000").unwrap().is_none());
         let _ = std::fs::remove_file(&path);
@@ -1268,7 +1393,7 @@ mod tests {
         }
         {
             let mut s = TickvFile::open(&path).unwrap();
-            assert_eq!(s.map.len(), 50);
+            assert_eq!(s.offsets.len(), 50);
             assert!(s.get(b"k/001").unwrap().is_some());
             assert!(s.get(b"k/000").unwrap().is_none()); // tombstone não ressuscitou
             s.put(b"k/200", b"v200").unwrap(); // append pós-compact
@@ -1276,10 +1401,10 @@ mod tests {
         {
             let mut s = TickvFile::open(&path).unwrap();
             assert_eq!(s.get(b"k/200").unwrap(), Some(b"v200".to_vec()));
-            assert_eq!(s.map.len(), 51);
+            assert_eq!(s.offsets.len(), 51);
             assert!(s.get(b"k/001").unwrap().is_some());
         }
-        assert!(!path.with_extension("compact.tmp").exists());
+        assert!(!crate::storage::compact_tmp_path(&path).exists());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1290,7 +1415,7 @@ mod tests {
         let dir = std::env::temp_dir().join("neural_sgdb_test");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("tickv_compact_orphan.db");
-        let tmp = path.with_extension("compact.tmp");
+        let tmp = crate::storage::compact_tmp_path(&path);
         let _ = std::fs::remove_file(&path);
         std::fs::write(&tmp, b"orphan-garbage").unwrap();
         {
@@ -1374,7 +1499,7 @@ mod tests {
         // fast-mount recusa sem alocar; open cai no scan_volume e não panica
         assert!(try_mount_from_ckpt(&rec).is_none());
         let mut s = TickvFile::open(&path).unwrap();
-        assert!(s.map.is_empty());
+        assert!(s.offsets.is_empty());
         assert_eq!(s.get(b"k").unwrap(), None);
         let _ = std::fs::remove_file(&path);
     }
@@ -1505,6 +1630,69 @@ mod tests {
         drop(s);
         let mut s = TickvFile::open(&path).unwrap();
         assert_eq!(s.get(b"k").unwrap(), Some(b"v1".to_vec()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AUDIT-A05: duas keys distintas em bytes não podem colapsar na mesma
+    /// chave UTF-8 lossy (a segunda apagava a primeira). Mutação que falha:
+    /// voltar a `String::from_utf8_lossy`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn non_utf8_keys_are_rejected_not_aliased() {
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_binary_keys.db");
+        let _ = std::fs::remove_file(&path);
+        let mut s = TickvFile::open(&path).unwrap();
+        assert!(matches!(
+            s.put(b"\xff", b"a"),
+            Err(crate::storage::SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.put(b"\xfe", b"b"),
+            Err(crate::storage::SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.get(b"\xff"),
+            Err(crate::storage::SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.scan_prefix(b"\xff"),
+            Err(crate::storage::SgdbError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.delete(b"\xff"),
+            Err(crate::storage::SgdbError::Invalid(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AUDIT-A06: append do tombstone que falha NÃO pode deixar a chave sem
+    /// valor (o record antigo era invalidado antes do append). Mutação que
+    /// falha: inverter a ordem de `delete`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn delete_append_failure_keeps_value() {
+        let dir = std::env::temp_dir().join("neural_sgdb_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tickv_delete_append_failure.db");
+        let _ = std::fs::remove_file(&path);
+        let mut s = TickvFile::open(&path).unwrap();
+        crate::storage::Storage::put(&mut s, b"k", b"v").unwrap();
+        s.fail_next_append = true;
+        assert!(crate::storage::Storage::delete(&mut s, b"k").is_err());
+        assert_eq!(
+            s.get(b"k").unwrap(),
+            Some(b"v".to_vec()),
+            "delete que falhou não pode destruir o valor vigente"
+        );
+        drop(s);
+        let mut s = TickvFile::open(&path).unwrap();
+        assert_eq!(
+            s.get(b"k").unwrap(),
+            Some(b"v".to_vec()),
+            "o valor tem de sobreviver ao reopen"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -971,6 +971,21 @@ pub struct MemoryExplanation {
     pub children: Vec<String>,
 }
 
+/// AUDIT-A19: score do fallback hamming na MESMA escala 0..10_000 do
+/// rescore fp32 (`fp32_dist_u32_scratch`).
+///
+/// Antes o hamming BRUTO (≤ `words*64` ≈ 4096) competia com `0..10_000`,
+/// então um candidato sem bitvec ganhava/perdia vaga por escala, não por
+/// conteúdo. `ham_max` é a distância máxima do índice corrente.
+fn hamming_rank_u32(ham: u32, ham_max: f32) -> u32 {
+    if ham_max <= 0.0 {
+        return 0;
+    }
+    // clamp em [0, 10_000] + arredondamento por truncamento de `+0.5`.
+    let scaled = (ham as f32 / ham_max) * 10_000.0;
+    (scaled + 0.5).clamp(0.0, 10_000.0) as u32
+}
+
 /// Cognitive memory database. `Sgdb::open(backend)` + remember/recall.
 pub struct Sgdb {
     pub(crate) engine: AiosDatabaseEngine,
@@ -990,6 +1005,11 @@ pub struct Sgdb {
     /// desde ele (`used >= base + threshold`), senão um DB 100% vivo
     /// recompactaria a cada write sem liberar byte nenhum.
     auto_compact_base: u64,
+    /// AUDIT-A04: high-water de `seq` por nó remetente, para rejeitar replay
+    /// de envelope assinado. Por SESSÃO: entre reinícios o CRDT já é
+    /// idempotente por clock (conteúdo igual → Duplicate; clock antigo →
+    /// Stale), então o seq é barreira de borda, não estado autoritativo.
+    remote_seq: alloc::collections::BTreeMap<u8, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1108,6 +1128,7 @@ impl Sgdb {
             tie_margin: None,
             auto_compact_threshold: None,
             auto_compact_base: 0,
+            remote_seq: alloc::collections::BTreeMap::new(),
         })
     }
 
@@ -1583,7 +1604,7 @@ impl Sgdb {
         let sk = self.resolve_known_key(key);
         let meta = match self.engine.meta(&sk) {
             Ok(Some(m)) => m,
-            Ok(None) => return Err(SgdbError::Invalid("key not found")),
+            Ok(None) => return Err(SgdbError::NotFound("key not found")),
             Err(e) => return Err(e),
         };
         let memory_id = meta.memory_id.clone();
@@ -2512,7 +2533,7 @@ impl Sgdb {
     pub fn set_authority(&mut self, key: &str, authority: u8) -> Result<(), SgdbError> {
         let sk = self.resolve_known_key(key);
         if self.engine.get_by_storage_key(&sk)?.is_none() {
-            return Err(SgdbError::Invalid("no memory at key (authority)"));
+            return Err(SgdbError::NotFound("no memory at key (authority)"));
         }
         let mut m = self.engine.ensure_meta(&sk)?;
         m.authority = authority;
@@ -3043,7 +3064,7 @@ impl Sgdb {
         let m = self.engine.ensure_meta(&sk)?;
         let doc = self.engine.get_by_storage_key(&sk)?;
         if doc.is_none() {
-            return Err(SgdbError::Invalid("no memory at key"));
+            return Err(SgdbError::NotFound("no memory at key"));
         }
         // filhos: versões que listam ESTA versão como parent
         let mut children = Vec::new();
@@ -3082,7 +3103,7 @@ impl Sgdb {
     pub fn transfer_to(&mut self, key: &str, to_layer: MemoryLayer) -> Result<String, SgdbError> {
         let sk = self.resolve_known_key(key);
         let Some(rec) = self.engine.export_record(&sk)? else {
-            return Err(SgdbError::Invalid("no memory at key"));
+            return Err(SgdbError::NotFound("no memory at key"));
         };
         if rec.doc.layer == to_layer {
             return Ok(sk); // idempotente
@@ -3114,10 +3135,10 @@ impl Sgdb {
         let sk_a = self.resolve_known_key(a);
         let sk_b = self.resolve_known_key(b);
         let Some(ra) = self.engine.export_record(&sk_a)? else {
-            return Err(SgdbError::Invalid("no memory at key a"));
+            return Err(SgdbError::NotFound("no memory at key a"));
         };
         let Some(rb) = self.engine.export_record(&sk_b)? else {
-            return Err(SgdbError::Invalid("no memory at key b"));
+            return Err(SgdbError::NotFound("no memory at key b"));
         };
         let layer = if (ra.doc.layer as u8) >= (rb.doc.layer as u8) {
             ra.doc.layer
@@ -3329,6 +3350,7 @@ impl Sgdb {
             tie_margin: None,
             auto_compact_threshold: None,
             auto_compact_base: 0,
+            remote_seq: alloc::collections::BTreeMap::new(),
         })
     }
 
@@ -4054,7 +4076,11 @@ impl Sgdb {
             boundary_decisive: true,
             probe: RecallProbe::default(),
         };
-        if k == 0 || query.is_empty() {
+        if k == 0 {
+            // AUDIT-A19: mesma recusa do `recall_impl_probe` (era vazio).
+            return Err(SgdbError::Invalid("k must be > 0"));
+        }
+        if query.is_empty() {
             return Ok(out);
         }
         // 1 recall LÓGICO (a métrica conta pedidos do host, não passadas).
@@ -4139,6 +4165,12 @@ impl Sgdb {
         active_only: bool,
         scope: Option<&str>,
     ) -> Result<(Vec<Hit>, RecallProbe), SgdbError> {
+        // AUDIT-A19: k=0 era "devolve 1 hit" aqui e "vazio" no adaptativo —
+        // três contratos para a mesma entrada. O core passa a recusar em voz
+        // alta, igual à borda MCP.
+        if k == 0 {
+            return Err(SgdbError::Invalid("k must be > 0"));
+        }
         if query.is_empty() {
             return Ok((Vec::new(), RecallProbe::default()));
         }
@@ -4202,7 +4234,10 @@ impl Sgdb {
                             &mut rescore_scratch,
                         ) {
                             Some(d) => (d, d as f32 / 10_000.0),
-                            None => (ham, (ham as f32 / ham_max).min(1.0)),
+                            None => (
+                                hamming_rank_u32(ham, ham_max),
+                                (ham as f32 / ham_max).min(1.0),
+                            ),
                         };
                         // v0.8 — estado lido UMA vez e filtrado ANTES do ranking:
                         // memória inativa não compete por vagas do top-k
@@ -5075,7 +5110,7 @@ impl Sgdb {
         let sk = self.resolve_known_key(key);
         // TTL só em doc vivo (não cria side-table órfã — AUDIT 1.3).
         if self.engine.get_by_storage_key(&sk)?.is_none() {
-            return Err(SgdbError::Invalid(
+            return Err(SgdbError::NotFound(
                 "no memory at key (use the full canonical storage key, e.g. md/L4/<key> — remember returns it)",
             ));
         }
@@ -5098,7 +5133,7 @@ impl Sgdb {
     ) -> Result<crate::attention::AttentionRecord, SgdbError> {
         let sk = self.resolve_known_key(key);
         let Some(doc) = self.engine.get_by_storage_key(&sk)? else {
-            return Err(SgdbError::Invalid(
+            return Err(SgdbError::NotFound(
                 "no memory at key (use the full canonical storage key, e.g. md/L4/<key>)",
             ));
         };
@@ -5375,7 +5410,7 @@ impl Sgdb {
     ) -> Result<(), SgdbError> {
         let sk = self.resolve_known_key(key);
         if self.engine.get_by_storage_key(&sk)?.is_none() {
-            return Err(SgdbError::Invalid(
+            return Err(SgdbError::NotFound(
                 "no memory at key (use the full canonical storage key, e.g. md/L4/<key> — remember returns it)",
             ));
         }
@@ -6397,7 +6432,10 @@ impl Sgdb {
             let (score, dist) =
                 match Self::fp32_dist_u32_scratch(query, &doc.payload, &mut rescore_scratch) {
                     Some(d) => (d, d as f32 / 10_000.0),
-                    None => (ham, (ham as f32 / ham_max).min(1.0)),
+                    None => (
+                        hamming_rank_u32(ham, ham_max),
+                        (ham as f32 / ham_max).min(1.0),
+                    ),
                 };
             let state = self.engine.get_state_checked(&sk)?;
             if active_only && state != MemoryState::Active {
@@ -6982,9 +7020,24 @@ impl Sgdb {
         env: &crate::crdt::SignedEnvelope,
         verifier: &dyn crate::trust::Signer,
     ) -> Result<crate::crdt::MergeVerdict, SgdbError> {
-        if !verifier.verify(&env.payload, &env.auth) {
+        // AUDIT-A04: a assinatura cobre `node_id‖seq‖payload` — um payload
+        // válido reembrulhado com outro `node_id` deixa de verificar
+        // (spoofing), e o `seq` monotônico barra o replay do envelope.
+        if !verifier.verify(&env.signing_bytes(), &env.auth) {
             self.metrics.replication_rejected += 1;
             return Err(SgdbError::Invalid("remote envelope signature rejected"));
+        }
+        // `seq == 0` = envelope legado (v1), sem barreira própria: o merge
+        // CRDT continua decidindo por clock.
+        if env.seq != 0 {
+            let last = self.remote_seq.get(&env.node_id).copied().unwrap_or(0);
+            if env.seq <= last {
+                self.metrics.replication_rejected += 1;
+                return Err(SgdbError::Invalid(
+                    "remote envelope replay rejected (seq <= last)",
+                ));
+            }
+            self.remote_seq.insert(env.node_id, env.seq);
         }
         let rec = MemoryRecord::decode(&env.payload).map_err(|_| {
             SgdbError::Invalid("remote envelope payload is not a valid MDR1 record")
@@ -7159,7 +7212,7 @@ impl Sgdb {
         winner_vid: &str,
     ) -> Result<ResolveOutcome, SgdbError> {
         let Some(mut c) = self.engine.get_conflict(conflict_id) else {
-            return Err(SgdbError::Invalid("conflict not found"));
+            return Err(SgdbError::NotFound("conflict"));
         };
         if c.status == crate::conflict::ConflictStatus::Resolved {
             return Ok(ResolveOutcome {
@@ -7501,6 +7554,7 @@ impl Sgdb {
                         SgdbError::Corrupt => "storage corrupt",
                         SgdbError::Storage(m) => m,
                         SgdbError::Invalid(m) => m,
+                        SgdbError::NotFound(m) => m,
                         SgdbError::AlreadyLocked => "database locked by another process",
                     },
                 });
@@ -10728,10 +10782,11 @@ mod tests {
             db.set_confidence("md/L4/k", f32::INFINITY),
             Err(SgdbError::Invalid(_))
         ));
-        // chave sem doc → erro
+        // chave sem doc → erro TIPADO (AUDIT-A14: NotFound, não Invalid
+        // inferido por texto)
         assert!(matches!(
             db.set_importance("md/L4/nao-existe", 0.5),
-            Err(SgdbError::Invalid(_))
+            Err(SgdbError::NotFound(_))
         ));
     }
 
@@ -13610,6 +13665,39 @@ mod tests {
         assert!(db.export_delta(node + 1, 0, 0).unwrap().is_empty());
     }
 
+    /// AUDIT-A04: spoofing de `node_id` e replay do mesmo `seq` são rejeitados
+    /// no `merge_remote_verified`. Mutação que falha: assinar `env.payload`
+    /// (o `node_id` sai da assinatura) ou remover a checagem de `seq`.
+    #[test]
+    fn merge_remote_verified_rejects_spoofed_node_and_replay() {
+        use crate::crdt::{MergeVerdict, SignedEnvelope};
+        use crate::trust::{DemoKeyedFnv, Signer};
+        let signer = DemoKeyedFnv::new(0xabc_def);
+        let mut db = Sgdb::open(crate::storage::InMemory::new()).unwrap();
+        let mut doc = MemoryDoc::new(MemoryLayer::L4Semantic, "a04/1", vec![1, 2, 3, 4]);
+        doc.clock.tick(1);
+        let rec = MemoryRecord::new(doc, MemoryState::Active, None);
+        let mut env = SignedEnvelope::with_seq(1, 1, rec.encode(), Vec::new());
+        env.auth = signer.sign(&env.signing_bytes());
+        assert!(matches!(
+            db.merge_remote_verified(&env, &signer),
+            Ok(MergeVerdict::Applied)
+        ));
+        // replay do MESMO seq
+        assert!(matches!(
+            db.merge_remote_verified(&env, &signer),
+            Err(SgdbError::Invalid(m)) if m.contains("replay")
+        ));
+        // spoof: payload/auth legítimos com outro node_id
+        let mut spoof = env.clone();
+        spoof.node_id = 2;
+        spoof.seq = 2;
+        assert!(matches!(
+            db.merge_remote_verified(&spoof, &signer),
+            Err(SgdbError::Invalid(m)) if m.contains("signature")
+        ));
+    }
+
     #[test]
     fn error_code_branching_is_stable() {
         // ISSUE 8: o consumidor IA branqueia por código, não por string
@@ -13619,7 +13707,7 @@ mod tests {
             ErrorCode::KeyRejected
         );
         assert_eq!(
-            SgdbError::Invalid("no memory at key").code(),
+            SgdbError::NotFound("no memory at key").code(),
             ErrorCode::NotFound
         );
         assert_eq!(SgdbError::Storage("oob").code(), ErrorCode::Storage);
@@ -14767,16 +14855,16 @@ mod tests {
         assert_eq!(a.boundary_decisive, b.boundary_decisive);
     }
 
-    /// k = 0 e teto 0 não panicam; teto 0 é tratado como 1.
+    /// AUDIT-A19: k=0 é ERRO TIPADO no core (antes: vazio aqui, 1 hit no
+    /// probe, erro no MCP). Teto 0 continua tratado como 1.
     #[test]
     fn adaptive_degenerate_inputs_are_safe() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
         db.remember_semantic("k1", "a", &[1.0, 0.0, 0.0, 0.0])
             .unwrap();
         let q = [1.0f32, 0.0, 0.0, 0.0];
-        let a = db.recall_adaptive(&q, 0, 8).unwrap();
-        assert!(a.hits.is_empty());
-        assert_eq!(a.escalations, 0);
+        let err = db.recall_adaptive(&q, 0, 8).unwrap_err();
+        assert!(matches!(err, SgdbError::Invalid("k must be > 0")));
         let b = db.recall_adaptive(&q, 2, 0).unwrap();
         assert_eq!(b.oversample_used, 1, "teto 0 ⇒ 1");
         assert_eq!(b.hits.len(), 1, "único doc vivo do corpus");
@@ -16255,5 +16343,34 @@ mod changes_since_tests {
             .map(|h| h.key)
             .collect();
         assert_eq!(before, after);
+    }
+}
+
+#[cfg(test)]
+mod a19_k0_and_score_scale {
+    use super::*;
+
+    /// AUDIT-A19: o core tinha TRES contratos para k=0 (`max(1)` no probe,
+    /// vazio no adaptativo, erro no MCP). Agora recusa tipado nos dois.
+    #[test]
+    fn recall_k0_is_a_typed_error_in_core() {
+        let mut db = Sgdb::open(crate::InMemory::new()).unwrap();
+        let err = db.recall(&[0.5f32; 4], 0).unwrap_err();
+        assert!(matches!(err, SgdbError::Invalid("k must be > 0")));
+        let err = db.recall_adaptive(&[0.5f32; 4], 0, 4).unwrap_err();
+        assert!(matches!(err, SgdbError::Invalid("k must be > 0")));
+    }
+
+    /// AUDIT-A19: o fallback hamming entra na MESMA escala 0..10_000 do
+    /// rescore fp32. Sem o fix o score seria o hamming bruto (<= words*64),
+    /// i.e. metade da escala do concorrente fp32.
+    #[test]
+    fn hamming_fallback_is_scaled_to_10k() {
+        let max = 4096.0f32;
+        assert_eq!(hamming_rank_u32(0, max), 0);
+        assert_eq!(hamming_rank_u32(4096, max), 10_000);
+        assert_eq!(hamming_rank_u32(2048, max), 5_000);
+        assert!(hamming_rank_u32(2048, max) > 4096);
+        assert_eq!(hamming_rank_u32(10, 0.0), 0);
     }
 }

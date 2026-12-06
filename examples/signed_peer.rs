@@ -13,35 +13,36 @@
 //!
 //! **Produção**: seu transporte implementa `Signer` com Ed25519/HMAC real (ou
 //! usa o TLS/JWT do host) e rejeita pacotes onde `verify` falha ANTES de tocar
-//! o storage. Aqui usamos `HmacFnvSigner` — o DEMO determinístico do crate
+//! o storage. Aqui usamos `DemoKeyedFnv` — o DEMO determinístico do crate
 //! (FNV-1a keyed, **NÃO é criptografia**) apenas para provar o fluxo ponta a
 //! ponta: assinar → envelope → verificar → rejeitar adulterado e peer
 //! não-autenticado.
 
-use neural_sgdb::trust::{AuthStatus, HmacFnvSigner, Peer, Signer, TrustLevel, TrustStore};
+use neural_sgdb::trust::{AuthStatus, DemoKeyedFnv, Peer, Signer, TrustLevel, TrustStore};
 use neural_sgdb::{CrdtMemorySync, SignedEnvelope};
 
-/// Emissor/receptor com signer (em produção: troque `HmacFnvSigner` por
+/// Emissor/receptor com signer (em produção: troque `DemoKeyedFnv` por
 /// Ed25519/HMAC — a estrutura do fluxo é idêntica).
 struct SignedPeer {
     node_id: u8,
-    signer: HmacFnvSigner,
+    signer: DemoKeyedFnv,
 }
 
 fn main() {
     println!("== Transporte assinado: fluxo de referência (seam ADR-0006) ==");
-    println!("   Demo: HmacFnvSigner (FNV keyed, NAO e criptografia).");
+    println!("   Demo: DemoKeyedFnv (FNV keyed, NAO e criptografia).");
     println!("   Producao: implemente `trust::Signer` com Ed25519/HMAC/TLS e");
     println!("   rejeite pacotes com `verify == false` antes do storage.\n");
 
     // 1) host pluga um signer (demo: chave compartilhada FNV)
-    let signer = HmacFnvSigner::new(0xfeed_beef);
+    let signer = DemoKeyedFnv::new(0xfeed_beef);
     let alice = SignedPeer { node_id: 1, signer };
 
-    // 2) emissor assina o payload de protocolo e monta o envelope autenticável
+    // 2) emissor assina `node_id‖seq‖payload` (AUDIT-A04 — payload cru não
+    //    vincula origem nem versão) e monta o envelope autenticável
     let payload = b"md/L4/k1".to_vec();
-    let auth = alice.signer.sign(&payload);
-    let env = SignedEnvelope::new(alice.node_id, payload.clone(), auth);
+    let mut env = SignedEnvelope::with_seq(alice.node_id, 1, payload.clone(), Vec::new());
+    env.auth = alice.signer.sign(&env.signing_bytes());
     let wire = env.try_encode().unwrap();
     println!(
         "[1] Alice assina payload ({} B) -> SignedEnvelope ({:?})",
@@ -52,7 +53,7 @@ fn main() {
     // 3) receptor decodifica e VERIFICA antes de tocar o storage
     let (dec, _) = SignedEnvelope::decode(&wire).unwrap();
     assert!(
-        alice.signer.verify(&dec.payload, &dec.auth),
+        alice.signer.verify(&dec.signing_bytes(), &dec.auth),
         "assinatura valida"
     );
     println!("[2] Bob decodifica e verifica a assinatura: OK");
@@ -60,7 +61,9 @@ fn main() {
     // 4) payload adulterado em transito -> verify falha -> rejeitado
     let mut tampered = dec.clone();
     tampered.payload = b"md/L4/EVIL".to_vec();
-    assert!(!alice.signer.verify(&tampered.payload, &tampered.auth));
+    assert!(!alice
+        .signer
+        .verify(&tampered.signing_bytes(), &tampered.auth));
     println!("[3] payload adulterado (md/L4/EVIL) -> verify == false -> REJEITADO");
 
     // 5) peer nao-autenticado: mesmo com assinatura valida, a politica do host

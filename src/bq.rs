@@ -123,10 +123,14 @@ pub fn hamming(a: &[u64], b: &[u64]) -> u32 {
 /// Resultado de um top-k BQ: `(id, hamming)` em ordem `(dist, id)`.
 pub type BqHits = Vec<(u64, u32)>;
 
+/// AUDIT-A17: campos `pub(crate)` — o invariante
+/// `flat.len() == ids.len() * words_per_vec` era implícito e qualquer
+/// construção externa podia quebrá-lo (panic de slice no `MihIndex::build`).
+/// Para montar de fora, `from_parts` valida; para ler, os getters.
 pub struct BqFlatIndex {
-    pub ids: Vec<u64>,
-    pub flat: Vec<u64>,
-    pub words_per_vec: usize,
+    pub(crate) ids: Vec<u64>,
+    pub(crate) flat: Vec<u64>,
+    pub(crate) words_per_vec: usize,
 }
 
 /// FNV-1a sobre os bytes de um bloco de words (bucket key do MIH).
@@ -253,6 +257,50 @@ impl MihIndex {
 }
 
 impl BqFlatIndex {
+    /// AUDIT-A17: construtor validado do índice flat (restore/host).
+    ///
+    /// Recusa `flat.len() != ids.len() * words_per_vec` (a invariante que o
+    /// `MihIndex::build` assume) e `words_per_vec == 0` com ids.
+    pub fn from_parts(
+        ids: Vec<u64>,
+        flat: Vec<u64>,
+        words_per_vec: usize,
+    ) -> Result<Self, crate::storage::SgdbError> {
+        let Some(expected) = ids.len().checked_mul(words_per_vec) else {
+            return Err(crate::storage::SgdbError::Invalid("bq index size overflow"));
+        };
+        if expected != flat.len() {
+            return Err(crate::storage::SgdbError::Invalid(
+                "bq index flat length does not match ids * words_per_vec",
+            ));
+        }
+        if !ids.is_empty() && words_per_vec == 0 {
+            return Err(crate::storage::SgdbError::Invalid(
+                "bq index needs words_per_vec > 0",
+            ));
+        }
+        Ok(Self {
+            ids,
+            flat,
+            words_per_vec,
+        })
+    }
+
+    /// AUDIT-A17: leitura dos ids (o campo é `pub(crate)`).
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    /// AUDIT-A17: leitura do flat (o campo é `pub(crate)`).
+    pub fn flat(&self) -> &[u64] {
+        &self.flat
+    }
+
+    /// AUDIT-A17: largura em words de 64 bits (o campo é `pub(crate)`).
+    pub fn words_per_vec(&self) -> usize {
+        self.words_per_vec
+    }
+
     pub fn new() -> Self {
         BqFlatIndex {
             ids: Vec::new(),
@@ -737,5 +785,25 @@ mod tests {
             assert_eq!(pa, idx.top_k(&qa, k), "pair a divergiu em k={k}");
             assert_eq!(pb, idx.top_k(&qb, k), "pair b divergiu em k={k}");
         }
+    }
+}
+
+#[cfg(test)]
+mod a17_ctor {
+    use super::*;
+
+    /// AUDIT-A17: construir com `flat` truncado/sobrando ou largura 0 era
+    /// panic de slice no `MihIndex::build`; agora `from_parts` recusa.
+    #[test]
+    fn from_parts_rejects_inconsistent_flat() {
+        assert!(BqFlatIndex::from_parts(alloc::vec![1, 2], alloc::vec![0], 1).is_err());
+        assert!(BqFlatIndex::from_parts(alloc::vec![1], alloc::vec![0, 0, 0], 2).is_err());
+        assert!(BqFlatIndex::from_parts(alloc::vec![1], alloc::vec![], 0).is_err());
+        let ok = BqFlatIndex::from_parts(alloc::vec![1, 2], alloc::vec![0, 1, 2, 3], 2).unwrap();
+        assert_eq!(ok.words_per_vec(), 2);
+        assert_eq!(ok.ids(), &[1, 2]);
+        assert_eq!(ok.flat(), &[0, 1, 2, 3]);
+        // e o build do MIH sobre o índice validado não panica
+        let _ = MihIndex::build(&ok, 2);
     }
 }

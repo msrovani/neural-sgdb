@@ -2,6 +2,10 @@
 name = "neural-sgdb"
 version = "1.8.3"
 edition = "2021"
+# AUDIT-1.8.3 A-15: `File::try_lock`/`TryLockError` (DbLock) estabilizaram em
+# 1.89.0 — sem o piso, toolchains antigas falham com erro confuso em vez de
+# dizer qual Rust é necessário (e o CI com `stable` velho quebra sem pista).
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Persistent, transferable memory substrate for AI agents (no_std + std)"
 repository = "https://github.com/msrovani/neural-sgdb"
@@ -13,6 +17,11 @@ std = []
 file-storage = ["std"]
 simd-runtime = ["std"]
 p2p = ["std"]
+# AUDIT-1.8.3 D-2 / A-20: `src/rabitq.rs` é REGISTRO de resultado negativo
+# medido (docs/negative-results.md), não caminho do core (0 call-sites). Saiu
+# da superfície pública default (`no_std` deixa de compilar o módulo); os dois
+# benchmarks que o exercitam ligam a feature explicitamente.
+rabitq = []
 
 # v1.6.0-fix (auditoria, S10): o perfil default de release não faz LTO nem
 # une codegen units — para um banco com hot loops de Hamming/BM25/tokenizer,
@@ -173,3 +182,15 @@ required-features = ["file-storage"]
 [[example]]
 name = "longmemeval"
 required-features = ["std"]
+
+# AUDIT-1.8.3 D-2: os benches do RaBitQ são o consumidor legítimo da feature
+# `rabitq` (resultado negativo pinado) — fora dela nem compilam.
+[[example]]
+name = "bench_rabitq_ab"
+path = "examples/bench_rabitq_ab.rs"
+required-features = ["rabitq"]
+
+[[example]]
+name = "bench_ann_rerank"
+path = "examples/bench_ann_rerank.rs"
+required-features = ["rabitq"]

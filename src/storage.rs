@@ -13,8 +13,11 @@ pub enum SgdbError {
     Storage(&'static str),
     /// Registro corrompido (CRC/parse).
     Corrupt,
-    /// Entrada fora de contrato (ex: importância não-finita; chave sem memória).
+    /// Entrada fora de contrato (ex: importância não-finita; key com `..`).
     Invalid(&'static str),
+    /// Recurso ausente (memória/key/conflito) — AUDIT-1.8.3 A-14: o código
+    /// estável vem da VARIANTE, não de `contains` na mensagem.
+    NotFound(&'static str),
     /// AUD-W2-04: outro processo (ou handle) já tem o lock exclusivo do DB.
     /// Acionável: o caller fecha o writer existente ou usa outro path — nunca
     /// espera. O lock é liberado no `Drop` do storage dono.
@@ -40,12 +43,12 @@ pub enum ErrorCode {
 }
 
 impl SgdbError {
-    /// Código estável do erro (ISSUE 8). Mapeamento:
-    /// `Invalid` → `KeyRejected` quando a mensagem indica rejeição de
-    /// escrita ("key", "scope", "entity", "importance", "content_type",
-    /// "label", "prefix"), `NotFound` quando indica ausência ("no memory",
-    /// "not found", "no doc"); os demais `Invalid` caem em `KeyRejected`
-    /// (o Invalid sempre sinaliza entrada fora de contrato).
+    /// Código estável do erro (ISSUE 8), derivado da **variante**.
+    ///
+    /// AUDIT-1.8.3 A-14: antes o `NotFound` era inferido por `contains` na
+    /// mensagem livre — renomear uma mensagem mudava o código do consumidor
+    /// **sem erro de compilação** (e um `NotFound` virava `KeyRejected`, com
+    /// a decisão de retry/fail-closed errada). Agora só a variante decide.
     pub fn code(&self) -> ErrorCode {
         match self {
             SgdbError::Storage(_) => ErrorCode::Storage,
@@ -53,14 +56,8 @@ impl SgdbError {
             // decide se espera o outro writer (triage de host).
             SgdbError::AlreadyLocked => ErrorCode::Storage,
             SgdbError::Corrupt => ErrorCode::Corrupt,
-            SgdbError::Invalid(m) => {
-                const NOT_FOUND: &[&str] = &["no memory", "not found", "no doc", "no ckpt"];
-                if NOT_FOUND.iter().any(|p| m.contains(p)) {
-                    ErrorCode::NotFound
-                } else {
-                    ErrorCode::KeyRejected
-                }
-            }
+            SgdbError::Invalid(_) => ErrorCode::KeyRejected,
+            SgdbError::NotFound(_) => ErrorCode::NotFound,
         }
     }
 }
@@ -71,6 +68,7 @@ impl core::fmt::Display for SgdbError {
             SgdbError::Storage(m) => write!(f, "storage: {m}"),
             SgdbError::Corrupt => write!(f, "corrupt record"),
             SgdbError::Invalid(m) => write!(f, "invalid: {m}"),
+            SgdbError::NotFound(m) => write!(f, "not found: {m}"),
             SgdbError::AlreadyLocked => {
                 f.write_str("already locked: another process holds this database")
             }
@@ -297,23 +295,11 @@ impl InMemory {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-/// Snapshot RAM com export/import determinístico (v1.1.15 §4 P1, WASM/OPFS).
-/// Mesmo contrato `Storage` do `InMemory`, mas serializa o mapa em bytes
-/// (`to_bytes`/`from_bytes`: `u32le N + (klen u32le + key + vlen u32le + val)*`)
-/// para o host persistir onde quiser (OPFS/IndexedDB/localStorage) sem DEP do
-/// lib. `from_bytes` rejeita truncamento (nunca panic).
-#[derive(Default)]
-pub struct SnapshotStorage {
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl SnapshotStorage {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+    /// AUDIT-1.8.3 D-1: serializa o mapa (`u32le N + (klen u32le + key + vlen
+    /// u32le + val)*`) para o host persistir onde quiser (OPFS/IndexedDB/
+    /// localStorage). Antes vivia só no `SnapshotStorage` — a segunda cópia
+    /// da semântica do mapa.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(self.map.len() as u32).to_le_bytes());
@@ -326,6 +312,8 @@ impl SnapshotStorage {
         out
     }
 
+    /// AUDIT-1.8.3 D-1: importa o formato de `to_bytes`; truncamento/limites
+    /// inválidos ⇒ `Corrupt` (nunca panic).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SgdbError> {
         let rd = |off: usize| -> Option<u32> {
             if off + 4 > bytes.len() {
@@ -368,47 +356,58 @@ impl SnapshotStorage {
     }
 }
 
+/// Snapshot RAM com export/import determinístico (v1.1.15 §4 P1, WASM/OPFS).
+///
+/// AUDIT-1.8.3 D-1: é um `InMemory` com outro nome de backend. A semântica
+/// "vazio == tombstone" morava em DOIS mapas e já divergiu uma vez
+/// (audit-triade A-11); agora existe uma cópia só, e `to_bytes`/`from_bytes`
+/// vivem no `InMemory`.
+///
+/// Formato do snapshot: `u32le N + (klen u32le + key + vlen u32le + val)*`.
+/// `from_bytes` rejeita truncamento (nunca panic).
+#[derive(Default)]
+pub struct SnapshotStorage {
+    inner: InMemory,
+}
+
+impl SnapshotStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.inner.to_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SgdbError> {
+        Ok(Self {
+            inner: InMemory::from_bytes(bytes)?,
+        })
+    }
+}
+
 impl Storage for SnapshotStorage {
     fn name(&self) -> &'static str {
         "snapshot"
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), SgdbError> {
-        // Audit-triade A-11: valor vazio == tombstone (bughunt #11, mesmo
-        // contrato de FileStorage/TickvFile/InMemory).
-        if val.is_empty() {
-            self.map.remove(key);
-        } else {
-            self.map.insert(key.to_vec(), val.to_vec());
-        }
-        Ok(())
+        self.inner.put(key, val)
     }
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SgdbError> {
-        Ok(self.map.get(key).cloned())
+        self.inner.get(key)
     }
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, SgdbError> {
-        let mut out = Vec::new();
-        for (k, v) in self.map.iter() {
-            if k.starts_with(prefix) {
-                out.push((k.clone(), v.clone()));
-            }
-        }
-        Ok(out)
+        self.inner.scan_prefix(prefix)
     }
     fn scan_prefix_visit(
         &mut self,
         prefix: &[u8],
         visit: &mut VisitFn<'_>,
     ) -> Result<(), SgdbError> {
-        for (k, v) in self.map.iter() {
-            if k.starts_with(prefix) {
-                visit(k, v)?;
-            }
-        }
-        Ok(())
+        self.inner.scan_prefix_visit(prefix, visit)
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), SgdbError> {
-        self.map.remove(key);
-        Ok(())
+        self.inner.delete(key)
     }
 }
 
@@ -584,6 +583,15 @@ fn held_lock_paths() -> &'static std::sync::Mutex<alloc::vec::Vec<std::path::Pat
     &HELD
 }
 
+/// AUDIT-A10: regra única do fallback quando o FS não suporta
+/// `File::try_lock` (ou o `.lock` está ilegível). `created` diz se o arquivo
+/// acabou de ser criado por nós: só nesse caso a ausência de PID prova que
+/// ninguém segura o lock. Em qualquer outro, recusa (fail-closed).
+#[cfg_attr(not(feature = "file-storage"), allow(dead_code))]
+fn lock_unknown_holder(created: bool) -> bool {
+    !created
+}
+
 #[cfg(feature = "file-storage")]
 fn lock_is_held_by_this_process(path: &std::path::Path) -> bool {
     match held_lock_paths().lock() {
@@ -614,6 +622,7 @@ impl DbLock {
     /// de PID conservadora — na duvida, RECUSA.
     pub(crate) fn acquire(db: &std::path::Path) -> Result<Self, SgdbError> {
         let path = Self::path_for(db);
+        let mut created = false;
         let mut f = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -621,7 +630,10 @@ impl DbLock {
             .open(&path)
         {
             // Acabei de criar o arquivo: ninguem podia estar segurando.
-            Ok(f) => f,
+            Ok(f) => {
+                created = true;
+                f
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -645,7 +657,11 @@ impl DbLock {
                             || (pid == std::process::id()
                                 && lock_is_held_by_this_process(&path))
                     }
-                    None => false,
+                    // AUDIT-A10: sem PID legível não há prova de que o lock
+                    // está livre; o fallback RECUSA (fail-closed). Só abrimos
+                    // exceção quando fomos NÓS que criamos o arquivo agora —
+                    // nesse instante nenhum outro dono podia existir.
+                    None => lock_unknown_holder(created),
                 };
                 if refuse {
                     return Err(SgdbError::AlreadyLocked);
@@ -731,10 +747,17 @@ pub struct FileStorage {
     recovered_after_gap: bool,
     /// AUD-W2-08: records válidos lidos depois da lacuna.
     recovered_records: u64,
+    /// AUDIT-A11: offsets TENTADOS no último `recover_full` (teto de trabalho
+    /// contra arquivo forjado com headers plausíveis em todo byte).
+    #[cfg(test)]
+    recover_candidate_attempts: u64,
     /// Seam de teste: força erro de flush DEPOIS do write, exercitando o
     /// rollback do `append` com bytes realmente gravados.
     #[cfg(test)]
     fail_next_flush: bool,
+    /// AUDIT-A01: seam de teste para provar que erro de I/O não vira `None`.
+    #[cfg(test)]
+    fail_next_read: bool,
     /// AUD-W2-03: bytes lidos do log desde o último reset (teste de `open`:
     /// abrir um DB de 10 MB não pode ler 10 MB).
     #[cfg(test)]
@@ -783,6 +806,17 @@ pub(crate) fn le32(b: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+/// AUDIT-A08: o tmp de compactação deriva do **filename completo**, não da
+/// troca de extensão. `with_extension("compact.tmp")` fazia `a.db` e `a.tickv`
+/// apontarem para o MESMO `a.compact.tmp`: o `open` de um apagava o órfão do
+/// outro (no pior caso, durante o rename da compactação alheia).
+#[cfg(feature = "file-storage")]
+pub(crate) fn compact_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".compact.tmp");
+    std::path::PathBuf::from(s)
+}
+
 #[cfg(feature = "file-storage")]
 impl FileStorage {
     /// Abre (ou cria) o append-log lendo SÓ o índice de offsets.
@@ -807,7 +841,7 @@ impl FileStorage {
         let lock = DbLock::acquire(&path)?;
         // AUD-W1-10: tmp órfão de uma compactação interrompida (crash entre o
         // create e o rename) não sobrevive ao open — o original é a verdade.
-        let _ = std::fs::remove_file(path.with_extension("compact.tmp"));
+        let _ = std::fs::remove_file(compact_tmp_path(&path));
         let mut st = FileStorage {
             path,
             index: BTreeMap::new(),
@@ -819,7 +853,11 @@ impl FileStorage {
             recovered_after_gap: false,
             recovered_records: 0,
             #[cfg(test)]
+            recover_candidate_attempts: 0,
+            #[cfg(test)]
             fail_next_flush: false,
+            #[cfg(test)]
+            fail_next_read: false,
             #[cfg(test)]
             read_bytes: 0,
         };
@@ -1035,6 +1073,15 @@ impl FileStorage {
         // próximo record válido (header + CRC) byte a byte e continua.
         let mut gap_from: Option<usize> = None;
         let mut in_gap_recovery = false;
+        // AUDIT-A11: teto de TRABALHO. Cada offset sem record válido pode
+        // custar o CRC de até MAX_VLEN bytes; num arquivo forjado com headers
+        // plausíveis em todo byte o open virava O(n × MAX_VLEN) (DoS local no
+        // boot). Orçamento: 1 tentativa por 16 bytes de arquivo + 1024 de
+        // folga para lacunas legítimas curtas (o append é contíguo, então
+        // buracos reais são pequenos). Esgotado o teto, o resto é lixo: o gap
+        // aberto contabiliza em `skipped_bytes` e a cauda é truncada.
+        let attempt_budget = (data.len() / 16).saturating_add(1024);
+        let mut attempts = 0usize;
         while off + 12 <= data.len() {
             // Um record só é aceito com header plausível, bounds
             // checked e CRC válido; qualquer falha = candidato a lixo.
@@ -1106,6 +1153,10 @@ impl FileStorage {
                     valid_end = end;
                 }
                 None => {
+                    if attempts >= attempt_budget {
+                        break; // AUDIT-A11: orçamento de recovery esgotado
+                    }
+                    attempts += 1;
                     // Não é record válido aqui: avança UM byte e tenta de
                     // novo. Avançar por 512 perderia writes reais (o
                     // append é contíguo e não alinhado).
@@ -1119,6 +1170,10 @@ impl FileStorage {
         if let Some(g) = gap_from {
             self.skipped_bytes += data.len().saturating_sub(g) as u64;
         }
+        #[cfg(test)]
+        {
+            self.recover_candidate_attempts = attempts as u64;
+        }
         // Trunca cauda inválida (crash/corrupção) — determinístico
         if valid_end < data.len() {
             use std::io::{Seek, SeekFrom};
@@ -1127,6 +1182,12 @@ impl FileStorage {
             f.set_len(valid_end as u64)?;
         }
         Ok(())
+    }
+
+    /// AUDIT-A11: offsets tentados no último recovery (prova do teto).
+    #[cfg(test)]
+    pub(crate) fn recover_candidate_attempts(&self) -> u64 {
+        self.recover_candidate_attempts
     }
 
     fn read_handle(&mut self) -> Result<&mut std::fs::File, SgdbError> {
@@ -1142,13 +1203,21 @@ impl FileStorage {
     fn read_value(&mut self, key: &[u8], e: IndexEntry) -> Result<Option<Vec<u8>>, SgdbError> {
         let vlen = e.vlen as usize;
         let mut buf = vec![0u8; 12 + key.len() + vlen];
+        #[cfg(test)]
+        if self.fail_next_read {
+            self.fail_next_read = false;
+            return Err(SgdbError::Storage("injected read failure"));
+        }
         {
             let f = self.read_handle()?;
             f.seek(SeekFrom::Start(e.off))
                 .map_err(|_| SgdbError::Storage("get seek"))?;
-            if f.read_exact(&mut buf).is_err() {
-                return Ok(None);
-            }
+            // AUDIT-A01: erro de I/O NÃO é "chave inexistente". `Ok(None)`
+            // fazia o `compact` descartar a chave e reescrever o arquivo sem
+            // ela (perda de dado vivo reportada como sucesso). Só header/CRC
+            // divergente é "índice stale" (`None` abaixo); falha sobe.
+            f.read_exact(&mut buf)
+                .map_err(|_| SgdbError::Storage("get read"))?;
         }
         #[cfg(test)]
         {
@@ -1322,16 +1391,18 @@ impl FileStorage {
     /// - Explícito/manual — sem threads nem async (decisão da sprint §7).
     pub fn compact(&mut self) -> Result<(), SgdbError> {
         use std::io::Write;
-        let tmp = self.path.with_extension("compact.tmp");
+        let tmp = compact_tmp_path(&self.path);
         let mut f =
             std::fs::File::create(&tmp).map_err(|_| SgdbError::Storage("compact create"))?;
         let mut new_index: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
         let mut off = 0u64;
         for (key, entry) in self.index.clone() {
             let Some(val) = self.read_value(&key, entry)? else {
-                // Record ilegível no log: cai fora do live set (o `validate`
-                // do host reporta a chave como perdida).
-                continue;
+                // AUDIT-A01: o índice aponta para um record que não decodifica
+                // (`.idx` stale/corrompido). Reconstruir o log SEM esta chave a
+                // apagaria de vez — compactar é opcional, então aborta e o log
+                // original (fonte da verdade) fica intacto para o recovery.
+                return Err(SgdbError::Corrupt);
             };
             let mut buf = Vec::with_capacity(12 + key.len() + val.len());
             buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -2123,7 +2194,7 @@ mod tests {
         assert_eq!(s.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert!(s.get(b"c").unwrap().is_none()); // tombstone não ressuscitou
                                                  // atomicidade: sem arquivo temp órfão
-        assert!(!p.with_extension("compact.tmp").exists());
+        assert!(!compact_tmp_path(&p).exists());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -2301,7 +2372,7 @@ mod tests {
             rec(b"a", b"1").len() * 3,
             "append pós-compact deve estar no novo arquivo"
         );
-        assert!(!p.with_extension("compact.tmp").exists());
+        assert!(!compact_tmp_path(&p).exists());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -2335,7 +2406,7 @@ mod tests {
     fn compact_recovery_after_crash_temp() {
         // Temp órfão (crash antes do rename) é sobrescrito na próxima compact
         let p = tmp_path("fz_crashcompact.db");
-        let tmp = p.with_extension("compact.tmp");
+        let tmp = compact_tmp_path(&p);
         std::fs::write(&tmp, b"orphan-garbage").unwrap(); // crash simulado
         {
             let mut s = FileStorage::open(&p).unwrap();
@@ -2548,5 +2619,142 @@ mod tests {
         let all = s.scan_prefix(b"k/").unwrap();
         assert_eq!(all.len(), vals.len());
         assert_eq!(all[7].1, vals[7].1);
+    }
+
+    /// AUDIT-A08: `a.db` e `a.tickv` no mesmo diretório compartilhavam o tmp
+    /// `a.compact.tmp`; o `open` de um apagava o órfão do outro. Mutação que
+    /// falha: voltar `with_extension("compact.tmp")`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn compact_tmp_derives_from_full_filename() {
+        let p = tmp_path("a08_collide.db");
+        let tk = p.with_file_name("a08_collide.tickv");
+        let tmp_db = compact_tmp_path(&p);
+        let tmp_tk = compact_tmp_path(&tk);
+        assert_ne!(tmp_db, tmp_tk, "mesmo stem, tmp tem de ser distinto");
+        assert_eq!(
+            tmp_db.file_name().and_then(|n| n.to_str()),
+            Some("a08_collide.db.compact.tmp")
+        );
+        // Órfã do OUTRO arquivo sobrevive ao `open` deste.
+        std::fs::write(&tmp_tk, b"orfao do tickv").unwrap();
+        let s = FileStorage::open(&p).unwrap();
+        assert!(
+            tmp_tk.exists(),
+            "open(db) apagou o tmp de compactação do tickv"
+        );
+        drop(s);
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(&tmp_tk);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_file_name("a08_collide.db.lock"));
+        let _ = std::fs::remove_file(p.with_extension("db.idx"));
+    }
+
+    /// AUDIT-A01: falha de leitura durante `compact` NÃO pode reescrever o log
+    /// sem a chave (perda silenciosa de dado vivo). Mutação que falha: voltar
+    /// `read_value` a mapear erro de I/O em `Ok(None)`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn compact_aborts_on_read_error_and_preserves_key() {
+        let p = tmp_path("a01_compact_read_error.db");
+        {
+            let mut s = FileStorage::open(&p).unwrap();
+            s.put(b"live", b"payload").unwrap();
+            s.fail_next_read = true;
+            let err = s.compact();
+            assert!(
+                matches!(err, Err(crate::storage::SgdbError::Storage(_))),
+                "compact devolveu {err:?}"
+            );
+            // O log original continua legível: nada foi renomeado por cima.
+            assert_eq!(s.get(b"live").unwrap(), Some(b"payload".to_vec()));
+        }
+        let mut s = FileStorage::open(&p).unwrap();
+        assert_eq!(
+            s.get(b"live").unwrap(),
+            Some(b"payload".to_vec()),
+            "chave viva não pode sumir numa compactação que falhou"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// AUDIT-A14: `code()` deriva da VARIANTE, não do texto. Mutação que
+    /// falha: voltar o `contains`/`const NOT_FOUND` em `code()`.
+    #[test]
+    fn error_code_ignores_message_text() {
+        assert_eq!(
+            SgdbError::Invalid("not found").code(),
+            ErrorCode::KeyRejected
+        );
+        assert_eq!(
+            SgdbError::Invalid("no memory").code(),
+            ErrorCode::KeyRejected
+        );
+        assert_eq!(
+            SgdbError::NotFound("qualquer texto").code(),
+            ErrorCode::NotFound
+        );
+        // match exaustivo: variante nova quebra a compilação aqui
+        let todas = [
+            SgdbError::Storage("x"),
+            SgdbError::Corrupt,
+            SgdbError::Invalid("x"),
+            SgdbError::NotFound("x"),
+            SgdbError::AlreadyLocked,
+        ];
+        for e in todas {
+            let _: ErrorCode = e.code();
+        }
+    }
+
+    /// AUDIT-A10: `.lock` pré-existente sem PID legível não é prova de lock
+    /// livre — o fallback recusa. Mutação que falha: `None => false`.
+    #[cfg(feature = "file-storage")]
+    #[test]
+    fn lock_unknown_holder_refuses_unless_we_created_it() {
+        assert!(lock_unknown_holder(false), "arquivo pré-existente sem PID");
+        assert!(!lock_unknown_holder(true), "arquivo criado agora: sem dono");
+    }
+}
+
+#[cfg(all(test, feature = "file-storage"))]
+mod a11_recovery_budget {
+    use super::*;
+
+    fn path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("neural_sgdb_a11");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(name);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(compact_tmp_path(&p));
+        p
+    }
+
+    /// AUDIT-A11: 1 MiB de bytes em que TODO offset é um header implausível
+    /// (klen = 0xAAAAAAAA). Sem o teto o recovery tenta ~1 MiB de offsets;
+    /// com ele, no máximo `n/16 + 1024` — e o resto é contado em
+    /// `skipped_bytes` com a cauda truncada.
+    #[test]
+    fn forged_header_stream_has_bounded_recovery_work() {
+        let p = path("forged_1m.db");
+        let data = vec![0xAAu8; 1024 * 1024];
+        std::fs::write(&p, &data).unwrap();
+        let t = std::time::Instant::now();
+        let st = FileStorage::open(&p).unwrap();
+        let elapsed = t.elapsed();
+        let budget = (data.len() / 16 + 1024) as u64;
+        assert!(
+            st.recover_candidate_attempts() <= budget,
+            "tentativas {} > teto {}",
+            st.recover_candidate_attempts(),
+            budget
+        );
+        assert!(st.recovery_skipped_bytes() > 0, "lixo nao contabilizado");
+        assert!(
+            elapsed < core::time::Duration::from_secs(1),
+            "open: {elapsed:?}"
+        );
+        let _ = std::fs::remove_file(&p);
     }
 }

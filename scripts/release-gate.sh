@@ -102,8 +102,9 @@ run "host-crates"   cargo check --manifest-path crates/nsgdb-embed/Cargo.toml
 # gate FALHA (skip silencioso foi como o zip 1.1.4 passou por várias releases).
 if cargo audit --version >/dev/null 2>&1; then
   run "audit"       cargo audit --deny warnings
-  # do diretório do crate para ler crates/nsgdb-embed/.cargo/audit.toml
-  # (exceções informativas com motivo e prazo); CVE nunca é exceção.
+  # do diretório do crate: o `cargo audit` daqui cobre a árvore do host crate.
+  # O `crates/nsgdb-embed/.cargo/audit.toml` (exceções do candle) foi REMOVIDO
+  # em 2026-12-05 junto com a feature `--features candle` — nada suprimido.
   run "audit-embed" bash -c "cd crates/nsgdb-embed && cargo audit --deny warnings"
 else
   RESULTS+=("FAIL audit (cargo-audit ausente: cargo install cargo-audit --locked)")

@@ -329,29 +329,71 @@ pub trait Transport {
 pub struct SignedEnvelope {
     /// Identidade do nó de origem (nunca confundida com memory_id — item 20).
     pub node_id: u8,
+    /// Contador monotônico POR NÓ (AUDIT-A04). `0` = envelope legado, sem
+    /// barreira de replay (o merge CRDT ainda é idempotente por clock).
+    pub seq: u64,
     /// Payload do protocolo (ex: versão CRDT, doc NMD1, delta).
     pub payload: Vec<u8>,
-    /// Autenticação opaca: assinatura/HMAC sobre o payload (verificado pelo
-    /// transporte, não pelo core).
+    /// Autenticação opaca: assinatura/HMAC sobre [`SignedEnvelope::signing_bytes`]
+    /// (verificada pelo transporte/receptor, não pelo core).
     pub auth: Vec<u8>,
 }
 
+/// Domínio da assinatura v2 (AUDIT-A04): separa o que é assinado do que é
+/// wire, para um `auth` de envelope nunca valer como assinatura de outra
+/// estrutura que comece com os mesmos bytes.
+pub const SIGNING_DOMAIN: &[u8; 4] = b"SE2\0";
+/// Magic do wire do envelope **v2** (header de 21 bytes).
+const ENVELOPE_V2_MAGIC: &[u8; 4] = b"SE2\0";
+
 impl SignedEnvelope {
+    /// Envelope legado (seq 0). Assine [`SignedEnvelope::signing_bytes`], não o
+    /// payload cru — o payload sozinho não vincula origem nem versão.
     pub fn new(node_id: u8, payload: Vec<u8>, auth: Vec<u8>) -> Self {
         SignedEnvelope {
             node_id,
+            seq: 0,
             payload,
             auth,
         }
     }
 
+    /// Envelope v2: `seq` monotônico por nó, coberto pela assinatura.
+    pub fn with_seq(node_id: u8, seq: u64, payload: Vec<u8>, auth: Vec<u8>) -> Self {
+        SignedEnvelope {
+            node_id,
+            seq,
+            payload,
+            auth,
+        }
+    }
+
+    /// Bytes cobertos pela assinatura (AUDIT-A04): domínio ‖ node_id ‖ seq ‖
+    /// payload. Antes só `payload` era assinado — reembrulhar um payload
+    /// válido com outro `node_id` (spoofing) ou reenviar o mesmo envelope
+    /// (replay) passava.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(13 + self.payload.len());
+        out.extend_from_slice(SIGNING_DOMAIN);
+        out.push(self.node_id);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
     /// Encode truncating-seguro (P1-2): payload/auth > u32::MAX → `Err`.
+    ///
+    /// Wire **v2** (AUDIT-A04): `[SE2\0][node u8][seq u64le][plen u32le]
+    /// [alen u32le][payload][auth]` = header de 21 bytes. `decode` continua
+    /// aceitando o v1 de 9 bytes (seq 0) para ler volumes/streams antigos.
     pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
         if self.payload.len() > u32::MAX as usize || self.auth.len() > u32::MAX as usize {
             return Err("envelope field overflow");
         }
-        let mut out = Vec::with_capacity(9 + self.payload.len() + self.auth.len());
+        let mut out = Vec::with_capacity(21 + self.payload.len() + self.auth.len());
+        out.extend_from_slice(ENVELOPE_V2_MAGIC);
         out.push(self.node_id);
+        out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.auth.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.payload);
@@ -369,6 +411,30 @@ impl SignedEnvelope {
     /// Bounds-checked: `None` em input truncado/corrompido — nunca panics.
     /// Retorna (envelope, bytes consumidos) para streams com múltiplos pacotes.
     pub fn decode(data: &[u8]) -> Option<(Self, usize)> {
+        // v2: magic explícito + seq. Só cai no v1 se o magic não estiver lá
+        // (leitura de stream antigo); um v1 cujo node_id seja 0x53 ('S') e
+        // cujo plen comece com "E2\0" é ambíguo — documentado, e o v2 é o
+        // único que o encode emite hoje.
+        if data.starts_with(ENVELOPE_V2_MAGIC) && data.len() >= 21 {
+            let node_id = data[4];
+            let seq = u64::from_le_bytes(data[5..13].try_into().ok()?);
+            let plen = u32::from_le_bytes(data[13..17].try_into().ok()?) as usize;
+            let alen = u32::from_le_bytes(data[17..21].try_into().ok()?) as usize;
+            let end = 21usize.checked_add(plen)?.checked_add(alen)?;
+            if end > data.len() {
+                return None;
+            }
+            return Some((
+                SignedEnvelope {
+                    node_id,
+                    seq,
+                    payload: data[21..21 + plen].to_vec(),
+                    auth: data[21 + plen..end].to_vec(),
+                },
+                end,
+            ));
+        }
+        // v1 (legado): sem magic e sem seq.
         if data.len() < 9 {
             return None;
         }
@@ -382,6 +448,7 @@ impl SignedEnvelope {
         Some((
             SignedEnvelope {
                 node_id,
+                seq: 0,
                 payload: data[9..9 + plen].to_vec(),
                 auth: data[9 + plen..end].to_vec(),
             },
@@ -1200,17 +1267,45 @@ mod tests {
         let (dec, n) = SignedEnvelope::decode(&enc).unwrap();
         assert_eq!(n, enc.len());
         assert_eq!(dec, env);
-        // payload/auth vazios são válidos (envelope mínimo = 9 bytes)
+        // payload/auth vazios são válidos (envelope mínimo v2 = 21 bytes)
         let empty = SignedEnvelope::new(1, Vec::new(), Vec::new());
         let (d2, n2) = SignedEnvelope::decode(&empty.encode()).unwrap();
         assert_eq!(d2, empty);
-        assert_eq!(n2, 9);
+        assert_eq!(n2, 21);
         // bytes sobrando após o envelope → retorna só o consumido (stream)
         let mut ext = enc.clone();
         ext.extend_from_slice(b"next");
         let (d3, n3) = SignedEnvelope::decode(&ext).unwrap();
         assert_eq!(d3, env);
         assert_eq!(n3, enc.len());
+    }
+
+    /// AUDIT-A04: v2 assina `node_id‖seq‖payload` e mantém leitura v1.
+    #[test]
+    fn signed_envelope_v2_binds_node_and_seq() {
+        let env = SignedEnvelope::with_seq(7, 42, b"p".to_vec(), b"a".to_vec());
+        let enc = env.encode();
+        let (dec, n) = SignedEnvelope::decode(&enc).unwrap();
+        assert_eq!((dec.clone(), n), (env.clone(), enc.len()));
+        assert_eq!(dec.seq, 42);
+        // trocar o node_id muda o que é assinado (spoofing deixa de colar)
+        let mut spoof = env.clone();
+        spoof.node_id = 8;
+        assert_ne!(spoof.signing_bytes(), env.signing_bytes());
+        // e trocar o seq também
+        let mut bumped = env.clone();
+        bumped.seq = 43;
+        assert_ne!(bumped.signing_bytes(), env.signing_bytes());
+        // v1 (header de 9 bytes) continua decodificável com seq=0
+        let mut v1 = vec![3u8];
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        v1.push(b'x');
+        let (old, used) = SignedEnvelope::decode(&v1).unwrap();
+        assert_eq!(
+            (old.node_id, old.seq, old.payload.clone(), used),
+            (3, 0, vec![b'x'], 10)
+        );
     }
 
     #[test]

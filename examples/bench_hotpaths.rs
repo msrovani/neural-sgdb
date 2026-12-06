@@ -187,11 +187,8 @@ fn bench_p4(n: usize) {
         ids.push(i as u64);
         flat.extend(quantize_f32(&v));
     }
-    let idx = BqFlatIndex {
-        ids,
-        flat,
-        words_per_vec: quantize_f32(&vec![0f32; dims]).len(),
-    };
+    let idx = BqFlatIndex::from_parts(ids, flat, quantize_f32(&vec![0f32; dims]).len())
+        .expect("indice flat consistente");
     let a = quantize_f32(&vec![3.0f32; dims]);
     let b = quantize_f32(&(0..dims).map(|d| (d % 7) as f32).collect::<Vec<_>>());
     let t = Instant::now();
