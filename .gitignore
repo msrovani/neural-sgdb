@@ -20,6 +20,8 @@ sgdb_memory.db
 # O nome do tmp deriva do FILENAME completo (A-08), por isso o curinga largo.
 *.db.idx
 *.db.lock
+*.db.broker
+*.broker.tmp-*
 *.compact.tmp
 
 # Hot-test MCP memory (Via 1 — agent memory substrate, local-only)

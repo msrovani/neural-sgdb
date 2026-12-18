@@ -8,6 +8,22 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.5] - 2026-12-18 (compartilhamento entre instancias MCP no mesmo DB)
+
+### Adicionado (compartilhamento entre instancias no mesmo DB)
+
+- **Broker local entre processos `mcp_server`**: com o lock exclusivo do
+  storage (`<db>.lock`), a 2a instancia no mesmo `NEURAL_SGDB_DB` morria com
+  `AlreadyLocked`. Agora quem segura o lock publica `<db>.broker` (TCP loopback
+  `127.0.0.1` + token aleatorio) e as instancias seguintes viram proxy do mesmo
+  writer: mesmo DB/memoria, um so processo escreve. O dono fica vivo enquanto
+  houver peers; ao sair o ultimo peer (com o stdin do dono fechado) encerra
+  limpo. Se o endpoint nao responder, a instancia seguinte recusa com
+  `AlreadyLocked` (fail-closed). Hot test +7 assercoes (258/0).
+- **Teste de timing estavel**: `open_metrics_measure_a_real_rebuild` assumia
+  open de DB vazio em 0 ms (falhava sob carga quando o relogio media 1 ms);
+  agora compara a metrica antes/depois das escritas (escrita nao reindexa).
+
 ## [1.8.4] - 2026-12-18 (recheck de usabilidade do agente IDE)
 
 ### Corrigido (DX do agente IDE — recheck dos achados de usabilidade)

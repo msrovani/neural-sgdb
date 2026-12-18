@@ -576,6 +576,9 @@ thread_local! {
     /// `send` injeta `resultType: "complete"` (o discriminador do resultado
     /// nessa revisao). Um ponto de injeção cobre todos os handlers.
     static MODERN_REQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Peer do broker que fez o pedido CORRENTE (None = stdin do dono).
+    /// `send` roteia a resposta de volta para o peer; nunca para o stdout do dono.
+    static CURRENT_PEER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// AUD-W2-05: clampa, NO PEDIDO, os campos que viram tamanho de trabalho.
@@ -605,6 +608,282 @@ fn clamp_request(msg: &mut Value) -> usize {
         clamp_obj(params, &mut n);
     }
     n
+}
+
+// Compartilhamento entre instancias no MESMO DB (broker local).
+//
+// O storage impoe UM writer por arquivo (`<db>.lock`). Numa IDE que abre um
+// `mcp_server` por agente/sessao, a 2a instancia morria com `AlreadyLocked`.
+// Agora o dono do lock sobe um endpoint TCP loopback (token aleatorio em
+// `<db>.broker`) e as instancias seguintes viram PROXY do mesmo writer:
+// mesmo banco, mesma memoria, um so processo escreve. O dono continua vivo
+// enquanto houver clientes compartilhados (fechar a aba/agente que o
+// iniciou nao derruba os outros).
+
+/// Entrada unica do loop principal: stdin (esta instancia) ou linha vinda de
+/// um peer do broker local.
+enum Inbound {
+    Stdin(LineIn),
+    BrokerLine { peer: u64, line: LineIn },
+    PeerClosed,
+}
+
+static BROKER_PEERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u64, std::net::TcpStream>>,
+> = std::sync::OnceLock::new();
+static ACTIVE_BROKER_PEERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn broker_peers() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::net::TcpStream>>
+{
+    BROKER_PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `<db>.broker` — side-file do dono do lock com porta/token do broker.
+fn broker_path_for(db: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(db);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    p.with_file_name(format!("{name}.broker"))
+}
+
+fn broker_token() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let addr = &t as *const u128 as usize as u128;
+    let mut x = t ^ (pid << 32) ^ (addr << 7) ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    format!("{x:016x}{:016x}", t as u64)
+}
+
+/// Guarda do endpoint: remove `<db>.broker` no shutdown normal.
+struct BrokerGuard {
+    path: std::path::PathBuf,
+}
+impl Drop for BrokerGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn start_broker(db_path: &str, tx: std::sync::mpsc::Sender<Inbound>) -> Option<BrokerGuard> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = broker_token();
+    let path = broker_path_for(db_path);
+    let info = json!({
+        "pid": std::process::id(),
+        "port": port,
+        "token": token,
+        "mcp_contract": MCP_CONTRACT_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let file_name = std::path::Path::new(db_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = std::path::Path::new(db_path)
+        .with_file_name(format!("{file_name}.broker.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, info.to_string()).ok()?;
+    // rename no Windows nao sobrescreve: remove um .broker stale antes.
+    let _ = std::fs::remove_file(&path);
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let token_thread = token.clone();
+    std::thread::spawn(move || {
+        let next_peer = std::sync::atomic::AtomicU64::new(1);
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let peer = next_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tx = tx.clone();
+            let token = token_thread.clone();
+            std::thread::spawn(move || handle_broker_peer(stream, &token, peer, tx));
+        }
+    });
+    eprintln!(
+        "[neural-sgdb] broker local publicado em {} (porta {port})",
+        path.display()
+    );
+    Some(BrokerGuard { path })
+}
+
+fn handle_broker_peer(
+    stream: std::net::TcpStream,
+    token: &str,
+    peer: u64,
+    tx: std::sync::mpsc::Sender<Inbound>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    // Handshake: primeira linha e' "AUTH <token>" (texto, fora do JSON-RPC).
+    let mut auth = String::new();
+    let ok = (&mut reader)
+        .take(512)
+        .read_line(&mut auth)
+        .map(|_| auth.trim_end_matches(['\r', '\n']) == format!("AUTH {token}"))
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+    let _ = reader.get_ref().set_read_timeout(None);
+    if writer
+        .write_all(b"OK\n")
+        .and_then(|()| writer.flush())
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(mut map) = broker_peers().lock() {
+        map.insert(peer, writer);
+    } else {
+        return;
+    }
+    ACTIVE_BROKER_PEERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    loop {
+        match read_limited_line(&mut reader) {
+            Ok(LineIn::Eof) => break,
+            Ok(line) => {
+                if tx.send(Inbound::BrokerLine { peer, line }).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if let Ok(mut map) = broker_peers().lock() {
+        map.remove(&peer);
+    }
+    ACTIVE_BROKER_PEERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = tx.send(Inbound::PeerClosed);
+}
+
+#[cfg(feature = "file-storage")]
+fn open_or_share<T>(res: Result<T, neural_sgdb::SgdbError>, db_path: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(neural_sgdb::SgdbError::AlreadyLocked) => run_as_broker_proxy(db_path),
+        Err(e) => {
+            eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Outra instancia ja e' dona do DB: vira proxy stdio <-> broker local.
+/// Nunca retorna (sai quando o dono encerra ou se o endpoint nao responder).
+#[cfg(feature = "file-storage")]
+fn run_as_broker_proxy(db_path: &str) -> ! {
+    let path = broker_path_for(db_path);
+    let mut last = String::new();
+    for attempt in 0..20u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                last = format!("{}: {e}", path.display());
+                continue;
+            }
+        };
+        let v: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                last = format!("{} invalido: {e}", path.display());
+                continue;
+            }
+        };
+        let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+        let token = v["token"].as_str().map(|s| s.to_string());
+        let (Some(port), Some(token)) = (port, token) else {
+            last = format!("{} sem port/token", path.display());
+            continue;
+        };
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                match proxy_stdio_to_owner(stream, &token) {
+                    Ok(()) => {
+                        last = "dono do DB encerrou a conexao".to_string();
+                        break;
+                    }
+                    Err(e) => last = format!("broker {addr}: {e}"),
+                }
+            }
+            Err(e) => last = format!("broker {addr}: {e}"),
+        }
+    }
+    eprintln!(
+        "[neural-sgdb] banco {db_path} esta em uso por outro processo e o endpoint \
+         compartilhado nao respondeu ({last}). Reinicie o MCP/IDE para reconectar."
+    );
+    std::process::exit(1);
+}
+
+#[cfg(feature = "file-storage")]
+fn proxy_stdio_to_owner(stream: std::net::TcpStream, token: &str) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut owner_writer = stream.try_clone()?;
+    writeln!(owner_writer, "AUTH {token}")?;
+    owner_writer.flush()?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut ack = String::new();
+    let n = reader.read_line(&mut ack)?;
+    if n == 0 || ack.trim_end_matches(['\r', '\n']) != "OK" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "broker recusou o handshake (token/versao divergente?)",
+        ));
+    }
+    let _ = stream.set_read_timeout(None);
+    eprintln!(
+        "[neural-sgdb] DB em uso por outra instancia: compartilhando o writer via broker local"
+    );
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        let mut buf = [0u8; 8192];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if owner_writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = owner_writer.flush();
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = owner_writer.shutdown(std::net::Shutdown::Write);
+    });
+    let mut out = io::stdout().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        out.write_all(line.as_bytes())?;
+        out.flush()?;
+    }
 }
 
 fn send(msg: &Value) {
@@ -647,8 +926,20 @@ fn send(msg: &Value) {
     } else {
         msg
     };
+    let line = serde_json::to_string(msg).unwrap();
+    if let Some(peer) = CURRENT_PEER.with(|c| c.get()) {
+        // Resposta de uma linha vinda do broker: volta SO para o peer que a
+        // pediu. Se o peer ja caiu, descarta — nunca cai no stdout do dono.
+        if let Ok(mut map) = broker_peers().lock() {
+            if let Some(stream) = map.get_mut(&peer) {
+                let _ = writeln!(stream, "{line}");
+                let _ = stream.flush();
+            }
+        }
+        return;
+    }
     let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{}", serde_json::to_string(msg).unwrap());
+    let _ = writeln!(out, "{line}");
     let _ = out.flush();
 }
 
@@ -965,7 +1256,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.8.4";
+const MCP_CONTRACT_VERSION: &str = "1.8.5";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -2154,7 +2445,7 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "scopes_to_probe_dims": scopes_to_probe_dims,
         "unseen_scopes": tensions.get("unseen_scopes").cloned().unwrap_or(json!([])),
         "unseen_scope_dims": tensions.get("unseen_scope_dims").cloned().unwrap_or(json!([])),
-        "single_writer": "Um processo mcp_server por ficheiro NEURAL_SGDB_DB. Desde 1.7.1 o storage cria <db>.lock com o lock de ARQUIVO do SO (LockFileEx/flock): o segundo open recebe AlreadyLocked sem tocar no log, o Drop liberta e o SO libera o lock quando o dono morre (sem PID reciclado, sem lock orfao). Partilha de ficheiro = memorias comuns, nao sync CRDT.",
+        "single_writer": "Um WRITER por ficheiro NEURAL_SGDB_DB: o storage cria <db>.lock com o lock de ARQUIVO do SO (LockFileEx/flock), o Drop liberta e o SO libera o lock quando o dono morre. Varias instancias mcp_server no MESMO DB compartilham o writer automaticamente: a primeira abre o DB e publica <db>.broker (TCP loopback 127.0.0.1 + token); as seguintes viram proxy do mesmo processo (memorias comuns, sem sync CRDT). Se o endpoint do dono nao responder, a instancia seguinte recusa com AlreadyLocked (fail-closed).",
         "telepathy_when": "Dois ou mais Sgdb com DBs/nos distintos → cargo run --release --example p2p_telepathy --features p2p",
         "embedder_host": "Semantic/hybrid: embedding= nas tools, NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), http (+ NEURAL_SGDB_EMBEDDER_URL=http://host:port, POST /embed), ou crates/nsgdb-embed (ADR-0008 — nunca no core)"
     });
@@ -2450,15 +2741,12 @@ fn main() {
     let open_storage = || -> Box<dyn neural_sgdb::Storage> {
         if db_path.ends_with(".tk") || db_path.ends_with(".tickv") {
             if tickv_buffered {
-                Box::new(TickvFile::open_buffered(&db_path).expect("open tickv buffered"))
+                Box::new(open_or_share(TickvFile::open_buffered(&db_path), &db_path))
             } else {
-                Box::new(TickvFile::open(&db_path).expect("open tickv"))
+                Box::new(open_or_share(TickvFile::open(&db_path), &db_path))
             }
         } else {
-            Box::new(FileStorage::open(&db_path).unwrap_or_else(|e| {
-                eprintln!("[neural-sgdb] erro ao abrir {db_path}: {e}");
-                std::process::exit(1);
-            }))
+            Box::new(open_or_share(FileStorage::open(&db_path), &db_path))
         }
     };
 
@@ -2549,7 +2837,29 @@ fn main() {
         db.default_scope()
     );
 
-    let stdin = io::stdin();
+    // Entrada unica: stdin (esta instancia) OU conexoes do broker local
+    // (outras instancias MCP no mesmo DB). O loop principal continua
+    // single-threaded: os leitores so enfileiram linhas; todo handler roda
+    // aqui, na ordem FIFO, como se fossem linhas do stdin.
+    let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<Inbound>();
+    {
+        let tx = inbound_tx.clone();
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            loop {
+                let read = read_limited_line(&mut reader).unwrap_or(LineIn::Eof);
+                let eof = matches!(read, LineIn::Eof);
+                if tx.send(Inbound::Stdin(read)).is_err() || eof {
+                    break;
+                }
+            }
+        });
+    }
+    // Publica o broker local: a proxima instancia no mesmo DB vira proxy em
+    // vez de falhar com AlreadyLocked (storage continua com UM writer).
+    let broker = start_broker(&db_path, inbound_tx.clone());
+
     // v1.2.0 (d): contador de writes desde o último persist do snapshot —
     // o gatilho metrics-gated do ADR-0009 §5.
     let mut writes_since_idx_persist: u64 = 0;
@@ -2563,8 +2873,35 @@ fn main() {
     // o cliente recebe erro estruturado e o servidor segue atendendo. O teto
     // de linha NÃO protege profundidade: quem protege é o limite de recursão
     // do `serde_json` (128), coberto pelo teste de depth-limit.
-    let mut reader = BufReader::new(stdin.lock());
-    'linhas: while let Ok(read) = read_limited_line(&mut reader) {
+    let mut stdin_closed = false;
+    'linhas: loop {
+        let (peer, read) = match inbound_rx.recv() {
+            Ok(Inbound::Stdin(read)) => (None, read),
+            Ok(Inbound::BrokerLine { peer, line }) => (Some(peer), line),
+            Ok(Inbound::PeerClosed) => {
+                if stdin_closed
+                    && ACTIVE_BROKER_PEERS.load(std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    break 'linhas;
+                }
+                continue 'linhas;
+            }
+            Err(_) => break 'linhas,
+        };
+        if let LineIn::Eof = &read {
+            if peer.is_none() {
+                stdin_closed = true;
+                let active = ACTIVE_BROKER_PEERS.load(std::sync::atomic::Ordering::SeqCst);
+                if active == 0 {
+                    break 'linhas;
+                }
+                eprintln!(
+                    "[neural-sgdb] stdin fechado; mantendo o DB para {active} peer(s) compartilhado(s)"
+                );
+            }
+            continue 'linhas;
+        }
+        CURRENT_PEER.with(|c| c.set(peer));
         // `None` = acima do teto: linha drenada (`Oversized`) OU acima do
         // teto por 1 byte com `\n` (`Line` de len MAX+1) — o MESMO erro
         // estruturado nos dois casos.
@@ -5892,6 +6229,10 @@ fn main() {
             }
         }
     }
+    CURRENT_PEER.with(|c| c.set(None));
+    // Remove o endpoint compartilhado antes do persist final: quem chegar
+    // depois abre o DB como dono (nao ha mais peers ativos).
+    drop(broker);
     // EOF no stdin = shutdown LIMPO: com snapshot ligado, persiste o estado
     // final e marca `clean` (o mount só aceita clean; open grava dirty).
     if snapshot_policy != IndexSnapshotPolicy::Off {
@@ -5922,6 +6263,54 @@ mod tests {
         assert!(parse_resource_uri("memory://").is_none());
         assert!(parse_resource_uri("http://L4/x").is_none());
         assert!(parse_resource_uri("memory://L9/x").is_none());
+    }
+
+    #[test]
+    fn broker_publishes_and_accepts_authenticated_peer() {
+        use std::io::{Read as _, Write as _};
+        let db = std::env::temp_dir().join(format!("nsgdb_broker_unit_{}.db", std::process::id()));
+        let db_s = db.to_string_lossy().to_string();
+        let path = broker_path_for(&db_s);
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = std::sync::mpsc::channel::<Inbound>();
+        let guard = start_broker(&db_s, tx).expect("broker");
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let port = info["port"].as_u64().unwrap() as u16;
+        let token = info["token"].as_str().unwrap().to_string();
+        // token errado: fecha sem OK
+        let mut bad = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = bad.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        writeln!(bad, "AUTH nope").unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            bad.read(&mut buf).unwrap_or(0),
+            0,
+            "token errado nao recebe OK"
+        );
+        // token certo: OK + linha entra na fila como BrokerLine
+        let mut ok = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = ok.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        writeln!(ok, "AUTH {token}").unwrap();
+        ok.flush().unwrap();
+        let mut ack = [0u8; 3];
+        ok.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"OK\n");
+        writeln!(ok, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}").unwrap();
+        ok.flush().unwrap();
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("linha do peer")
+        {
+            Inbound::BrokerLine { peer, line } => {
+                assert!(peer > 0);
+                assert!(matches!(line, LineIn::Line(_)));
+            }
+            _ => panic!("esperava BrokerLine"),
+        }
+        drop(ok);
+        drop(guard);
+        assert!(!path.exists(), "guard remove o .broker");
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn storage_key_from_remember(txt: &str) -> String {
 /// Cliente JSON-RPC mínimo: uma linha = uma mensagem; id ecoado verbatim.
 struct Mcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     id: u64,
     startup_ms: u128,
@@ -61,7 +61,7 @@ impl Mcp {
         let stdout = BufReader::new(child.stdout.take().expect("stdout do server"));
         Mcp {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
             id: 0,
             startup_ms: t.elapsed().as_millis(),
@@ -72,8 +72,9 @@ impl Mcp {
     fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let req = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});
-        writeln!(self.stdin, "{req}").expect("write rpc");
-        self.stdin.flush().expect("flush rpc");
+        let stdin = self.stdin.as_mut().expect("stdin do server");
+        writeln!(stdin, "{req}").expect("write rpc");
+        stdin.flush().expect("flush rpc");
         loop {
             let mut line = String::new();
             let n = self.stdout.read_line(&mut line).expect("read rpc");
@@ -111,6 +112,12 @@ impl Mcp {
     fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// Fecha o stdin do servidor (o que o IDE faz ao encerrar a sessao) sem
+    /// matar o processo — usado para provar o ciclo de vida do broker.
+    fn close_stdin(&mut self) {
+        self.stdin.take();
     }
 
     fn startup_ms(&self) -> u128 {
@@ -3134,18 +3141,24 @@ fn main() {
     let pad = "a".repeat(9 * 1024 * 1024);
     let big = json!({"jsonrpc":"2.0","id":9_000_001,"method":"tools/call",
         "params":{"name":"health","arguments":{"pad": pad}}});
-    writeln!(srv4.stdin, "{big}").expect("write linha gigante");
-    srv4.stdin.flush().expect("flush linha gigante");
+    {
+        let s = srv4.stdin.as_mut().expect("stdin do server");
+        writeln!(s, "{big}").expect("write linha gigante");
+        s.flush().expect("flush linha gigante");
+    }
     // um `ping` DEPOIS prova que o servidor drenou a linha e continua lendo.
     srv4.id += 1;
     let ping_id = srv4.id;
-    writeln!(
-        srv4.stdin,
-        "{}",
-        json!({"jsonrpc":"2.0","id":ping_id,"method":"ping"})
-    )
-    .expect("write ping");
-    srv4.stdin.flush().expect("flush ping");
+    {
+        let s = srv4.stdin.as_mut().expect("stdin do server");
+        writeln!(
+            s,
+            "{}",
+            json!({"jsonrpc":"2.0","id":ping_id,"method":"ping"})
+        )
+        .expect("write ping");
+        s.flush().expect("flush ping");
+    }
     let mut oversized_rejected = false;
     loop {
         let mut line = String::new();
@@ -3223,6 +3236,97 @@ fn main() {
     srv4.stop();
     let _ = std::fs::remove_file(&db_lim);
     rep.phase("W2-05 limites (linha/clamp/pagina)", &t);
+
+    // ---------- fase 12: segunda instancia no mesmo DB (broker local) ----------
+    let t = Instant::now();
+    let db_share = format!(
+        "{}/hot_share_test_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+    for ext in ["", ".lock", ".broker"] {
+        let _ = std::fs::remove_file(format!("{db_share}{ext}"));
+    }
+    let mut owner = Mcp::spawn(&bin, &db_share);
+    let r = owner.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"hot-owner","version":"1.0"}}),
+    );
+    rep.check(
+        "SHARE: instancia dona inicializa o DB",
+        r.get("error").is_none() && r["result"]["serverInfo"]["name"] == "neural-sgdb",
+        r.to_string(),
+    );
+    let (_, is_err) = owner.tool(
+        "remember",
+        json!({"text": "broker compartilha escrita alpha", "scope": "share"}),
+    );
+    rep.check("SHARE: dona grava no DB", !is_err, "remember falhou".into());
+    let mut peer = Mcp::spawn(&bin, &db_share);
+    let r = peer.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"hot-peer","version":"1.0"}}),
+    );
+    rep.check(
+        "SHARE: 2a instancia no mesmo DB inicia via broker (sem AlreadyLocked)",
+        r.get("error").is_none() && r["result"]["serverInfo"]["name"] == "neural-sgdb",
+        r.to_string(),
+    );
+    let (txt, is_err) = peer.tool(
+        "recall",
+        json!({"query": "broker compartilha escrita alpha", "k": 3, "mode": "lexical", "scope": "share"}),
+    );
+    rep.check(
+        "SHARE: recall do peer ve a escrita da dona (mesmo writer)",
+        !is_err && txt.contains("broker compartilha escrita alpha"),
+        txt.clone(),
+    );
+    let (_, is_err) = peer.tool(
+        "remember",
+        json!({"text": "broker compartilha escrita beta", "scope": "share"}),
+    );
+    let owner_sees = owner.tool(
+        "recall",
+        json!({"query": "broker compartilha escrita beta", "k": 3, "mode": "lexical", "scope": "share"}),
+    );
+    rep.check(
+        "SHARE: escrita do peer aparece na dona",
+        !is_err && owner_sees.0.contains("broker compartilha escrita beta"),
+        format!("peer_err={is_err} owner={}", owner_sees.0),
+    );
+    // Dono fecha o stdin (aba/agente que o iniciou encerrou); o peer segue.
+    owner.close_stdin();
+    let (txt, is_err) = peer.tool(
+        "recall",
+        json!({"query": "broker compartilha escrita alpha", "k": 3, "mode": "lexical", "scope": "share"}),
+    );
+    rep.check(
+        "SHARE: dono fecha stdin e o peer continua atendido",
+        !is_err && txt.contains("broker compartilha escrita alpha"),
+        txt.clone(),
+    );
+    peer.stop();
+    // Sem stdin e sem peers, o dono encerra sozinho (shutdown limpo).
+    let mut exited = false;
+    for _ in 0..60 {
+        if let Ok(Some(_)) = owner.child.try_wait() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !exited {
+        owner.stop();
+    }
+    rep.check(
+        "SHARE: dono encerra apos o ultimo peer sair",
+        exited,
+        "dono ainda vivo apos 3s".into(),
+    );
+    for ext in ["", ".lock", ".broker"] {
+        let _ = std::fs::remove_file(format!("{db_share}{ext}"));
+    }
+    rep.phase("compartilhamento entre instancias (broker)", &t);
 
     let _ = std::fs::remove_file(&db);
     std::process::exit(rep.finish());

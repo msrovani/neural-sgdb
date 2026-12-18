@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-12-18, v1.8.4 - recheck de usabilidade do agente IDE (`decide` explica o shape no erro, `recall` 0 hits traz `hint`+`scopes_with_memory`, `memory://{layer}/{key}` documentado, L4/L5 companion, hot test 251/0); mantem a auditoria D-3/D-5 e o MCP moderno (`ttlMs`/`cacheScope`) da linha anterior (30 itens aprovados: contratos MCP
+> **Current snapshot (2026-12-18, v1.8.5 - compartilhamento entre instancias MCP no mesmo DB (broker local: `<db>.broker` loopback+token; dono fica vivo com peers; fail-closed); inclui o recheck de usabilidade do agente IDE (`decide` shape, `recall` 0 hits com `hint`+`scopes_with_memory`, `memory://{layer}/{key}`, L4/L5 companion), hot test 258/0; mantem a auditoria D-3/D-5 e o MCP moderno (`ttlMs`/`cacheScope`) da linha anterior (30 itens aprovados: contratos MCP
 > aditivos (`decide question=`, `recall hits[]` sempre, hints de zero-hit, era
 > nomeado, `--version`), gates novos (ci-yml, live-numbers, tokenizer,
 > audit-divergence), lexical sem clone por posting, snapshot AUTO; mantem a
@@ -37,7 +37,7 @@
 | no_std tests | `cargo test --no-default-features --lib` | **450** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
-| Hot test (MCP) | `cargo run --release --example mcp_client` | **251/0 exit 0** |
+| Hot test (MCP) | `cargo run --release --example mcp_client` | **258/0 exit 0** |
 | AI-user sim | `cargo run --release --example agent_sim` | loop real, scope isolado |
 | Machine protocol | `cargo run --release --example two_ai_protocol` | **16/16 exit 0** |
 | Agent protocol | `cargo run --release --example agent_protocol` | **25/25 exit 0** |
@@ -196,7 +196,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.8.4**.
+MCP contract corrente = **1.8.5**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -249,7 +249,8 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.8.4) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **251/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| Compartilhamento entre instancias MCP (2026-12-18) | `examples/mcp_server.rs` (`<db>.broker` loopback+token; proxy stdio) | broker local; dono fica vivo com peers; fail-closed | hot test fase SHARE (+7) | `docs/MCP.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.8.5) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **258/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |

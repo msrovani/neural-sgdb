@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.8.4 (agentic MCP contract 1.8.4):** Vocabulário ÚNICO
+**Shipped crate is 1.8.5 (agentic MCP contract 1.8.5):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **251/0**. Lib tests **538 / 554 / 450** (+ **21** de integração
+`nsgdb://session`. Hot test **258/0**. Lib tests **538 / 554 / 450** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,36 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Release 1.8.5 — compartilhamento entre instancias MCP no mesmo DB (broker local, 2026-12-18)
+
+Dores recorrentes: a IDE sobe um `mcp_server` por agente/sessao e o 2o
+processo no mesmo `memory.db` morria no boot com `already locked` (lock
+exclusivo `<db>.lock`). O lock do storage continua sendo UM writer, mas agora o
+dono publica um broker local e as outras instancias sao clientes dele:
+
+- **Publicacao**: `start_broker` em `examples/mcp_server.rs` abre
+  `TcpListener` em `127.0.0.1:0`, gera token (tempo+pid+stack) e grava
+  `<db>.broker` atomico (tmp+rename; no Windows remove o stale antes). O guard
+  remove o arquivo no shutdown normal. `.broker` entrou no `.gitignore`.
+- **Proxy transparente**: `open_or_share` intercepta `SgdbError::AlreadyLocked`
+  (FileStorage e TickvFile) e chama `run_as_broker_proxy`; o processo le
+  `AUTH <token>`/`OK` (handshake de 2 vias — evita portas recicladas), bombardeia
+  stdin->socket em chunks de 8 KB (`io` bound, sem bufferizar linha inteira) e
+  repassa linhas da socket->stdout. Retry curto (2s) para dono reiniciando;
+  falha final = `AlreadyLocked` fail-closed com mensagem acionavel.
+- **Loop principal**: stdin e peers entram pelo MESMO canal `mpsc<Inbound>`
+  (single-threaded, FIFO). `send` usa `CURRENT_PEER` (thread-local) e roteia a
+  resposta ao peer que pediu; peer morto descarta (nunca vaza no stdout do
+  dono). Limite de linha (`read_limited_line`) vale nos dois caminhos.
+- **Ciclo de vida**: stdin do dono fechado com peers ativos NAO derruba o DB
+  (o dono continua ate o ultimo peer sair); sem peers e sem stdin, encerra
+  limpo (snapshot final + remove `.broker`).
+- **Hot test**: fase "compartilhamento entre instancias (broker)" (+7
+  assercoes: 258/0): dona inicializa/grava; 2a instancia inicializa via broker;
+  peer ve escrita da dona; dona ve escrita do peer; dono fecha stdin e peer
+  segue; dono encerra apos ultimo peer. Teste unitario do broker (token
+  errado/certo, guard remove `.broker`): servidor 27/27.
 
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 
@@ -1359,7 +1389,7 @@ let facts = db.scan_prefix("md/L3/")?;                 // ART prefix scan
 ```bash
 cargo run --release --example bench        # benchmarks (ART/BQ/recall vs FP32)
 cargo run --release --example mcp_server   # MCP server for AI agents
-cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (251/0)
+cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (258/0)
 cargo run --release --example agent_protocol  # DECISION PROTOCOL (itens 2–6 + P1–P6): como o agente USA o DB
 cargo run --release --example two_ai_protocol # PROTOCOLO MÁQUINA→MÁQUINA (v1.1.6 itens 1–5): IA-A grava datum declarado, IA-B lê tipado
 cargo run --release --example memory_arena_eval # MEMORY-ARENA EVAL (P7): utilidade da memória em tarefas interdependentes

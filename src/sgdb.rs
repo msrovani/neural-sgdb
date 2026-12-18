@@ -14693,6 +14693,9 @@ mod tests {
     #[test]
     fn open_metrics_measure_a_real_rebuild() {
         let mut db = Sgdb::open(InMemory::new()).unwrap();
+        // O open de um DB vazio pode medir 0 ou 1 ms sob carga: a invariante
+        // real e' que ESCRITAS nao reindexam nem tocam a metrica do open.
+        let open_ms_apos_open = db.health().open_rebuild_ms_last;
         for i in 0..800 {
             db.remember_text_with(
                 &format!("oc/{i:04}"),
@@ -14703,8 +14706,8 @@ mod tests {
         }
         assert_eq!(
             db.health().open_rebuild_ms_last,
-            0,
-            "nada foi reindexado ainda"
+            open_ms_apos_open,
+            "escritas nao reindexam (metrica do open inalterada)"
         );
         db.rebuild_indices().unwrap();
         let h = db.health();

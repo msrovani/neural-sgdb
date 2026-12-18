@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.8.4)
+## Contrato atual (v1.8.5)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.8.4` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.8.5` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -27,7 +27,7 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Ativação por caminho (v1.5.0, ADR-0020) | `curate op=set_trigger` (`pattern`, `namespaces`)/`forget_trigger`/`triggers` (`path` opcional) + `recall(path=)`: o host diz em que arquivo está, o core devolve/ativa os namespaces (as MESMAS strings de entity do `remember`). Sem regra que case = **vazio** (nunca o pool global). **v1.5.6:** honra `scope=` e `scope_user/agent/app/run` (antes descartava o filtro e memória escopada ficava invisível) |
 | Cold-start em 1 chamada (v1.5.6) | `recall(all_scopes=true, query=...)`: percorre `scopes_to_probe` + `scopes_to_probe_dims` com retrieval LEXICAL e devolve cada hit com o `scope` de origem (`hit_count`, `total_before_cap`, `scopes_scanned`, `scopes_with_hits`, `errors`). Exclusivo com `path=`/`entities=`/`embedding=`/`mode` vetorial; null-scoping intacto |
 | DB default | `NEURAL_SGDB_DB=.nsgdb/memory.db` (relativo ao cwd do processo) |
-| Um writer por DB | O `memory.db` tem lock exclusivo (`<db>.lock`, lock de arquivo do SO): DUAS instancias do server no mesmo DB = `already locked`. Para N projetos abertos, use um DB por projeto (ou `pool: true` no cliente quando o protocolo MCP suportar conexao compartilhada). |
+| Um writer por DB | O `memory.db` tem lock exclusivo (`<db>.lock`, lock de arquivo do SO), mas **varias instancias `mcp_server` no mesmo DB compartilham o writer automaticamente**: a primeira abre o DB e publica um broker local (`<db>.broker`, TCP loopback `127.0.0.1` + token); as seguintes viram proxy do mesmo processo (mesmo DB/memoria, um so escritor). O dono fica vivo enquanto houver peers. Se o endpoint do dono nao responder, a instancia seguinte recusa com `already locked` (fail-closed). Para N projetos abertos, prefira um DB por projeto. |
 | Versao do binario | `mcp_server --version` imprime versao+contrato e sai SEM abrir DB (descobre binario velho sem handshake). `scripts/rebuild-mcp.sh` mata o server, rebuilda e reinstala todos os caminhos. |
 | Default scope | Preferir **por workspace** (`.cursor/mcp.json`). Global `~\.cursor\mcp.json` **não** deve forçar `DEFAULT_SCOPE` de outro repo no mesmo DB. |
 
@@ -55,7 +55,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.8.4`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.8.5`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -136,7 +136,7 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 |-------|-----|
 | `scopes_to_probe` | Scopes a recallar no início (inclui `unseen` do default) |
 | `steps` | Ritual gather → act |
-| `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` (imposto no storage: `<db>.lock` via LockFileEx/flock — `src/storage.rs`, `SgdbError::AlreadyLocked`) |
+| `single_writer` | 1 WRITER por ficheiro `NEURAL_SGDB_DB` (storage: `<db>.lock` via LockFileEx/flock — `src/storage.rs`, `SgdbError::AlreadyLocked`); varias instancias MCP no mesmo DB se conectam ao broker local do dono (`<db>.broker`) e compartilham o writer |
 | `telepathy_when` | Quando usar `p2p` (DBs/nós distintos) |
 | `embedder_host` | Caminho semântico fora do core (ADR-0008) |
 
@@ -160,11 +160,17 @@ leitura parcial use `health(view=...)` ou `curate(op=...)` direto; o
 
 1. Dois chats no **mesmo** DB partilhado = memórias comuns via storage — use
    `scope=agent/<id>` para isolar identidade sem rede.
-2. Dois writers no mesmo ficheiro = **impossível por contrato** desde a 1.7.1
-   (AUD-W2-04): `FileStorage::open`/`TickvFile::open` criam `<db>.lock` com
-   `create_new` + PID; o segundo recebe `SgdbError::AlreadyLocked` antes de
-   tocar no append-log (o `Drop` liberta; lock de PID morto é reclamado). Use
-   um servidor MCP por path de DB.
+2. Um writer por ficheiro = **invariante** desde a 1.7.1 (AUD-W2-04):
+   `FileStorage::open`/`TickvFile::open` criam `<db>.lock` com o lock de
+   arquivo do SO (`LockFileEx`/`flock`); o segundo open direto recebe
+   `SgdbError::AlreadyLocked` antes de tocar no append-log (o `Drop` liberta; o
+   SO libera o lock quando o dono morre). Várias instâncias `mcp_server` no
+   MESMO DB **não falham mais**: a primeira publica `<db>.broker` (TCP loopback
+   + token) e as seguintes viram proxy desse writer único. O dono fica vivo
+   enquanto houver peers; fechar o stdin do dono não derruba os peers; quando o
+   último peer sai, o dono encerra limpo. Se o broker não responder (dono morto/
+   binário antigo), a instância seguinte recusa com `already locked` (fail-closed).
+3. Telepatia CRDT (já implementada e **verificada**):
 3. Telepatia CRDT (já implementada e **verificada**):  
    `cargo run --release --example p2p_telepathy --features p2p`  
    `cargo run --release --example telepathy_two_db --features p2p` (2 ficheiros + reopen)  
