@@ -1,7 +1,7 @@
 {
   "generated_by": "scripts/gate-all.sh",
-  "crate": "1.8.3",
-  "mcp_contract": "1.8.3",
+  "crate": "1.8.4",
+  "mcp_contract": "1.8.4",
   "checks": {
     "lib": { "command": "cargo test --lib", "total": 538, "failed": 0 },
     "p2p": { "command": "cargo test --features p2p --lib", "total": 554, "failed": 0 },
@@ -10,7 +10,7 @@
     "adversarial": { "command": "cargo test --test adversarial", "total": 14, "failed": 0 },
     "release": { "command": "cargo test --release --lib", "total": 538, "failed": 0 },
     "storage_fuzz": { "command": "cargo test --test storage_fuzz", "total": 2, "failed": 0 },
-    "hot_test": { "command": "cargo run --example mcp_client", "total": 245, "failed": 0 },
+    "hot_test": { "command": "cargo run --example mcp_client", "total": 251, "failed": 0 },
     "bare_metal": { "command": "cargo check --no-default-features --target x86_64-unknown-none", "result": "clean" },
     "host_wasm32": { "command": "cargo check --manifest-path crates/nsgdb-wasm/Cargo.toml --features wasm --target wasm32-unknown-unknown", "result": "clean" },
     "clippy": { "command": "cargo clippy --all-targets --all-features -- -D warnings", "result": "clean" },

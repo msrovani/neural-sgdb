@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-12-05, v1.8.3 - 30 itens aprovados: contratos MCP
+> **Current snapshot (2026-12-18, v1.8.4 - recheck de usabilidade do agente IDE (`decide` explica o shape no erro, `recall` 0 hits traz `hint`+`scopes_with_memory`, `memory://{layer}/{key}` documentado, L4/L5 companion, hot test 251/0); mantem a auditoria D-3/D-5 e o MCP moderno (`ttlMs`/`cacheScope`) da linha anterior (30 itens aprovados: contratos MCP
 > aditivos (`decide question=`, `recall hits[]` sempre, hints de zero-hit, era
 > nomeado, `--version`), gates novos (ci-yml, live-numbers, tokenizer,
 > audit-divergence), lexical sem clone por posting, snapshot AUTO; mantem a
@@ -37,14 +37,14 @@
 | no_std tests | `cargo test --no-default-features --lib` | **450** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
-| Hot test (MCP) | `cargo run --release --example mcp_client` | **236/0 exit 0** |
+| Hot test (MCP) | `cargo run --release --example mcp_client` | **251/0 exit 0** |
 | AI-user sim | `cargo run --release --example agent_sim` | loop real, scope isolado |
 | Machine protocol | `cargo run --release --example two_ai_protocol` | **16/16 exit 0** |
 | Agent protocol | `cargo run --release --example agent_protocol` | **25/25 exit 0** |
 | Claw sandbox | `scripts/claw-sandbox.ps1` (host-side, MCP) | **25/25 exit 0** |
 | Clippy / doc gates | `-D warnings` | green |
 | Benchmark público (v1.5.7) | IMPLEMENTED | `examples/longmemeval.rs` + `scripts/bench-longmemeval.sh`: LongMemEval-S, 500 perguntas, hit@5 **0.956** component / **0.950** pipeline (lexical), sha256 pinado |
-| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/hot/bare-metal/clippy/surface/docs/**ci-yml**/**live-numbers** = **12** gates) |
+| Gate total numa passada | `bash scripts/gate-all.sh check` | matriz em `docs/generated/gate-matrix.json` (lib/p2p/no_std/multi_agent/**adversarial**/release/**storage_fuzz**/hot/bare-metal/**host_wasm32**/clippy/surface/docs/**ci-yml**/**live-numbers** = **15** gates) |
 | Formatação | `cargo fmt --all -- --check` | gate no CI e no `release-gate.sh` (árvore formatada no commit isolado da pós-pull) |
 | Campanha adversarial | `cargo test --test adversarial` | **14** testes (13 default + 1 `p2p`); entra na matriz desde pós-pull |
 
@@ -69,8 +69,8 @@
 | `payload_type` por camada (v1.1.25) | IMPLEMENTED | `ctype::payload_content_type`/`key_carries_embedding`; `Embedding(dim)` só p/ L4/L5 (antes, prosa com `len % 4 == 0` saía como `Embedding(len/4)`); teste c/ mutação provada |
 | Hybrid RRF + rerank seam (v1.1.14) | IMPLEMENTED | `recall_hybrid_rrf`, `Reranker`, `recall_reranked` |
 | Local embedder crate (v1.1.14) | IMPLEMENTED | `nsgdb-embed` 384d, `LOCAL_MODEL_ID` |
-| Onda 3 do AUDIT-1.8.3 (2026-12-05) | IMPLEMENTED | A-11 teto de recovery (`n/16+1024`; 1 MiB forjado 86,4→30,3 ms); A-17 `BqFlatIndex::from_parts` validado + getters; A-18 cota de linha como saldo; A-19 `k=0` tipado + fallback hamming normalizado; A-20/D-2 `rabitq` vira feature (279 linhas fora do default) + docs vencidos em `docs/archive/`; D-1 `SnapshotStorage` = `InMemory` (~90→56 linhas); D-4 teste de streaming do rebuild; D-6 `corpus_add(sign)`. **D-3/D-5 implementados (2026-12-06):** TickvFile map→offsets on-demand (`read_value_at`); LexicalIndex term interning + postings por term_id. **Adiados:** D-7, D-8 |
-| Features host: gate vs remoção (AUDIT-1.8.3 A-15/A-20, 2026-12-05) | DECIDED | `nsgdb-wasm --features wasm` **entrou no gate** (`host_wasm32`, `wasm32-unknown-unknown`, 10,5s); `nsgdb-embed --features candle` **removida** (compilava em 1m40 mas `try_candle_embed` devolvia `Err` sempre — nenhuma API de candle chamada); matriz 14 → 15 |
+| Onda 3 da auditoria (2026-12-05) | IMPLEMENTED | A-11 teto de recovery (`n/16+1024`; 1 MiB forjado 86,4→30,3 ms); A-17 `BqFlatIndex::from_parts` validado + getters; A-18 cota de linha como saldo; A-19 `k=0` tipado + fallback hamming normalizado; A-20/D-2 `rabitq` vira feature (279 linhas fora do default) + docs vencidos em `docs/archive/`; D-1 `SnapshotStorage` = `InMemory` (~90→56 linhas); D-4 teste de streaming do rebuild; D-6 `corpus_add(sign)`. **D-3/D-5 implementados (2026-12-06):** TickvFile map→offsets on-demand (`read_value_at`); LexicalIndex term interning + postings por term_id. **Adiados:** D-7, D-8 |
+| Features host: gate vs remoção (A-15/A-20, 2026-12-05) | DECIDED | `nsgdb-wasm --features wasm` **entrou no gate** (`host_wasm32`, `wasm32-unknown-unknown`, 10,5s); `nsgdb-embed --features candle` **removida** (compilava em 1m40 mas `try_candle_embed` devolvia `Err` sempre — nenhuma API de candle chamada); matriz 14 → 15 |
 | TTL per-key + GC (v1.1.15) | IMPLEMENTED | `sys/ttl/`, `expire_ttl`, `GcConfig/collect_garbage` |
 | Temporal event timeline (v1.1.15) | IMPLEMENTED | `sys/event/`, `set_event/close_event/recall_timeline` |
 | ANN IVF-Flat + HNSW-lite (v1.1.15) | IMPLEMENTED | `src/ann.rs`, `recall_ann_ivf`, no_std zero-dep |
@@ -196,7 +196,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.8.3**.
+MCP contract corrente = **1.8.4**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -249,7 +249,7 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Conflitos | `curate(op=conflicts/audit_resolve)` | `ConflictRecord` (CFL1), `resolve_conflict`, `RejectedByAuthority` | partition/conflict/authority tests | Doc 04 §5 | IMPLEMENTED |
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.8.3) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **236/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.8.4) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **251/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |

@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.8.3)
+## Contrato atual (v1.8.4)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.8.3` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.8.4` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
@@ -22,7 +22,7 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Embedder host | unset = none; `NEURAL_SGDB_EMBEDDER=demo` = trigrama explícito (**não** semântico) |
 | Write sem vetor | `remember(text=)` → **L3** (`remember_text_with`); L4 só com `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
 | Observabilidade | `health(view=era)` = era_report; `health(view=tensions)` = conflitos / superseded / scopes invisíveis; `health(view=staleness)` = TTL/Decay/contradicts/aging (read-only) |
-| Resources | `nsgdb://doctrine`, **`nsgdb://session`** (cold-start JSON) |
+| Resources | `nsgdb://doctrine`, **`nsgdb://session`** (cold-start JSON), `nsgdb://contract`, `memory://{layer}/{key}` (leitura direta; ver "Resources e URIs") |
 | Harness (ADR-0010) | `curate(op=commit_run|deprecate_run)` + entities `mom/anti-pattern` |
 | Ativação por caminho (v1.5.0, ADR-0020) | `curate op=set_trigger` (`pattern`, `namespaces`)/`forget_trigger`/`triggers` (`path` opcional) + `recall(path=)`: o host diz em que arquivo está, o core devolve/ativa os namespaces (as MESMAS strings de entity do `remember`). Sem regra que case = **vazio** (nunca o pool global). **v1.5.6:** honra `scope=` e `scope_user/agent/app/run` (antes descartava o filtro e memória escopada ficava invisível) |
 | Cold-start em 1 chamada (v1.5.6) | `recall(all_scopes=true, query=...)`: percorre `scopes_to_probe` + `scopes_to_probe_dims` com retrieval LEXICAL e devolve cada hit com o `scope` de origem (`hit_count`, `total_before_cap`, `scopes_scanned`, `scopes_with_hits`, `errors`). Exclusivo com `path=`/`entities=`/`embedding=`/`mode` vetorial; null-scoping intacto |
@@ -55,7 +55,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.8.3`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.8.4`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 
@@ -139,6 +139,22 @@ O resource **`nsgdb://session`** inclui `cold_start`:
 | `single_writer` | 1 processo MCP por ficheiro `NEURAL_SGDB_DB` (imposto no storage: `<db>.lock` via LockFileEx/flock — `src/storage.rs`, `SgdbError::AlreadyLocked`) |
 | `telepathy_when` | Quando usar `p2p` (DBs/nós distintos) |
 | `embedder_host` | Caminho semântico fora do core (ADR-0008) |
+
+**Resources e URIs.** `resources/list` é paginado (`pageSize`/`cursor`) e
+lista três recursos fixos (`nsgdb://doctrine`, `nsgdb://session`,
+`nsgdb://contract`) mais as memórias como `memory://{layer}/{key}`. `{layer}` é
+`L1`…`L5`/`L7`; `{key}` é a chave canônica SEM o prefixo `md/{layer}/` — ex.:
+a memória `md/L3/mcp/1797...` vira `memory://L3/mcp/1797...`. Faça o
+`resources/read` com o `uri` exatamente como veio de `resources/list`.
+`memory://md/L3/...` é URI inválido (-32602); chave inexistente devolve -32002
+("recurso nao encontrado"). Para L4/L5 (payload vetorial), o read devolve o
+texto do companion `/L2/` quando existe. Para BUSCAR memória, use `recall`;
+`memory://` é leitura por chave exata.
+
+**Tamanho do `nsgdb://session`.** O JSON combina `cold_start`, `health` e
+`tensions` (~10 KB num DB pequeno; cresce com escopos e tensões). Para uma
+leitura parcial use `health(view=...)` ou `curate(op=...)` direto; o
+`cold_start` (com `next_actions`) é a parte para começar.
 
 **Disciplina:**
 

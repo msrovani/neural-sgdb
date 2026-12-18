@@ -8,6 +8,24 @@ All notable changes to this project. Format based on
 
 Nada em arvore.
 
+## [1.8.4] - 2026-12-18 (recheck de usabilidade do agente IDE)
+
+### Corrigido (DX do agente IDE — recheck dos achados de usabilidade)
+
+- **`decide`**: shape "natural" `{questions:[{q, options}]}` agora explica o
+  contrato no erro por item (`ask ausente` + exemplo `{"ask":...,"query":...}` +
+  atalho `{"question":"..."}`); `ask` desconhecida tambem cita o shape. Schema
+  anuncia `scope`, `a_key`, `b_key`, `required_keys` e as descricoes por ask
+  (antes so o handler os aceitava). Doutrina cita o shape minimo.
+- **`recall` 0 hits**: o `structuredContent` passa a carregar `hint` e
+  `scopes_with_memory` (`[{scope,count}]`, mesma forma em `recall`,
+  `recall_entities` e `recall(path=)`), sem depender de ler a prosa.
+- **`memory://`**: documentado o padrao exato `memory://{layer}/{key}` (key
+  canonica sem `md/{layer}/`) em `docs/MCP.md`; `resources/read` de L4/L5
+  devolve o texto do companion /L2/ em vez do vetor binario.
+- **Hot test**: +6 assercoes (instructions UTF-8 limpo, shape do decide,
+  hint/escopos no structuredContent, memory://L3 e L4).
+
 ## [1.8.3] - 2026-12-05 (resultados de lista no MCP moderno)
 
 ### Corrigido

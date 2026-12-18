@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.8.3 (agentic MCP contract 1.8.3):** Vocabulário ÚNICO
+**Shipped crate is 1.8.4 (agentic MCP contract 1.8.4):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -22,7 +22,7 @@ Default retrieval: **lexical** without a vector; **hybrid** (RRF) with a real
 host embedder; **semantic** with a caller `embedding`. Unset `NEURAL_SGDB_EMBEDDER` = none;
 `=demo` only if requested (não setar no `mcp.json` global). `remember(text=)`
 without a vector → L3 (`remember_text_with`). Resources: `nsgdb://doctrine` +
-`nsgdb://session`. Hot test **245/0**. Lib tests **538 / 554 / 450** (+ **21** de integração
+`nsgdb://session`. Hot test **251/0**. Lib tests **538 / 554 / 450** (+ **21** de integração
 multi-agente em `tests/multi_agent.rs`, isolamento/estado — roda no gate no_std)
 (default / p2p / no_std). Bump `MCP_CONTRACT_VERSION` ⇒ pin `mcp_client`
 `serverInfo.version` no mesmo commit (senão hot test falha). **v1.1.17:**
@@ -58,6 +58,42 @@ policy. `MIGRATIONS.md` §MCP contract (1.2.1→1.3.0).
 [`docs/agent-self-program.md`](docs/agent-self-program.md) +
 [`docs/doctrine.md`](docs/doctrine.md); cold-start toda sessão; skill
 `.cursor/skills/nsgdb-full-usage/`.
+
+## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
+
+Recheck das 6 fricções de DX reportadas pela sessão anterior (perspectiva
+IDE/agente). Local estava 10 commits atrás: `git pull --ff-only` alinhou em
+`e51cdab` (1.8.3) antes de qualquer correção. O que permanecia foi corrigido:
+
+- **`decide` com shape natural**: `{questions:[{q, options}]}` recebia só
+  "ask ausente". O erro por item agora distingue `ask ausente` (mostra o shape
+  `{"ask":...,"query":...}` e o atalho `{"question":"..."}`, avisa que
+  `q`/`options` não é o contrato) de `ask desconhecida` (cita o shape e o
+  atalho); `questions` vazio traz exemplo. O schema anuncia o que o handler
+  aceita: `scope`, `a_key`, `b_key`, `required_keys` e descrição por ask.
+- **`recall` 0 hits legível para máquina**: `structuredContent` ganhou `hint`
+  e `scopes_with_memory` (`[{scope,count}]`) em `recall` normal, `recall(path=)`
+  e `recall_entities` (helper único `scope_memory_counts`, dedupe por label,
+  legacy + dims_only). Antes o hint só existia na prosa.
+- **`memory://` sem contrato**: documentado o padrão `memory://{layer}/{key}`
+  (key canônica SEM `md/{layer}/`; `memory://md/...` → `-32602`, chave ausente
+  → `-32002`); `resources/read` de L4/L5 devolve o texto do companion `/L2/`
+  (o payload é vetor binário — não é prosa). Seção "Resources e URIs" em
+  `docs/MCP.md`.
+- **Encoding**: o mojibake de `instructions` não se reproduziu no servidor —
+  era decodificação cp1252 do probe (`docs/doctrine.md` é UTF-8 limpo). Hot
+  test ganhou guard de UTF-8 (`Ã¢/Ã£/Ã©/Ã§`).
+- **Características documentadas, não bugs**: `nsgdb://session` (~9,6 KB) e
+  embedder ausente (= lexical) estão em `docs/MCP.md`.
+- **Gate**: hot test **251/0** (+6 asserções), servidor 26/26, clippy equivalente
+  limpo (`-A clippy::while_let_loop` pré-existente em `mcp_server.rs:2567`),
+  `live-numbers` + `docs-version-gate` verdes, superfície `--print-surface` ==
+  `docs/generated/mcp-surface.md`.
+- **Lock do `.exe` no Windows**: com o servidor MCP ativo, o `.exe` release fica
+  travado e `cargo build --release`/`gen-mcp-surface.sh check` falham com
+  "Acesso negado (os error 5)". Para medir sem matar o servidor do usuário,
+  builde num `CARGO_TARGET_DIR` alternativo; ativação do binário novo exige
+  `bash scripts/rebuild-mcp.sh` ou reiniciar a IDE.
 
 ## Pós-pull 1.7.6 — higiene de gate (2026-11-30)
 
@@ -1323,7 +1359,7 @@ let facts = db.scan_prefix("md/L3/")?;                 // ART prefix scan
 ```bash
 cargo run --release --example bench        # benchmarks (ART/BQ/recall vs FP32)
 cargo run --release --example mcp_server   # MCP server for AI agents
-cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (236/0)
+cargo run --release --example mcp_client   # HOT TEST: drives mcp_server like an IDE (251/0)
 cargo run --release --example agent_protocol  # DECISION PROTOCOL (itens 2–6 + P1–P6): como o agente USA o DB
 cargo run --release --example two_ai_protocol # PROTOCOLO MÁQUINA→MÁQUINA (v1.1.6 itens 1–5): IA-A grava datum declarado, IA-B lê tipado
 cargo run --release --example memory_arena_eval # MEMORY-ARENA EVAL (P7): utilidade da memória em tarefas interdependentes

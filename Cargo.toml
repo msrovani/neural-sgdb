@@ -1,6 +1,6 @@
 [package]
 name = "neural-sgdb"
-version = "1.8.3"
+version = "1.8.4"
 edition = "2021"
 # AUDIT-1.8.3 A-15: `File::try_lock`/`TryLockError` (DbLock) estabilizaram em
 # 1.89.0 — sem o piso, toolchains antigas falham com erro confuso em vez de

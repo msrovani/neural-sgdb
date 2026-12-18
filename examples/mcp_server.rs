@@ -965,7 +965,7 @@ fn error_code_label(c: neural_sgdb::ErrorCode) -> &'static str {
 
 /// Número de tools em `tools/list` (aliases antigos ainda funcionam em tools/call).
 const EXPECTED_MCP_TOOL_COUNT: usize = 5;
-const MCP_CONTRACT_VERSION: &str = "1.8.3";
+const MCP_CONTRACT_VERSION: &str = "1.8.4";
 /// AUD-W2-05: teto de linha do stream JSON-RPC (8 MiB).
 ///
 /// `lines()` aloca a linha INTEIRA antes de qualquer validação — uma linha de
@@ -1395,17 +1395,22 @@ fn mcp_listed_tools() -> Value {
            "namespaces":{"type":"array","items":{"type":"string"},"description":"v1.5.0 (op=set_trigger): entities ativadas quando o padrao casa (as MESMAS strings usadas no remember/entities=)"}
          },"required":["op"]}},
         {"name":"decide",
-         "description":"System-One control (ADR-0017): N perguntas com espacos de resposta FECHADOS -> respostas tipadas num round trip (Jev-Mem J(S,Q)). ask=evidence_sufficient (adaptive stop do ADR-0012 como resposta), temporal_relation (before/after/same_time por timestamp), valid_at (janela bi-temporal), candidate_relevance (sinais DECOMPOSTOS: sim_vec, lex_overlap, shared_entities, recency, rrf). Deterministico — o core responde, nunca gera texto.",
+         "description":"System-One control (ADR-0017): N perguntas com espacos de resposta FECHADOS -> respostas tipadas num round trip (Jev-Mem J(S,Q)). ask=evidence_sufficient (adaptive stop do ADR-0012 como resposta), temporal_relation (before/after/same_time por timestamp), valid_at (janela bi-temporal), candidate_relevance (sinais DECOMPOSTOS: sim_vec, lex_overlap, shared_entities, recency, rrf). Deterministico — o core responde, nunca gera texto. Shape minimo: {\"question\":\"...\"} (atalho) ou {\"questions\":[{\"ask\":\"evidence_sufficient\",\"query\":\"...\"}]}; o item de questions[] nao usa q/options.",
          "inputSchema":{"type":"object","properties":{
            "question":{"type":"string","description":"Atalho v1.8: equivale a questions:[{ask:\"evidence_sufficient\", query:<question>}] (scope= do topo se aplica). Use questions[] para os outros ask."},
-           "questions":{"type":"array","items":{"type":"object","properties":{
-             "ask":{"type":"string","enum":["evidence_sufficient","temporal_relation","valid_at","candidate_relevance"],"description":"INTENCAO (o espaco de resposta), nao a pergunta: evidence_sufficient usa query=; temporal_relation usa a_created/b_created; valid_at usa at=; candidate_relevance usa query= e devolve sinais decompostos."},
+           "scope":{"type":"string","description":"Escopo aplicado ao atalho question; em questions[] cada item pode trazer o seu proprio scope."},
+           "questions":{"type":"array","description":"Cada item e UMA pergunta: {ask, ...campos do ask}. Ex.: {\"ask\":\"evidence_sufficient\",\"query\":\"...\"} (nao use q/options).","items":{"type":"object","properties":{
+             "ask":{"type":"string","enum":["evidence_sufficient","temporal_relation","valid_at","candidate_relevance"],"description":"INTENCAO (o espaco de resposta), nao a pergunta: evidence_sufficient usa query= (+ required_keys[] opcional); temporal_relation usa a_key+b_key OU a_created+b_created; valid_at usa key+at; candidate_relevance usa query= (+ entities[], at) e devolve sinais decompostos."},
              "query":{"type":"string"},
+             "scope":{"type":"string","description":"Escopo desta pergunta (vence o scope do topo no atalho)."},
              "key":{"type":"string"},
              "at":{"type":"integer"},
+             "a_key":{"type":"string"},
+             "b_key":{"type":"string"},
              "a_created":{"type":"integer"},
              "b_created":{"type":"integer"},
-             "entities":{"type":"array","items":{"type":"string"}}
+             "entities":{"type":"array","items":{"type":"string"}},
+             "required_keys":{"type":"array","items":{"type":"string"},"description":"evidence_sufficient: keys que PRECISAM aparecer entre os hits (m_d); ausente = []"}
            },"required":["ask"]}}
          }},
          "annotations":{"readOnlyHint":true}}
@@ -1541,6 +1546,29 @@ fn embedder_model_id_for(label: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Contagem padronizada dos escopos com memoria para o structuredContent do
+/// zero-hit: mesma forma em `recall`, `recall_entities` e `recall(path=)`.
+/// Cada item: {"scope": <label>, "count": <docs>}. `legacy` e `dims_only` sao
+/// deduplicados pelo label exato.
+fn scope_memory_counts(db: &mut neural_sgdb::Sgdb) -> Vec<Value> {
+    let Ok(probes) = db.scope_probes() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for (label, count) in probes.legacy.into_iter().chain(probes.dims_only) {
+        if label.is_empty() || count == 0 {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|v| v["scope"].as_str() == Some(label.as_str()))
+        {
+            out.push(json!({"scope": label, "count": count}));
+        }
+    }
+    out
 }
 
 /// v1.6.0 (friccao #1): 0 hits sob null-scoping NAO e "nao existe": a
@@ -2536,11 +2564,7 @@ fn main() {
     // de linha NÃO protege profundidade: quem protege é o limite de recursão
     // do `serde_json` (128), coberto pelo teste de depth-limit.
     let mut reader = BufReader::new(stdin.lock());
-    'linhas: loop {
-        let read = match read_limited_line(&mut reader) {
-            Ok(r) => r,
-            Err(_) => break 'linhas,
-        };
+    'linhas: while let Ok(read) = read_limited_line(&mut reader) {
         // `None` = acima do teto: linha drenada (`Oversized`) OU acima do
         // teto por 1 byte com `\n` (`Line` de len MAX+1) — o MESMO erro
         // estruturado nos dois casos.
@@ -2698,7 +2722,23 @@ fn main() {
                 match parse_resource_uri(uri) {
                     Some((layer, key)) => match db.get(layer, &key) {
                         Ok(Some(doc)) => {
-                            let text = String::from_utf8_lossy(&doc.payload).into_owned();
+                            // L4/L5 carregam o vetor (binario); a prosa mora no
+                            // companion /L2/. Para `text/plain` o recurso e o
+                            // TEXTO, nao o payload do embedding.
+                            let text = if matches!(
+                                layer,
+                                neural_sgdb::MemoryLayer::L4Semantic
+                                    | neural_sgdb::MemoryLayer::L5Procedural
+                            ) {
+                                match db.get(neural_sgdb::MemoryLayer::L2EpisodicShort, &key) {
+                                    Ok(Some(c)) if !c.payload.is_empty() => {
+                                        String::from_utf8_lossy(&c.payload).into_owned()
+                                    }
+                                    _ => String::from_utf8_lossy(&doc.payload).into_owned(),
+                                }
+                            } else {
+                                String::from_utf8_lossy(&doc.payload).into_owned()
+                            };
                             send(&json!({"jsonrpc":"2.0","id":id,"result":{
                                 "contents":[{"uri":uri,"mimeType":"text/plain","text":text}]}}));
                         }
@@ -3228,7 +3268,7 @@ fn main() {
                             };
                             // `hits` no structuredContent: mesma forma do
                             // recall (quem le o JSON nao depende da prosa).
-                            let structured = json!({
+                            let mut structured = json!({
                                 "hits": hits.iter().map(hit_json).collect::<Vec<_>>(),
                                 "hit_count": hits.len(),
                                 "path": path,
@@ -3245,6 +3285,10 @@ fn main() {
                                 },
                                 "filter_applied": !scope.is_empty() || !dims_filter.is_global_only()
                             });
+                            if hits.is_empty() {
+                                structured["scopes_with_memory"] =
+                                    json!(scope_memory_counts(&mut db));
+                            }
                             send(
                                 &json!({"jsonrpc":"2.0","id":id,"result":mcp_tool_result(&text, structured, false)}),
                             );
@@ -3395,13 +3439,19 @@ fn main() {
                         } else {
                             None
                         };
+                        let empty_hint = if page.is_empty() {
+                            db.recall_empty_hint(&scope, &mode)
+                        } else {
+                            None
+                        };
                         let text = if json_fmt {
                             match &causal_rows_json {
                                 Some(rows) => json!({ "hits": rows }).to_string(),
                                 None => hits_value.to_string(),
                             }
                         } else if page.is_empty() {
-                            db.recall_empty_hint(&scope, &mode)
+                            empty_hint
+                                .clone()
                                 .unwrap_or_else(|| "nenhuma memoria similar encontrada".into())
                         } else if mode == "causal" {
                             causal_prose(&mut db, &page, causal_depth)
@@ -3445,7 +3495,7 @@ fn main() {
                             page.len(),
                             scope_filter_echo(&scope, &dims_filter),
                         );
-                        let structured = if json_fmt {
+                        let mut structured = if json_fmt {
                             match &causal_rows_json {
                                 Some(rows) => {
                                     json!({"hits": rows, "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
@@ -3466,6 +3516,15 @@ fn main() {
                             };
                             json!({"hits": hits_after, "hit_count": page.len(), "scope": scope, "mode": mode, "scope_dims": filter_echo, "truncated": next.is_some(), "recall": status})
                         };
+                        // v1.8.4 (friccao DX): 0 hits tambem explica em JSON —
+                        // o consumidor maquina nao deve depender da prosa para
+                        // saber que ha memoria em outro escopo.
+                        if page.is_empty() {
+                            if let Some(h) = &empty_hint {
+                                structured["hint"] = json!(h);
+                            }
+                            structured["scopes_with_memory"] = json!(scope_memory_counts(&mut db));
+                        }
                         let mut result = mcp_tool_result(&text, structured, false);
                         if let Some(n) = next {
                             result["nextCursor"] = json!(n);
@@ -3756,7 +3815,7 @@ fn main() {
                                 } else {
                                     None
                                 };
-                                let structured = json!({
+                                let mut structured = json!({
                                     "hits": page.iter().map(hit_json).collect::<Vec<_>>(),
                                     "entities": entities,
                                     "hint": zero_hit_hint,
@@ -3765,6 +3824,10 @@ fn main() {
                                     "hit_count": page.len(),
                                     "truncated": next.is_some()
                                 });
+                                if hs.is_empty() {
+                                    structured["scopes_with_memory"] =
+                                        json!(scope_memory_counts(&mut db));
+                                }
                                 let mut result = mcp_tool_result(&text, structured, false);
                                 if let Some(n) = next {
                                     result["nextCursor"] = json!(n);
@@ -5329,7 +5392,7 @@ fn main() {
                             send(&error_response(
                                 &id,
                                 -32602,
-                                "decide requer questions[] (perguntas com espaços fechados) ou question: \"...\" (atalho para ask=evidence_sufficient)",
+                                "decide requer questions[] ou question: use {\"question\":\"...\"} (atalho evidence_sufficient) ou {\"questions\":[{\"ask\":\"evidence_sufficient\",\"query\":\"...\"}]}; validas: evidence_sufficient, temporal_relation, valid_at, candidate_relevance",
                             ));
                             continue;
                         }
@@ -5348,7 +5411,8 @@ fn main() {
                                 "evidence_sufficient" => {
                                     let query = q["query"].as_str().unwrap_or("");
                                     if query.is_empty() {
-                                        answers.push(fail("query obrigatoria")); continue 'outer;
+                                        answers.push(fail("query obrigatoria"));
+                                        continue 'outer;
                                     }
                                     // v1.5.6: o DEFAULT_SCOPE vale tambem aqui — e o
                                     // filtro tem de estar no RECALL, nao DEPOIS dele.
@@ -5379,7 +5443,9 @@ fn main() {
                                         db.recall_lexical_scoped(query, 5, &q_scope).map(|hs| {
                                             let decisive = hs.len() < 5;
                                             (
-                                                hs.iter().map(|h| h.key.clone()).collect::<Vec<String>>(),
+                                                hs.iter()
+                                                    .map(|h| h.key.clone())
+                                                    .collect::<Vec<String>>(),
                                                 decisive,
                                                 0u8,
                                                 1usize,
@@ -5387,21 +5453,41 @@ fn main() {
                                         })
                                     };
                                     match scan {
-                                        Ok((kept_keys, boundary_decisive, escalations, oversample_used)) => {
+                                        Ok((
+                                            kept_keys,
+                                            boundary_decisive,
+                                            escalations,
+                                            oversample_used,
+                                        )) => {
                                             let top_keys: Vec<String> =
                                                 kept_keys.iter().take(3).cloned().collect();
                                             let scoped_hits = kept_keys.len();
                                             // c_d: contradição não-resolvida no corpus
-                                            let unresolved: usize = db.conflicts().iter()
-                                                .filter(|c| matches!(c.status, neural_sgdb::ConflictStatus::Open))
+                                            let unresolved: usize = db
+                                                .conflicts()
+                                                .iter()
+                                                .filter(|c| {
+                                                    matches!(
+                                                        c.status,
+                                                        neural_sgdb::ConflictStatus::Open
+                                                    )
+                                                })
                                                 .count();
                                             // m_d: evidência OBRIGATÓRIA faltando — o
                                             // caller lista keys que PRECISAM estar no
                                             // resultado (ex.: a memory do turno anterior).
-                                            let required: Vec<String> = q["required_keys"].as_array()
-                                                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                                            let required: Vec<String> = q["required_keys"]
+                                                .as_array()
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(|v| {
+                                                            v.as_str().map(String::from)
+                                                        })
+                                                        .collect()
+                                                })
                                                 .unwrap_or_default();
-                                            let missing: Vec<String> = required.iter()
+                                            let missing: Vec<String> = required
+                                                .iter()
                                                 .filter(|rk| {
                                                     let canon = db.resolve_known_key(rk);
                                                     !top_keys.contains(&canon)
@@ -5446,29 +5532,51 @@ fn main() {
                                         // por KEY: resolve e lê janelas reais
                                         let wa = db.validity_window_of(a_key);
                                         let wb = db.validity_window_of(b_key);
-                                        match (db.created_tick_of(a_key), db.created_tick_of(b_key)) {
+                                        match (db.created_tick_of(a_key), db.created_tick_of(b_key))
+                                        {
                                             (Some(x), Some(y)) => (x, y, wa, wb),
                                             _ => {
-                                                answers.push(fail("key sem meta (created_tick desconhecido)")); continue 'outer;
+                                                answers.push(fail(
+                                                    "key sem meta (created_tick desconhecido)",
+                                                ));
+                                                continue 'outer;
                                             }
                                         }
                                     } else {
                                         let a = q["a_created"].as_u64().unwrap_or(0);
                                         let b = q["b_created"].as_u64().unwrap_or(0);
                                         if a == 0 || b == 0 {
-                                            answers.push(fail("a_created e b_created obrigatorios (ou a_key+b_key)")); continue 'outer;
+                                            answers.push(fail("a_created e b_created obrigatorios (ou a_key+b_key)"));
+                                            continue 'outer;
                                         }
                                         (a, b, None, None)
                                     };
                                     // pontos: before/after/same_time (criação)
-                                    let point_rel = if a == b { "same_time" } else if a < b { "before" } else { "after" };
+                                    let point_rel = if a == b {
+                                        "same_time"
+                                    } else if a < b {
+                                        "before"
+                                    } else {
+                                        "after"
+                                    };
                                     // intervalos: only com janelas de validade
                                     let rel = match (wa, wb) {
                                         (Some((fa, ua)), Some((fb, ub))) => {
-                                            if fa >= fb && ua <= ub { "during" }             // A dentro de B
-                                            else if fa <= fb && ua >= ub { "contains" }      // A contém B
-                                            else if fa < ub && fb < ua { "overlaps" }        // interseção sem contenção
-                                            else { point_rel }
+                                            if fa >= fb && ua <= ub {
+                                                "during"
+                                            }
+                                            // A dentro de B
+                                            else if fa <= fb && ua >= ub {
+                                                "contains"
+                                            }
+                                            // A contém B
+                                            else if fa < ub && fb < ua {
+                                                "overlaps"
+                                            }
+                                            // interseção sem contenção
+                                            else {
+                                                point_rel
+                                            }
                                         }
                                         _ => point_rel,
                                     };
@@ -5479,7 +5587,8 @@ fn main() {
                                     let key = q["key"].as_str().unwrap_or("");
                                     let at = q["at"].as_u64().unwrap_or(now);
                                     if key.is_empty() {
-                                        answers.push(fail("key obrigatoria")); continue 'outer;
+                                        answers.push(fail("key obrigatoria"));
+                                        continue 'outer;
                                     }
                                     let valid = match db.validity_window_of(key) {
                                         Some((f, u)) => f <= at && at < u,
@@ -5492,12 +5601,19 @@ fn main() {
                                 "candidate_relevance" => {
                                     let query = q["query"].as_str().unwrap_or("");
                                     if query.is_empty() {
-                                        answers.push(fail("query obrigatoria")); continue 'outer;
+                                        answers.push(fail("query obrigatoria"));
+                                        continue 'outer;
                                     }
-                                    let ents: Vec<String> = q["entities"].as_array()
-                                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                                    let ents: Vec<String> = q["entities"]
+                                        .as_array()
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|v| v.as_str().map(String::from))
+                                                .collect()
+                                        })
                                         .unwrap_or_default();
-                                    let ent_refs: Vec<&str> = ents.iter().map(|s| s.as_str()).collect();
+                                    let ent_refs: Vec<&str> =
+                                        ents.iter().map(|s| s.as_str()).collect();
                                     let at = q["at"].as_u64().unwrap_or(now);
                                     match db.recall_candidates(&[], query, &ent_refs, 5, at) {
                                         Ok(cands) => json!({
@@ -5516,8 +5632,23 @@ fn main() {
                                         Err(e) => fail(&mcp_actionable_error(e)),
                                     }
                                 }
-                                other => fail(&format!(
-                                    "ask desconhecida: {other} (validas: evidence_sufficient, temporal_relation, valid_at, candidate_relevance)")),
+                                other => {
+                                    let msg = if other.trim().is_empty() {
+                                        String::from(
+                                            "ask ausente no item: use {\"ask\":\"<uma das validas>\", ...} \
+                                             (campos como \"q\"/\"options\" nao fazem parte do contrato). \
+                                             validas: evidence_sufficient (query, required_keys?), \
+                                             temporal_relation (a_key+b_key ou a_created+b_created), \
+                                             valid_at (key, at), candidate_relevance (query, entities?, at?). \
+                                             Atalho: {\"question\":\"...\"}.",
+                                        )
+                                    } else {
+                                        format!(
+                                            "ask desconhecida: {other} (validas: evidence_sufficient, temporal_relation, valid_at, candidate_relevance). shape: {{\"ask\":\"evidence_sufficient\",\"query\":\"...\"}} ou atalho {{\"question\":\"...\"}}."
+                                        )
+                                    };
+                                    fail(&msg)
+                                }
                             };
                             answers.push(ans);
                         }

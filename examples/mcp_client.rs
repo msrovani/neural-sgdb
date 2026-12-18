@@ -363,6 +363,11 @@ fn main() {
         instr.to_ascii_lowercase().contains("null-scoping") && instr.contains("nsgdb/doctrine"),
         instr.to_string(),
     );
+    rep.check(
+        "initialize.instructions UTF-8 limpo (sem mojibake)",
+        instr.contains('—') && !["Ã¢", "Ã£", "Ã©", "Ã§"].iter().any(|m| instr.contains(m)),
+        instr.chars().take(80).collect::<String>(),
+    );
     rep.phase("handshake", &t);
 
     // ---------- fase 2: tools/list (5 tools; aliases no call) ----------
@@ -1500,6 +1505,26 @@ fn main() {
         glob_txt.contains("escopo") || glob_txt.contains("scope"),
         glob_txt.clone(),
     );
+    // v1.8.4: o hint tambem vai ESTRUTURADO (o consumidor maquina nao le so
+    // prosa) + a contagem por escopo padronizada (`scopes_with_memory`).
+    let r = srv.rpc(
+        "tools/call",
+        json!({"name": "recall", "arguments": {"query": "xyzzy-plugh unique scoped fact", "k": 3}}),
+    );
+    let sc = &r["result"]["structuredContent"];
+    rep.check(
+        "recall global 0 hits: hint + scopes_with_memory no structuredContent",
+        sc["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("escopo") || h.contains("scope"))
+            && sc["scopes_with_memory"].as_array().is_some_and(|a| {
+                a.iter().any(|e| {
+                    e["scope"].as_str() == Some("hot-test/scope")
+                        && e["count"].as_u64().is_some_and(|c| c > 0)
+                })
+            }),
+        r.to_string(),
+    );
     let (scoped_recall, scoped_recall_err) = srv.tool(
         "recall",
         json!({"query": "xyzzy-plugh unique scoped fact", "k": 3, "scope": "hot-test/scope"}),
@@ -2159,6 +2184,32 @@ fn main() {
             .is_some(),
         r.to_string(),
     );
+    let err_msg = r["result"]["structuredContent"]["answers"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    rep.check(
+        "decide: ask desconhecida sugere o shape esperado",
+        err_msg.contains("shape") && err_msg.contains("question"),
+        err_msg.clone(),
+    );
+    // v1.8.4 (friccao DX): shape "natural" {q, options} nao e o contrato — o
+    // erro por item tem de dizer o que usar em vez de so "ask desconhecida".
+    let r = srv.rpc(
+        "tools/call",
+        json!({"name": "decide", "arguments": {"questions": [
+            {"q": "parar?", "options": ["sim", "nao"]}
+        ]}}),
+    );
+    let err_msg = r["result"]["structuredContent"]["answers"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    rep.check(
+        "decide: shape natural {q, options} explica o shape esperado",
+        err_msg.contains("ask ausente") && err_msg.contains("options"),
+        err_msg.clone(),
+    );
     // regressão claw-sandbox: evidence_sufficient com 0 hits NÃO é suficiente
     // (fronteira vazia é vacuous — "sufficient" com 0 evidência seria decidir no vácuo).
     let r = srv.rpc(
@@ -2642,6 +2693,37 @@ fn main() {
         r["result"]["contents"][0]["text"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
+        r.to_string(),
+    );
+    // v1.8.4: memory:// com a forma EXATA de resources/list (memory://L3/<key>)
+    let r = srv.rpc("resources/list", json!({"pageSize": 200}));
+    let mem_uri = r["result"]["resources"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|x| x["uri"].as_str())
+                .find(|u| u.starts_with("memory://L3/"))
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let r = srv.rpc("resources/read", json!({"uri": mem_uri}));
+    rep.check(
+        "resources/read memory://L3/<key> devolve contents",
+        !mem_uri.is_empty()
+            && r["result"]["contents"][0]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+        format!("uri={mem_uri} r={r}"),
+    );
+    let r = srv.rpc(
+        "resources/read",
+        json!({"uri": "memory://L4/nsgdb/doctrine"}),
+    );
+    rep.check(
+        "resources/read memory://L4/<key> projeta o texto companion",
+        r["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("TL;DR")),
         r.to_string(),
     );
     rep.phase("resources+paginação", &t);
