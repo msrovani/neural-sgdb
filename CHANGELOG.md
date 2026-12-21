@@ -12,6 +12,9 @@ All notable changes to this project. Format based on
   empate do state-first (`Sgdb::set_tie_margin`) sem recompilar; valor ausente
   ou não numérico mantém o default de 50 (≈0,005 de cosseno). Nenhuma mudança
   de wire e nenhum ranking default alterado (`parse_tie_margin` com teste).
+- **Plano pós-1.8.5 revisado** em `docs/plan-post-1.8.5.md`: premissas
+  corrigidas, brancos, dados faltantes e ordem de ataque (6+7 → 2 → 8 → 3 →
+  9a/9b → 5 → 4 → 1). Nada implementado.
 
 ## [1.8.5] - 2026-12-18 (compartilhamento entre instancias MCP no mesmo DB)
 

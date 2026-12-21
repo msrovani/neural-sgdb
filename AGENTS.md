@@ -89,6 +89,22 @@ dono publica um broker local e as outras instancias sao clientes dele:
   segue; dono encerra apos ultimo peer. Teste unitario do broker (token
   errado/certo, guard remove `.broker`): servidor 27/27.
 
+## Pós-1.8.5 — revisão das 9 ideias (2026-12-21)
+
+Revisão crítica das ideias pós-1.8.5 registrada em
+`docs/plan-post-1.8.5.md` (nada implementado). Premissas corrigidas:
+escopo real é `ScopeDims{user,agent,app,run}` (não projeto/tarefa; `scope`
+legado = espelho de `user`); atenção já existe experimental (side-table
+`sys/attention/` ATN1, classes watch/verify/urgent/critical, fora do
+`export_delta`, recall não ordena por atenção); `set_ttl` existe e
+`expire_ttl` apaga fisicamente; `supersede` só marca estado e não há
+des-supersede; broker tem token único sem identidade/capacidade nem teto de
+peers, e o proxy só tenta reconectar no boot; P2P/CRDT e `changes_since` já
+existem; MCP não recebe workspace (só `NEURAL_SGDB_DEFAULT_SCOPE`);
+hipótese dos 40% é o ranking state-first (margem default 50 ≈ 0,005 de
+cosseno), não o pool — testar com `set_tie_margin(Some(0))`. Ordem
+sugerida: 6+7 → 2 → 8 → 3 → 9a/9b → 5 → 4 → 1.
+
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 
 Recheck das 6 fricções de DX reportadas pela sessão anterior (perspectiva
