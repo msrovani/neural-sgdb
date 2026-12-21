@@ -46,6 +46,14 @@ const SCOPE: &str = "bench";
 /// Fronteira de captura do `pipeline` — o mesmo 2 KB do hook do harness real.
 const CAPTURE_CAP: usize = 2048;
 
+/// Margem de empate state-first (mesma semântica do `NEURAL_SGDB_TIE_MARGIN`
+/// do servidor MCP; ausente ou não numérica = default do core).
+fn tie_margin_from_env() -> Option<u32> {
+    std::env::var("NEURAL_SGDB_TIE_MARGIN")
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Component,
@@ -438,6 +446,9 @@ fn run_question(
         .collect();
 
     let mut db = Sgdb::open(InMemory::new()).expect("open InMemory");
+    if let Some(margin) = tie_margin_from_env() {
+        db.set_tie_margin(Some(margin));
+    }
     let cap = match mode {
         Mode::Component => None,
         Mode::Pipeline => Some(CAPTURE_CAP),
@@ -718,6 +729,12 @@ fn main() {
         started.elapsed().as_secs_f64(),
         overall.n
     );
+    println!(
+        "margem de empate state-first: {}",
+        tie_margin_from_env()
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "default(50)".to_string())
+    );
 
     if let Some(path) = &args.json {
         let report = serde_json::json!({
@@ -735,6 +752,7 @@ fn main() {
             },
             "capture_cap_bytes": if args.mode == Mode::Pipeline { Some(CAPTURE_CAP) } else { None },
             "k": args.k,
+            "tie_margin": tie_margin_from_env(),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "evaluated": overall.n,

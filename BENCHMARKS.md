@@ -500,6 +500,24 @@ diferença fica registrada como **investigação aberta** (pool do `recall_impl`
 vs rescorar o pool montado por fora); nenhum default foi mudado e nenhum modo
 `AnnMode::RaBitQ` foi ligado.
 
+### Diagnóstico dos 40% (pós-1.8.5, 2026-12-21) — a hipótese era o ranking, não o pool
+
+A pergunta aberta do W3-02 era por que `recall_oversampled` saturava em 40% quando o pool manual chegava a 100%. Dois achados:
+
+1. **A fixture tinha apodrecido em silêncio desde a v1.7.4**: o bench insere L4 cru via `Sgdb::put` e, desde a v1.7.4, L4/L5 sem `bitvec` não entra no BQ ("semanticização pendente"). Sem `bitvec = quantize_f32(v)` o `recall_oversampled` devolvia vazio (0% em 0,7 µs). Corrigido no bench.
+2. **O pool cobre 100% do top-10 a partir de ov=64**: separando a cobertura do pool (`k=K*ov, oversample=1`) do ranking (`k=K, oversample=ov`) e alternando `set_tie_margin`:
+
+| ov | pool cobre top-10 | ranking margem default (50) | ranking margem 0 |
+|---|---|---|---|
+| 4 | 20% | 16% | 20% |
+| 16 | 56% | 33% | 56% |
+| 64 | 100% | 38% | 99% |
+| 128 | 100% | 38% | 99% |
+
+`rank_hits_by_score_state` agrupa o score u32 em faixas de `margin+1` (50 ≈ 0,005 de cosseno) e dentro da faixa ordena por `created_tick` desc: no cluster os cossenos do top-10 diferem por ~0,0001–0,003, então a memória mais recente troca de lugar com a mais antiga e a "saturação" é o preço do state-first, não perda de candidato. Com margem 0 o recall do core iguala o pool manual (99% ≈ 100%; 1 doc de 500 troca). Conclusão: não há bug no pool; o pool manual ordenava por cosseno estrito (equivalente a margem 0), por isso a comparação nunca foi maçã-com-maçã. Nenhum default mudou.
+
+O bench imprime agora a linha `diag 40% ...` com pool vs ranking(default) vs ranking(margin=0).
+
 ## LongMemEval-S — benchmark público (release 1.5.7)
 
 Primeiro número de retrieval do nsgdb comparável a outro projeto: 500 perguntas
@@ -614,6 +632,31 @@ cargo run --release --example longmemeval -- \
 Relatorios: `evals/runs/1.5.12-lexical-pipeline.json` e
 `evals/runs/1.5.12-hybrid-real.json` (o JSON de hybrid carrega
 `"embedder": "http"`).
+
+## LongMemEval-S — `NEURAL_SGDB_TIE_MARGIN` (pós-1.8.5, 2026-12-21)
+
+O harness `examples/longmemeval.rs` passou a ler `NEURAL_SGDB_TIE_MARGIN` (mesma semântica do servidor MCP; ausente ou inválido = default 50). O modo lexical (`component`/`pipeline`) não usa a margem (o ranking BM25 não passa pelo state-first); a medição é no `hybrid`, cujo lado semântico usa `rank_hits_by_score_state`. Dataset `evals/datasets/longmemeval_s` (sha256 `08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894`), k=5.
+
+**Hybrid `demo`, 500 perguntas (completo):**
+
+| margem | hit@5 | recall@5 | recall-all@5 |
+|---|---|---|---|
+| default (50) | 0.848 | 0.718 | 0.588 |
+| 200 | 0.848 | 0.717 | 0.584 |
+| 20 | 0.842 | 0.715 | 0.586 |
+| 0 | 0.842 | 0.712 | 0.582 |
+
+**Hybrid `all-MiniLM-L6-v2` (HTTP), 60 perguntas (`--stratify 10`, 10 por fatia):**
+
+| margem | hit@5 | recall@5 | recall-all@5 |
+|---|---|---|---|
+| default (50) | 0.950 | 0.932 | 0.900 |
+| 0 | 0.950 | 0.932 | 0.900 |
+| 200 | 0.933 | 0.911 | 0.883 |
+
+Leitura: no embedder real (subset estratificado) margem 0 e 50 empatam; 200 piora uma pergunta (single-session-preference). No demo (500) a margem 0 também fica 0,6 pp abaixo do default. **Decisão: manter o default 50**; a margem 0 só recupera a ordenação por cosseno estrito do bench sintético. Artefatos: `evals/runs/20261221-tie-margin-*.json`.
+
+Custo: demo 500 ≈ 30 s/margem; MiniLM 60 perguntas ≈ 6 min/margem (o embedder em CPU domina; 500 perguntas levaria ~45 min).
 ## AUD-W2-03 — `open` do FileStorage nao le mais os payloads (1.7.1)
 
 `FileStorage` mantinha `map: key -> Vec<u8>` e o `open` fazia `fs::read` do log

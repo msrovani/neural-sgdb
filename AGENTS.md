@@ -105,6 +105,15 @@ hipótese dos 40% é o ranking state-first (margem default 50 ≈ 0,005 de
 cosseno), não o pool — testar com `set_tie_margin(Some(0))`. Ordem
 sugerida: 6+7 → 2 → 8 → 3 → 9a/9b → 5 → 4 → 1.
 
+Executado (2026-12-21): **6** resolvido (os 40% eram o ranking state-first,
+margem default 50; pool cobre 100% em ov=64; fixture do bench sem bitvec
+desde a 1.7.4 corrigida); **7** medido (default 50 mantido: demo 500 0.848
+vs margem 0 0.842; MiniLM 60 estratificado default=0 0.950, margem 200
+0.933); **2** feito (`--doctor`/`--status` sem abrir DB); **8** baratos
+feitos (teto 32 peers, `.broker` 0600 Unix, proxy recusa contrato
+divergente, erro aponta `--doctor`); **9b** decidido: overlay de prazo sem
+apagar.
+
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 
 Recheck das 6 fricções de DX reportadas pela sessão anterior (perspectiva

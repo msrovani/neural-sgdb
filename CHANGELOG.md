@@ -14,7 +14,31 @@ All notable changes to this project. Format based on
   de wire e nenhum ranking default alterado (`parse_tie_margin` com teste).
 - **Plano pós-1.8.5 revisado** em `docs/plan-post-1.8.5.md`: premissas
   corrigidas, brancos, dados faltantes e ordem de ataque (6+7 → 2 → 8 → 3 →
-  9a/9b → 5 → 4 → 1). Nada implementado.
+  9a/9b → 5 → 4 → 1).
+- **`mcp_server --doctor` / `--status`**: diagnóstico local do DB e do broker
+  sem abrir o DB (não disputa o lock): lê `NEURAL_SGDB_DB`/`<db>.broker`,
+  imprime binário, pid/porta/versão/contrato do broker (nunca o token) e o
+  resultado do handshake TCP+`AUTH`. Exit 0 = broker ativo ou não publicado;
+  1 = `.broker` inválido/stale.
+- **Broker local mais duro**: teto de 32 peers simultâneos
+  (`MAX_BROKER_PEERS`, vaga reservada antes do handshake e devolvida no Drop),
+  `.broker` com permissão 0600 no Unix, e o proxy recusa quando o
+  `mcp_contract` do dono diverge do binário local (fail-closed, mensagem
+  acionável apontando `--doctor`). Testes do servidor 30/30.
+- **`NEURAL_SGDB_TIE_MARGIN` no harness `longmemeval`**: o exemplo lê o env
+  (mesma semântica do MCP), imprime a margem e a grava no JSON. Medido no
+  LongMemEval-S: default 50 mantido (demo 500: default 0.848 vs 0 0.842;
+  MiniLM 60 estratificado: default e 0 empatam em 0.950; 200 fica em 0.933).
+  Ver `BENCHMARKS.md`.
+
+### Corrigido
+
+- **`bench_ann_rerank` voltou a medir**: desde a v1.7.4 L4 sem `bitvec` não
+  entra no BQ e a fixture media 0% em silêncio; agora marca
+  `bitvec = quantize_f32(v)` e imprime `diag 40%` (pool vs ranking com
+  margem default vs margem 0). A pergunta dos 40% está resolvida: o pool
+  cobre 100% do top-10 em ov=64 e a saturação era o ranking state-first
+  (margem default 50), não o pool. Nenhum default mudou.
 
 ## [1.8.5] - 2026-12-18 (compartilhamento entre instancias MCP no mesmo DB)
 

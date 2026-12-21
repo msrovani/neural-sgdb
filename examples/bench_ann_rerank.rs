@@ -206,6 +206,9 @@ fn main() {
             }
             b
         });
+        // v1.7.4: L4 sem bitvec = "semanticizacao pendente" e NÃO entra no BQ
+        // (o bench nasceu antes disso e passou a medir 0% em silêncio).
+        d.bitvec = Some(neural_sgdb::bq::quantize_f32(v));
         d.clock.tick(1);
         db.put(d).unwrap();
     }
@@ -293,6 +296,54 @@ fn main() {
         println!(
             "recall_oversampled ov={ov:<2} recall@{K}={:>3.0}%  {us:>8.1} µs/query",
             hit as f64 * 100.0 / total as f64
+        );
+    }
+
+    // ── Diagnóstico dos 40% (pós-1.8.5): pool vs ranking ─────────────────
+    // Hipótese: a saturação em 40% não é do pool. `rank_hits_by_score_state`
+    // agrupa o score em faixas de `margin+1` (default 50 ≈ 0,005 de cosseno) e
+    // dentro da faixa ordena por `created_tick` desc — no cluster os top-10
+    // quase empatam. Medimos separado:
+    //   (a) cobertura do pool: o top-10 exato está entre os `K*ov` candidatos?
+    //       (k=K*ov, oversample=1 → mesmo `cand=K*ov` do recall com ov).
+    //   (b) ranking: recall@K com a margem default e com margem 0.
+    // `set_tie_margin` é API pública existente; nenhum contrato muda.
+    let default_margin = db.tie_margin_of();
+    for ov in [4usize, 16, 64, 128] {
+        let mut pool_hit = 0usize;
+        let mut ranked_default = 0usize;
+        let mut ranked_zero = 0usize;
+        for (qi, q) in queries.iter().enumerate() {
+            let pool = db.recall_oversampled(q, K * ov, 1).unwrap();
+            let in_pool: Vec<&str> = pool.iter().map(|h| h.key.as_str()).collect();
+            pool_hit += truth_keys[qi]
+                .iter()
+                .filter(|k| in_pool.contains(&k.as_str()))
+                .count();
+
+            db.set_tie_margin(default_margin);
+            let hits = db.recall_oversampled(q, K, ov).unwrap();
+            let got: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+            ranked_default += truth_keys[qi]
+                .iter()
+                .filter(|k| got.contains(&k.as_str()))
+                .count();
+
+            db.set_tie_margin(Some(0));
+            let hits = db.recall_oversampled(q, K, ov).unwrap();
+            let got: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+            ranked_zero += truth_keys[qi]
+                .iter()
+                .filter(|k| got.contains(&k.as_str()))
+                .count();
+        }
+        db.set_tie_margin(default_margin);
+        let pct = |h: usize| h as f64 * 100.0 / total as f64;
+        println!(
+            "diag 40% ov={ov:<3} pool={:>3.0}%  ranking(margin={default_margin:?})={:>3.0}%  ranking(margin=0)={:>3.0}%",
+            pct(pool_hit),
+            pct(ranked_default),
+            pct(ranked_zero)
         );
     }
 }

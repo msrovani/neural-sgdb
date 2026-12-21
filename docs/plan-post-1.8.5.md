@@ -1,8 +1,8 @@
 # Plano pós-1.8.5 — revisão crítica das 9 ideias (2026-12-21)
 
-Status: **revisão / planejamento. Nada implementado.** Base: `b919680`
+Status: **em execução (2026-12-21).** Base: `b919680`
 (`main` = `origin/main`, tag `v1.8.5` em `61a86ac`; `NEURAL_SGDB_TIE_MARGIN`
-já está em `[Unreleased]`).
+já está em `[Unreleased]`). Veja a seção "Execução" no fim.
 
 Este documento corrige premissas das 9 ideias propostas para depois da 1.8.5,
 lista os brancos e os dados que faltam, e fixa a ordem sugerida:
@@ -90,3 +90,22 @@ lista os brancos e os dados que faltam, e fixa a ordem sugerida:
 - Item 5: manutenção automática só no dono via env? Quais ops entram no
   primeiro corte (sugerido: `expire_ttl`? não — `decay`/`expire_old`/`gc`, sem
   `compact`).
+
+## Execução (2026-12-21)
+
+- **6 — RESOLVIDO**: os 40% eram o ranking state-first (margem default 50),
+  não o pool. A fixture do bench estava sem `bitvec` desde a v1.7.4 (media 0%
+  em silêncio); corrigida. Pool cobre 100% do top-10 em ov=64; margem 0
+  iguala o pool manual (99%). Ver `BENCHMARKS.md` §Diagnóstico dos 40% e
+  `docs/negative-results.md`.
+- **7 — MEDIDO**: `NEURAL_SGDB_TIE_MARGIN` no LongMemEval-S (demo 500 +
+  MiniLM 60 estratificado). Default 50 mantido: 0 e 50 empatam no embedder
+  real (0.950), 0 fica 0,6 pp abaixo no demo e 200 piora. Harness lê o env;
+  ver `BENCHMARKS.md`.
+- **2 — FEITO**: `mcp_server --doctor`/`--status` sem abrir o DB e sem mudar o
+  contrato MCP (token nunca impresso; exit 0/1).
+- **8 — FEITO (baratos, escolha do dono)**: teto de 32 peers, `.broker` 0600
+  no Unix, proxy recusa contrato divergente com erro acionável e aponta
+  `--doctor` no erro final. Identidade/capacidade por peer: adiado.
+- **9b — DECISÃO DO DONO**: herança no supersede será overlay com prazo
+  (side-table), sem apagar e sem TTL físico.

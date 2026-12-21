@@ -18,10 +18,20 @@ artifact that reproduces it.
 - **Decision:** nada ligado por default; `AnnMode::RaBitQ` e
   `tests/ann_quality.rs` nao foram criados (nao ha modo a pinar sem um caminho
   que atinja o alvo). Tabela completa em `BENCHMARKS.md` §AUD-W3-02.
-- **Lesson:** o gargalo e' o **pool de candidatos**, nao a quantizacao nem o
-  rerank (mesma conclusao do v1.4.4). Investigacao aberta: por que o pool do
-  `recall_impl` satura em 40% quando o pool equivalente montado por fora chega a
-  100%.
+- **Lesson:** o gargalo do ANN e' o **pool de candidatos**, nao a quantizacao
+  nem o rerank (mesma conclusao do v1.4.4).
+- **Follow-up (pos-1.8.5, 2026-12-21): a pergunta aberta dos 40% foi resolvida —
+  era o RANKING, nao o pool.** A fixture ficou sem `bitvec` desde a v1.7.4 (L4
+  cru sem bitvec nao entra no BQ) e passou a medir 0% em silencio; corrigida.
+  Com a fixture correta o pool cobre **100%** do top-10 ja em ov=64, mas o
+  `recall_oversampled` com a margem default (50) fica em 38% porque
+  `rank_hits_by_score_state` agrupa o score em faixas de 50 (aprox. 0,005 de
+  cosseno) e dentro da faixa ordena por `created_tick` desc — no cluster os
+  cossenos do top-10 quase empatam e a memoria mais recente troca de lugar.
+  Com `set_tie_margin(Some(0))` o ranking do core iguala o pool manual (99%). O
+  pool manual ordenava por cosseno estrito; a comparacao anterior nao era
+  maca-com-maca. Nenhum default mudou; ver `BENCHMARKS.md` secao "Diagnostico
+  dos 40%".
 
 ## IDX2 como default do fast-mount (P5, v1.7.0) — NAO FLIPADO
 
