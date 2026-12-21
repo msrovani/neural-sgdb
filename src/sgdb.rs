@@ -1958,6 +1958,34 @@ impl Sgdb {
                 self.engine.write_meta(&new_sk, &nm)?;
             }
         }
+        // Pós-1.8.5 item 9b (overlay com prazo, sem apagar): atencao ABERTA
+        // de `old` migra para `new` com a mesma classe/prazo/motivo e
+        // `ack_tick=0`; o registro de `old` fecha no mesmo passo (nunca ha
+        // dois abertos para a mesma pendencia). Se `new` ja tem foco aberto,
+        // o dele prevalece. Sem `set_ttl` fisico e sem apagar `old` (segue
+        // Superseded no historico).
+        let old_side = crate::attention::storage_key(&old_sk);
+        if let Some(bytes) = self.engine.read_side_bytes(&old_side)? {
+            if let Ok(mut old_rec) = crate::attention::AttentionRecord::decode(&bytes) {
+                if old_rec.ack_tick == 0 {
+                    let new_side = crate::attention::storage_key(&new_sk);
+                    let new_open = match self.engine.read_side_bytes(&new_side)? {
+                        Some(nb) => match crate::attention::AttentionRecord::decode(&nb) {
+                            Ok(r) => r.ack_tick == 0,
+                            Err(_) => false, // registro novo ilegivel: o herdado substitui
+                        },
+                        None => false,
+                    };
+                    if !new_open {
+                        let blob = old_rec.encode().map_err(SgdbError::Invalid)?;
+                        self.engine.write_side_bytes(&new_side, &blob)?;
+                    }
+                    old_rec.ack_tick = self.engine.own_counter().max(1);
+                    let blob = old_rec.encode().map_err(SgdbError::Invalid)?;
+                    self.engine.write_side_bytes(&old_side, &blob)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -10903,6 +10931,69 @@ mod tests {
             db.meta("md/L4/new").unwrap().unwrap().parent_ids,
             vec![old_id]
         );
+    }
+
+    #[test]
+    fn supersede_inherits_open_attention_without_ttl() {
+        use crate::attention::AttentionClass;
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_semantic("old", "texto antigo", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("new", "texto novo", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.set_attention("md/L4/old", AttentionClass::Urgent, 9_000, "responder")
+            .unwrap();
+        db.supersede("md/L4/old", "md/L4/new").unwrap();
+        // overlay: new herda classe/prazo/motivo com ack_tick=0; sem TTL fisico.
+        let inherited = db.attention_of("md/L4/new").unwrap().expect("herdou");
+        assert_eq!(inherited.class, AttentionClass::Urgent);
+        assert_eq!(inherited.due_at, 9_000);
+        assert_eq!(inherited.reason, "responder");
+        assert_eq!(inherited.ack_tick, 0);
+        assert_eq!(db.ttl_of("md/L4/new").unwrap(), None, "sem TTL fisico");
+        // old continua guardada (Superseded) e seu foco fica fechado.
+        assert_eq!(db.get_state("md/L4/old").unwrap(), MemoryState::Superseded);
+        let old = db.attention_of("md/L4/old").unwrap().unwrap();
+        assert_ne!(old.ack_tick, 0, "registro antigo fechado");
+        let open = db.list_attention(1_000, None, false, 20).unwrap();
+        assert_eq!(open.items.len(), 1);
+        assert_eq!(open.items[0].key, "md/L4/new");
+        assert!(db.validate().is_empty());
+    }
+
+    #[test]
+    fn supersede_keeps_existing_new_attention_and_ignores_acked_old() {
+        use crate::attention::AttentionClass;
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        // old ackado nao herda nada
+        db.remember_semantic("o1", "a", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("n1", "b", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.set_attention("md/L4/o1", AttentionClass::Watch, 500, "ver depois")
+            .unwrap();
+        db.ack_attention("md/L4/o1", 10).unwrap();
+        db.supersede("md/L4/o1", "md/L4/n1").unwrap();
+        assert!(
+            db.attention_of("md/L4/n1").unwrap().is_none(),
+            "old ackado nao herda"
+        );
+        // new ja com foco aberto: o dele prevalece; old fecha
+        db.remember_semantic("o2", "c", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("n2", "d", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.set_attention("md/L4/o2", AttentionClass::Verify, 700, "antigo")
+            .unwrap();
+        db.set_attention("md/L4/n2", AttentionClass::Critical, 3_000, "novo")
+            .unwrap();
+        db.supersede("md/L4/o2", "md/L4/n2").unwrap();
+        let kept = db.attention_of("md/L4/n2").unwrap().unwrap();
+        assert_eq!(kept.class, AttentionClass::Critical);
+        assert_eq!(kept.due_at, 3_000);
+        assert_eq!(kept.reason, "novo");
+        assert_ne!(db.attention_of("md/L4/o2").unwrap().unwrap().ack_tick, 0);
+        assert!(db.validate().is_empty());
     }
 
     #[test]

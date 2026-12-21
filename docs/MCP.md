@@ -19,6 +19,8 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Stale report (v1.2.0) | `health(view=tensions)` inclui `stale_candidates` (mesma entidade + jaccard ≥ 0.7) — report, o host decide |
 | Snapshot idx (v1.1.29+) | `NEURAL_SGDB_INDEX_SNAPSHOT=off\|auto\|always` (default off); auto-persist metrics-gated (v1.2.0): writes ≥ `MAX(8, open_rebuild_ms_last)` |
 | Margem state-first (D9) | `NEURAL_SGDB_TIE_MARGIN=N` (default 50 ≈ 0,005 de cosseno; `0` = só score exato). Dentro da faixa de empate a memória mais recente vence; entre faixas o conteúdo domina |
+| Escopo por cwd (opt-in) | `NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva `project/<pasta-do-cwd>` (slug ASCII minúsculo) quando `NEURAL_SGDB_DEFAULT_SCOPE` está ausente/vazio; `scope` explícito na tool sempre vence. No broker o dono decide o default |
+| Manutenção automática (opt-in) | `NEURAL_SGDB_MAINTENANCE_MS=N` (mínimo efetivo 1000 ms; 0/ausente desliga): o dono roda `expire_old` no loop; nunca por peer. `decay`/`expire_ttl`/`gc`/`compact` seguem explícitos |
 | Recall default | **lexical** (ADR-0008). Cosine: `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
 | Embedder host | unset = none; `NEURAL_SGDB_EMBEDDER=demo` = trigrama explícito (**não** semântico) |
 | Write sem vetor | `remember(text=)` → **L3** (`remember_text_with`); L4 só com `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
@@ -211,6 +213,8 @@ bash scripts/mcp-install.sh
 Binário em `.nsgdb/bin/mcp_server` (gitignored). Reload: [`MCP-RELOAD.md`](MCP-RELOAD.md).
 `NEURAL_SGDB_DEFAULT_SCOPE` (launcher default `project/neural-sgdb`) aplica
 escopo quando a tool omite `scope`. Core equivalente: `Sgdb::set_default_scope`.
+Sem `NEURAL_SGDB_DEFAULT_SCOPE`, `NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva
+`project/<pasta-do-cwd>` (opt-in; no broker vale o cwd do dono).
 
 Use `target/mcp-release` para rebuild enquanto o MCP está rodando — no Windows o
 `.exe` em `target/release` fica **locked** pelo processo stdio do Cursor e o
@@ -467,6 +471,12 @@ Ordem: `critical > urgent > verify > watch`, depois `due_at` asc (0 por
 ultimo), depois `key` asc. `state` e' **derivado** (`open|overdue|acknowledged`)
 — nao existe job de expiracao. **O `recall` NAO ordena nem filtra por atencao**
 (foco != relevancia): a ordem e' byte-identica com ou sem marcacao.
+
+Sucessao: `supersede` (ou `if_exists=supersede`) **herda** a atencao aberta de
+`old` para `new` como overlay (mesma classe/`due_at`/motivo, `ack_tick=0`); o
+registro de `old` e' fechado e `old` segue `Superseded` (nao apaga, nao cria
+TTL fisico). Se `new` ja tinha foco aberto, o dele prevalece; atencao ja ackada
+em `old` nao e' herdada. Ver `docs/attention-experimental.md`.
 
 ## Resolucao e feed (v1.7.0)
 

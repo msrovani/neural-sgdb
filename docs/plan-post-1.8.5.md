@@ -109,3 +109,20 @@ lista os brancos e os dados que faltam, e fixa a ordem sugerida:
   `--doctor` no erro final. Identidade/capacidade por peer: adiado.
 - **9b — DECISÃO DO DONO**: herança no supersede será overlay com prazo
   (side-table), sem apagar e sem TTL físico.
+- **3 — FEITO (opt-in, escolha do dono)**: `NEURAL_SGDB_SCOPE_FROM_CWD=1`
+  deriva `project/<slug>` do nome da pasta do cwd quando
+  `NEURAL_SGDB_DEFAULT_SCOPE` não está setado; tool com `scope` explícito
+  vence; no broker o dono decide. Sem `roots` do cliente nao ha derivacao
+  automatica por workspace.
+- **9b — FEITO**: herança no `supersede` e' overlay na side-table de atencao
+  (classe/prazo/motivo migram para `new`, registro de `old` fecha, sem
+  `set_ttl` e sem apagar; `new` com foco aberto prevalece; `old` ackada nao
+  herda).
+- **5 — FEITO (opt-in, escolha do dono)**: `NEURAL_SGDB_MAINTENANCE_MS`
+  (minimo 1000 ms) roda `expire_old` no loop do dono (nunca por peer);
+  `host_scheduler` continua disponivel no host. `decay` ficou FORA: sonda
+  mostrou `created_tick` logico (1,2,...) e `decay_importance(now=wall-ms)`
+  marca tudo `Decayed` de uma vez (mesma pegadinha do exemplo
+  `host_scheduler`, que passa wall-ms); `gc`/`compact`/`expire_ttl` apagam e
+  seguem explicitos. Corrigir a unidade do decay (relogio wall por meta) e'
+  divida aberta para decisao futura.

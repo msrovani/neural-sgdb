@@ -30,6 +30,25 @@ All notable changes to this project. Format based on
   LongMemEval-S: default 50 mantido (demo 500: default 0.848 vs 0 0.842;
   MiniLM 60 estratificado: default e 0 empatam em 0.950; 200 fica em 0.933).
   Ver `BENCHMARKS.md`.
+- **Escopo opt-in por cwd no servidor MCP**: `NEURAL_SGDB_SCOPE_FROM_CWD=1`
+  deriva `project/<slug>` do nome da pasta do cwd quando
+  `NEURAL_SGDB_DEFAULT_SCOPE` está ausente/vazio; tool com `scope` explícito
+  continua vencendo e no broker o dono decide. `project_scope_from_path` /
+  `resolve_default_scope` com testes.
+- **Herança de atenção no `supersede` (overlay com prazo, sem apagar)**: se
+  `old` tem atenção aberta, ela migra para `new` (mesma classe, `set_tick`,
+  `due_at`, motivo; `ack_tick=0`) e o registro de `old` fecha (`ack_tick` >
+  0); se `new` já tem foco aberto, o dele prevalece; `old` ackada não herda;
+  `old` continua `Superseded`, sem `set_ttl` físico e sem tocar `expire_ttl`.
+  Testes `supersede_inherits_open_attention_without_ttl` e
+  `supersede_keeps_existing_new_attention_and_ignores_acked_old`.
+- **Manutenção automática opt-in no dono do DB**:
+  `NEURAL_SGDB_MAINTENANCE_MS=N` (mínimo efetivo 1000 ms; 0/ausente/inválido
+  desliga) roda `expire_old` (marca `Invalidated`, nunca apaga) no loop do
+  processo dono — nunca por peer; `decay`/`expire_ttl`/`gc`/`compact` ficam
+  explícitos (host scheduler/`curate`) porque `decay_importance(now)` compara
+  `created_tick` lógico com `half_life_ms` e TTL/GC apagam. `host_scheduler`
+  segue disponível.
 
 ### Corrigido
 

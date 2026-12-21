@@ -239,6 +239,80 @@ fn parse_tie_margin(text: &str) -> Option<u32> {
     text.trim().parse().ok()
 }
 
+/// Item 3 (opt-in): `NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva o escopo default do
+/// nome da pasta do cwd (`project/<slug>`), SOMENTE quando
+/// `NEURAL_SGDB_DEFAULT_SCOPE` esta ausente/vazio. Tool que manda `scope`
+/// explicito continua vencendo (`resolve_scope_param`). No broker quem decide
+/// o default e' o processo dono (o cwd do peer nao viaja).
+fn parse_scope_from_cwd(text: &str) -> bool {
+    text.trim() == "1"
+}
+
+/// Slug ASCII minusculo da pasta: `[A-Za-z0-9_-]` normaliza para minusculo, o
+/// resto vira `-`, trim de `-` nas pontas. `None` se vazio (ex.: raiz).
+fn project_scope_from_path(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    let mut slug = String::new();
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' || lower == '-' {
+            slug.push(lower);
+        } else {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        None
+    } else {
+        Some(format!("project/{slug}"))
+    }
+}
+
+/// Prioridade do escopo default no boot: `NEURAL_SGDB_DEFAULT_SCOPE` nao vazio
+/// vence; senao `NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva do cwd; senao nenhum
+/// (global).
+fn resolve_default_scope(
+    default_scope: Option<&str>,
+    scope_from_cwd: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(s) = default_scope.filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if parse_scope_from_cwd(scope_from_cwd.unwrap_or("")) {
+        return cwd.and_then(project_scope_from_path);
+    }
+    None
+}
+
+/// Item 5 (opt-in): `NEURAL_SGDB_MAINTENANCE_MS` = intervalo da manutencao
+/// automatica do DONO em ms. Ausente/0/invalido = desligado; < 1000 ms e'
+/// elevado a 1000 (env errada nao vira laco quente).
+fn parse_maintenance_ms(text: Option<&str>) -> u64 {
+    match text.and_then(|t| t.trim().parse::<u64>().ok()) {
+        Some(v) if v > 0 => v.max(1_000),
+        _ => 0,
+    }
+}
+
+/// Manutencao automatica do dono (item 5): SO ops leves e nao destrutivas.
+/// `expire_old` marca Invalidated (nunca apaga). `decay` fica FORA porque
+/// `created_tick`/`last_reinforced` sao ticks logicos e `decay_importance(now)`
+/// compara a idade com `half_life_ms` — passar wall-ms marca tudo `Decayed` de
+/// uma vez. `expire_ttl`/`gc`/`compact` apagam ou reescrevem — continuam
+/// explicitos (host scheduler / `curate`). Roda so no loop do dono, nunca por
+/// pedido de peer.
+fn run_owner_maintenance(db: &mut Sgdb, now_ms: u64) {
+    match db.expire_old(now_ms) {
+        Ok(n) if n > 0 => {
+            eprintln!("[neural-sgdb] manutencao auto: expire_old invalidou {n} memoria(s)");
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("[neural-sgdb] manutencao auto: expire_old falhou: {e}"),
+    }
+}
+
 /// Rotas de vetor citadas na mensagem de erro (P0.1) — antes so citava `demo`,
 /// escondendo `local`/`embedder_http`/`nsgdb-embed`.
 const VECTOR_ROUTES: &str = "passe `embedding` no payload, ou configure um host embedder: \
@@ -2959,10 +3033,16 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Ok(scope) = std::env::var("NEURAL_SGDB_DEFAULT_SCOPE") {
-        if !scope.is_empty() {
-            db.set_default_scope(Some(scope));
-        }
+    // Escopo default: env explicita vence; senao opt-in pelo cwd (item 3).
+    let default_scope_env = std::env::var("NEURAL_SGDB_DEFAULT_SCOPE").ok();
+    let scope_from_cwd_env = std::env::var("NEURAL_SGDB_SCOPE_FROM_CWD").ok();
+    let cwd_at_boot = std::env::current_dir().ok();
+    if let Some(scope) = resolve_default_scope(
+        default_scope_env.as_deref(),
+        scope_from_cwd_env.as_deref(),
+        cwd_at_boot.as_deref(),
+    ) {
+        db.set_default_scope(Some(scope));
     }
     // Margem de empate do state-first calibrável pelo host (D9): o valor
     // certo depende do corpus, então é configuração, não constante.
@@ -3055,8 +3135,41 @@ fn main() {
     // de linha NÃO protege profundidade: quem protege é o limite de recursão
     // do `serde_json` (128), coberto pelo teste de depth-limit.
     let mut stdin_closed = false;
+    let maintenance_ms =
+        parse_maintenance_ms(std::env::var("NEURAL_SGDB_MAINTENANCE_MS").ok().as_deref());
+    if maintenance_ms > 0 {
+        eprintln!(
+            "[neural-sgdb] manutencao automatica do dono: expire_old a cada {maintenance_ms} ms (so o dono; peers nao disparam)"
+        );
+    }
+    let wall_now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    let mut next_maintenance_ms = if maintenance_ms > 0 {
+        wall_now_ms().saturating_add(maintenance_ms)
+    } else {
+        0
+    };
     'linhas: loop {
-        let (peer, read) = match inbound_rx.recv() {
+        if maintenance_ms > 0 {
+            let now = wall_now_ms();
+            if now >= next_maintenance_ms {
+                run_owner_maintenance(&mut db, now);
+                next_maintenance_ms = now.saturating_add(maintenance_ms);
+            }
+        }
+        let received = if maintenance_ms == 0 {
+            inbound_rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            let wait = next_maintenance_ms.saturating_sub(wall_now_ms()).max(1);
+            inbound_rx.recv_timeout(std::time::Duration::from_millis(wait))
+        };
+        let (peer, read) = match received {
             Ok(Inbound::Stdin(read)) => (None, read),
             Ok(Inbound::BrokerLine { peer, line }) => (Some(peer), line),
             Ok(Inbound::PeerClosed) => {
@@ -3067,6 +3180,7 @@ fn main() {
                 }
                 continue 'linhas;
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue 'linhas,
             Err(_) => break 'linhas,
         };
         if let LineIn::Eof = &read {
@@ -6541,6 +6655,74 @@ mod tests {
         assert_eq!(parse_tie_margin(""), None);
         assert_eq!(parse_tie_margin("abc"), None);
         assert_eq!(parse_tie_margin("-1"), None);
+    }
+
+    #[test]
+    fn scope_from_cwd_derives_slug_and_precedence() {
+        use std::path::Path;
+        assert_eq!(
+            project_scope_from_path(Path::new("/home/u/neural-sgdb")).as_deref(),
+            Some("project/neural-sgdb")
+        );
+        assert_eq!(
+            project_scope_from_path(Path::new("/home/u/My Project!")).as_deref(),
+            Some("project/my-project")
+        );
+        assert_eq!(
+            project_scope_from_path(Path::new("/tmp/Repo_2.x")).as_deref(),
+            Some("project/repo_2-x")
+        );
+        assert_eq!(project_scope_from_path(Path::new("/")), None);
+        assert_eq!(
+            project_scope_from_path(Path::new("/tmp/--")).as_deref(),
+            None
+        );
+        assert!(parse_scope_from_cwd("1"));
+        assert!(parse_scope_from_cwd(" 1 "));
+        assert!(!parse_scope_from_cwd("0"));
+        assert!(!parse_scope_from_cwd("true"));
+        assert!(!parse_scope_from_cwd(""));
+        let cwd = Path::new("/home/u/neural-sgdb");
+        // DEFAULT_SCOPE vence o cwd
+        assert_eq!(
+            resolve_default_scope(Some("project/outro"), Some("1"), Some(cwd)).as_deref(),
+            Some("project/outro")
+        );
+        // sem DEFAULT_SCOPE e opt-in ligado: deriva do cwd
+        assert_eq!(
+            resolve_default_scope(None, Some("1"), Some(cwd)).as_deref(),
+            Some("project/neural-sgdb")
+        );
+        // opt-in desligado / env vazia = sem default (global)
+        assert_eq!(resolve_default_scope(None, Some("0"), Some(cwd)), None);
+        assert_eq!(resolve_default_scope(Some(""), None, Some(cwd)), None);
+    }
+
+    #[test]
+    fn maintenance_env_and_owner_only_expire_old() {
+        assert_eq!(parse_maintenance_ms(None), 0);
+        assert_eq!(parse_maintenance_ms(Some("")), 0);
+        assert_eq!(parse_maintenance_ms(Some("0")), 0);
+        assert_eq!(parse_maintenance_ms(Some("abc")), 0);
+        assert_eq!(parse_maintenance_ms(Some("500")), 1_000, "minimo 1000 ms");
+        assert_eq!(parse_maintenance_ms(Some(" 5000 ")), 5_000);
+        // Manutencao do dono: expira janela vencida (marca Invalidated) sem apagar.
+        let mut db = Sgdb::open(neural_sgdb::InMemory::new()).unwrap();
+        db.remember_semantic("vence", "texto vencido", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.remember_semantic("fica", "texto vivo", &[1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        db.set_validity("md/L4/vence", 0, 100).unwrap();
+        run_owner_maintenance(&mut db, 1_000);
+        assert_eq!(
+            db.get_state("md/L4/vence").unwrap(),
+            MemoryState::Invalidated
+        );
+        assert_eq!(db.get_state("md/L4/fica").unwrap(), MemoryState::Active);
+        assert!(
+            db.meta("md/L4/vence").unwrap().is_some(),
+            "expire_old nao apaga"
+        );
     }
 
     #[test]

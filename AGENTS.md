@@ -111,8 +111,14 @@ desde a 1.7.4 corrigida); **7** medido (default 50 mantido: demo 500 0.848
 vs margem 0 0.842; MiniLM 60 estratificado default=0 0.950, margem 200
 0.933); **2** feito (`--doctor`/`--status` sem abrir DB); **8** baratos
 feitos (teto 32 peers, `.broker` 0600 Unix, proxy recusa contrato
-divergente, erro aponta `--doctor`); **9b** decidido: overlay de prazo sem
-apagar.
+divergente, erro aponta `--doctor`); **9b** feito (overlay de prazo sem
+apagar: atencao aberta de `old` migra para `new`; registro antigo fecha; sem
+TTL fisico); **3** feito como opt-in (`NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva
+`project/<pasta-do-cwd>` quando `NEURAL_SGDB_DEFAULT_SCOPE` esta ausente);
+**5** feito como opt-in (`NEURAL_SGDB_MAINTENANCE_MS` no dono roda so
+`expire_old`; `decay` ficou fora porque `created_tick` e' tick logico e
+`decay_importance(now)` compara com ms — wall-ms decai tudo de uma vez;
+`expire_ttl`/`gc`/`compact` seguem explicitos).
 
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 

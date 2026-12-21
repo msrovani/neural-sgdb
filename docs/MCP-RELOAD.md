@@ -46,6 +46,8 @@ Se ambos definem `neural-sgdb`, o comportamento depende da versão do Cursor —
 | `NEURAL_SGDB_DB` | `.nsgdb/memory.db` | Persistência |
 | `NEURAL_SGDB_EMBEDDER` | unset (`none`) | Só `demo` se você **pedir** o trigrama; senão L3 lexical |
 | `NEURAL_SGDB_DEFAULT_SCOPE` | `project/neural-sgdb` | Scope quando tool omite `scope` |
+| `NEURAL_SGDB_SCOPE_FROM_CWD` | unset | `1` deriva `project/<pasta-do-cwd>` se `NEURAL_SGDB_DEFAULT_SCOPE` estiver ausente/vazio |
+| `NEURAL_SGDB_MAINTENANCE_MS` | unset | Intervalo (ms, minimo 1000) do `expire_old` automatico no dono; 0/ausente desliga |
 
 ## Core (não só MCP)
 

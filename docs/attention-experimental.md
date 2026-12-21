@@ -65,6 +65,18 @@ nao deriva um do outro.
 `overdue`; senao `open`. Nao existe job de expiracao: nada e' escrito na
 leitura, entao nao ha escrita concorrente nem perda de idempotencia.
 
+### Sucessao (`supersede`) — heranca em overlay
+
+Quando `old` tem atencao ABERTA (`ack_tick == 0`) e `supersede(old, new)`
+liga a sucessora, a pendencia migra para `new` na side-table (overlay com
+prazo): copia `class`, `set_tick`, `due_at` e `reason` com `ack_tick = 0`.
+O registro de `old` e' fechado no mesmo passo (`ack_tick` = tick local
+corrente), entao nunca ha dois registros abertos para a mesma pendencia.
+`old` continua existindo como `Superseded` (historico) e NADA e' apagado;
+nao se usa `set_ttl` fisico. Se `new` ja tem atencao aberta, ela prevalece
+(e o registro de `old` ainda fecha). Atencao ja ackada em `old` nao e'
+herdada.
+
 ### Wire (`ATN1`)
 
 `sys/attention/<storage_key>`, header de 32B:
