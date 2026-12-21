@@ -6,7 +6,12 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
-Nada em arvore.
+### Adicionado
+
+- **`NEURAL_SGDB_TIE_MARGIN`** no servidor MCP: o host calibra a margem de
+  empate do state-first (`Sgdb::set_tie_margin`) sem recompilar; valor ausente
+  ou não numérico mantém o default de 50 (≈0,005 de cosseno). Nenhuma mudança
+  de wire e nenhum ranking default alterado (`parse_tie_margin` com teste).
 
 ## [1.8.5] - 2026-12-18 (compartilhamento entre instancias MCP no mesmo DB)
 

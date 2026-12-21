@@ -233,6 +233,12 @@ fn is_real_embedder(label: &str) -> bool {
     !label.is_empty() && label != "none" && label != "demo"
 }
 
+/// Margem de empate do state-first vinda do ambiente (D9):
+/// `NEURAL_SGDB_TIE_MARGIN`; ausente ou não numérica = default do core.
+fn parse_tie_margin(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
 /// Rotas de vetor citadas na mensagem de erro (P0.1) — antes so citava `demo`,
 /// escondendo `local`/`embedder_http`/`nsgdb-embed`.
 const VECTOR_ROUTES: &str = "passe `embedding` no payload, ou configure um host embedder: \
@@ -2788,6 +2794,13 @@ fn main() {
     if let Ok(scope) = std::env::var("NEURAL_SGDB_DEFAULT_SCOPE") {
         if !scope.is_empty() {
             db.set_default_scope(Some(scope));
+        }
+    }
+    // Margem de empate do state-first calibrável pelo host (D9): o valor
+    // certo depende do corpus, então é configuração, não constante.
+    if let Ok(text) = std::env::var("NEURAL_SGDB_TIE_MARGIN") {
+        if let Some(margin) = parse_tie_margin(&text) {
+            db.set_tie_margin(Some(margin));
         }
     }
     // TTL é promessa explícita do host ("expira às X"): no OPEN da sessão,
@@ -6311,6 +6324,15 @@ mod tests {
         drop(guard);
         assert!(!path.exists(), "guard remove o .broker");
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn tie_margin_from_env_text() {
+        assert_eq!(parse_tie_margin("0"), Some(0));
+        assert_eq!(parse_tie_margin(" 200 "), Some(200));
+        assert_eq!(parse_tie_margin(""), None);
+        assert_eq!(parse_tie_margin("abc"), None);
+        assert_eq!(parse_tie_margin("-1"), None);
     }
 
     #[test]

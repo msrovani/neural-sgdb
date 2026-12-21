@@ -18,6 +18,7 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Preview (v1.2.0) | `recall(max_payload_bytes=N)` corta o text de cada hit em N bytes (marca `…`); default full |
 | Stale report (v1.2.0) | `health(view=tensions)` inclui `stale_candidates` (mesma entidade + jaccard ≥ 0.7) — report, o host decide |
 | Snapshot idx (v1.1.29+) | `NEURAL_SGDB_INDEX_SNAPSHOT=off\|auto\|always` (default off); auto-persist metrics-gated (v1.2.0): writes ≥ `MAX(8, open_rebuild_ms_last)` |
+| Margem state-first (D9) | `NEURAL_SGDB_TIE_MARGIN=N` (default 50 ≈ 0,005 de cosseno; `0` = só score exato). Dentro da faixa de empate a memória mais recente vence; entre faixas o conteúdo domina |
 | Recall default | **lexical** (ADR-0008). Cosine: `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
 | Embedder host | unset = none; `NEURAL_SGDB_EMBEDDER=demo` = trigrama explícito (**não** semântico) |
 | Write sem vetor | `remember(text=)` → **L3** (`remember_text_with`); L4 só com `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
