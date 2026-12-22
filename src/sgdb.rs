@@ -13945,6 +13945,54 @@ mod tests {
         assert!(hits[1].key.ends_with("/B"));
     }
 
+    /// A20/C4: mede o gap de score entre o valor ANTIGO e o NOVO do mesmo
+    /// fato, ambos ATIVOS (ADD-only), para calibrar `NEURAL_SGDB_TIE_MARGIN`.
+    ///
+    /// Sonda, não gate de claim: o número impresso é a distância em u32
+    /// (`dist*10000`, a escala do state-first). `delta_u32 > margem` significa
+    /// que o antigo vence por conteúdo mesmo com o novo tendo tick maior.
+    #[test]
+    fn tie_margin_do_fato_reescrito_e_medido() {
+        let opts = || RememberOptions {
+            scope: None,
+            entities: &["probe/fato"],
+            content_type: None,
+            scope_dims: None,
+            model_id: None,
+            index_key: false,
+        };
+        let mut db = Sgdb::open(InMemory::new()).unwrap();
+        db.remember_text_with("fato-old", "a capital do Brasil e Brasilia", opts())
+            .unwrap();
+        db.remember_text_with("fato-new", "a capital do Brasil e Rio de Janeiro", opts())
+            .unwrap();
+        let hits = db.recall_lexical("qual e a capital do Brasil", 10).unwrap();
+        let dist = |suf: &str| {
+            hits.iter()
+                .find(|h| h.key.ends_with(suf))
+                .map(|h| h.dist)
+        };
+        let (d_old, d_new) = (dist("fato-old"), dist("fato-new"));
+        println!(
+            "ordem={:?} dist_old={d_old:?} dist_new={d_new:?}",
+            hits.iter().map(|h| &h.key).collect::<Vec<_>>()
+        );
+        let (Some(d_old), Some(d_new)) = (d_old, d_new) else {
+            panic!("os dois hits do fato devem existir com dist");
+        };
+        assert!(d_old.is_finite() && d_new.is_finite());
+        // Positivo = o ANTIGO pontua melhor; a margem precisa cobri-lo para o
+        // tick maior do novo decidir.
+        let delta_u32 = ((d_new - d_old) * 10_000.0).round() as i64;
+        let vencedor = hits
+            .first()
+            .map(|h| if h.key.ends_with("fato-new") { "novo" } else { "antigo" })
+            .unwrap_or("nenhum");
+        println!(
+            "delta_u32={delta_u32} margem_default={SCORE_TIE_MARGIN} vencedor_default={vencedor}"
+        );
+    }
+
     #[test]
     fn state_first_no_provenance_tick_is_zero() {
         // Doc sem meta (pré-v0.6) → tick=0 → atrás de qualquer hit com meta
