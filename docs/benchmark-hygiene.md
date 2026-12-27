@@ -38,5 +38,8 @@ parte do protocolo, não um detalhe.
 ## Implementação corrente
 - `examples/bench.rs`: imprime `embedding-model: none (synthetic)` no cabeçalho.
 - MCP: `health.semantic_ready`/`retrieval_default` e `era_report` expõem a era.
-- `scripts/install-embedding.ps1` provê o modelo real (via B) com `model_id`
-  fixo — a medição com modelo real DEVE usar o label `multilingual`/`candle`.
+- `scripts/install-embedding.ps1` + `scripts/ollama_embed_server.py` configuram
+  um embedder HTTP real (ex.: Ollama `qwen3-embedding:0.6b`, 1024-dim) e
+  declaram o `model_id` da era via `NEURAL_SGDB_EMBEDDER_MODEL_ID`; a medição
+  com modelo real deve usar o MESMO modelo/dim dos dois lados
+  (`health(view=era)`).

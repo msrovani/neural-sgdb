@@ -93,7 +93,7 @@ derivado** (`index_fingerprint`, ADR-0011) + **recall adaptativo** (ADR-0012) +
 agêntico** (v1.2.0). Extensão de browser / Store **estacionadas**. Crate em
 `Cargo.toml`: **1.8.5**.
 
-- `cargo test --lib` on host: **538** (p2p **554**, no_std **450**; `multi_agent` **21**)
+- `cargo test --lib` on host: **541** (p2p **557**, no_std **453**; `multi_agent` **21**)
 - hot test MCP: **258/0**; `agent_protocol`: **25/0**
 - `cargo check --no-default-features --target x86_64-unknown-none`: **clean**
 - **Concorrência** (`bench_concurrent`, Gap 0 do seekdb): mediana sub-ms em
@@ -297,8 +297,14 @@ claude mcp add neural-sgdb -- /path/to/neural-sgdb/scripts/mcp-server.sh
 
 ⚠️ Launchers do **not** set `NEURAL_SGDB_EMBEDDER`. Unset = no host embedder
 (lexical L3). `=demo` is an explicit trigram hash, **not** cosine semantics.
-For real semantic recall, pass `embedding=` (same model on write and query)
-or see [`examples/embedder_http.rs`](examples/embedder_http.rs).
+For real semantic recall, configure an HTTP host embedder:
+`NEURAL_SGDB_EMBEDDER=http` + `NEURAL_SGDB_EMBEDDER_URL=http://host:port`
+(`POST /embed`), optionally `NEURAL_SGDB_EMBEDDER_MODEL_ID`; the Windows
+installer is [`scripts/install-embedding.ps1`](scripts/install-embedding.ps1)
+with the stdlib Ollama bridge
+[`scripts/ollama_embed_server.py`](scripts/ollama_embed_server.py). Or pass
+`embedding=` (same model on write and query) — see
+[`examples/embedder_http.rs`](examples/embedder_http.rs).
 
 ## Benchmarks
 

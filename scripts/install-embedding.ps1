@@ -1,252 +1,440 @@
 <#
 .SYNOPSIS
-  Instala embedding LOCAL (via B - modelo in-process) no neural-sgdb, para o
-  user/LLM/IDE. Respeita as premissas: zero-dep no lib, no_std intacto,
-  core nunca gera vetor (ADR-0002/0008/0007) - o installer so PROVISIONA o
-  crate host `crates/nsgdb-embed` + a config do host.
+  Configura um embedder de host REAL (HTTP) para o MCP neural-sgdb.
 
 .DESCRIPTION
+  O core nunca gera embeddings (ADR-0008): o MCP fala o contrato HTTP/1.1
+
+      POST /embed {"text": "..."}  ->  {"embedding": [...]}
+
+  quando `NEURAL_SGDB_EMBEDDER=http` + `NEURAL_SGDB_EMBEDDER_URL=http://host:port`.
+
+  Modos:
+    - `ollama` (default): modelo local do Ollama (default `qwen3-embedding:0.6b`,
+      1024 dims) atras do bridge stdlib `scripts/ollama_embed_server.py`
+      (traduz `POST /embed` -> Ollama `POST /api/embed`), em
+      `http://127.0.0.1:8792`.
+    - `http`: endpoint HTTP ja existente (`-EmbedderUrl`).
+
   Fluxo (idempotente):
-    1. Pergunta se o user/LLM quer instalar embedding local (via B).
-    2. Checa dependencias: toolchain (dlltool/clang), rede, modelo baixado,
-       build candle.
-    3. Instala o que der: toolchain (winget/choco mingw, se admin+rede),
-       modelo (HF: tokenizer.json + model.safetensors), `cargo build
-       --features candle`.
-    4. Adequa o host: `NEURAL_SGDB_EMBEDDER=<label>` no launcher
-       (scripts/mcp-server.ps1) e nas configs do IDE (.opencode/opencode.json,
-       .cursor/mcp.json). O `model_id` da era e declarado pelo MCP
-       (embedder_model_id_for) - mesmo-modelo na escrita e busca (ADR-0007).
-    5. Smoke: roda o demo do crate host (dimensao/era) e, se houver binario
-       MCP, `health` via JSON-RPC.
-  Se algo estiver bloqueado (offline / sem toolchain / sem admin), REPORTa com
-  clareza e encerra com codigo != 0 - NUNCA quebra em silencio.
+    1. Diagnostica Ollama/modelo e o endpoint (ou sobe o bridge com
+       -StartBridge / -InstallStartup).
+    2. Probe real `POST /embed` (exige 1..4096 floats finitos).
+    3. Configura `NEURAL_SGDB_EMBEDDER=http`, `NEURAL_SGDB_EMBEDDER_URL` e
+       `NEURAL_SGDB_EMBEDDER_MODEL_ID` no launcher (`scripts/mcp-server.ps1`)
+       e nas configs do IDE (`.opencode/opencode.json`, `.cursor/mcp.json`).
+       O `model_id` da era (MDM1 v7) evita `mixed_models` no `era_report`.
+    4. Smoke final do endpoint configurado.
 
-.PARAMETER Yes / No
-  Pula a pergunta interativa (assume sim / nao).
+  Se algo estiver bloqueado (offline, Ollama fora, modelo ausente sem -Pull,
+  endpoint invalido), REPORTa e sai != 0 - nunca quebra em silencio.
 
-.PARAMETER CheckOnly
-  So diagnostica e reporta o que falta; nao muda nada (util em CI/offline).
+.PARAMETER Mode
+  `ollama` (default) ou `http`.
 
-.PARAMETER EmbedderLabel
-  Rotulo do embedder a configurar. Default: `multilingual`
-  (paraphrase-multilingual-MiniLM-L12-v2, 384-dim).
+.PARAMETER EmbedderUrl
+  URL base do endpoint. Default no modo ollama: `http://127.0.0.1:8792`.
 
-.PARAMETER ModelUrl
-  Base URL dos arquivos do modelo (tokenizer.json + model.safetensors).
-  Default: repositorio sentence-transformers do L12-v2.
+.PARAMETER OllamaUrl
+  Base do Ollama. Default: `$env:OLLAMA_HOST` ou `http://127.0.0.1:11434`.
+
+.PARAMETER OllamaModel
+  Modelo de embedding do Ollama. Default: `qwen3-embedding:0.6b`.
+
+.PARAMETER ModelId
+  `model_id` da era gravado no `remember`/`era_report`. Default no modo ollama:
+  `<modelo>-<dim>` (ex.: `qwen3-embedding-0.6b-1024`); no modo http vazio =
+  nao declara (o caller ainda pode passar `model_id=`).
+
+.PARAMETER Pull
+  Baixa o modelo do Ollama com `ollama pull` se faltar.
+
+.PARAMETER StartBridge
+  Sobe o bridge `scripts/ollama_embed_server.py` em background se o endpoint
+  nao estiver respondendo (modo ollama, endpoint loopback).
+
+.PARAMETER InstallStartup
+  Cria um atalho na pasta Startup do usuario para subir o bridge no logon
+  (modo ollama; tambem sobe agora se o endpoint ainda nao responder).
+
+.PARAMETER Python
+  Interpretador Python opcional (default: pythonw/python do PATH).
+
+.PARAMETER TimeoutSec
+  Timeout do probe `POST /embed` (primeira chamada pode carregar o modelo).
+
+.PARAMETER Yes / No / CheckOnly
+  Pula a pergunta interativa (sim / nao) ou so diagnostica sem alterar nada.
 #>
 param(
+  [ValidateSet("ollama", "http")]
+  [string]$Mode = "ollama",
+  [string]$EmbedderUrl = "",
+  [string]$OllamaUrl = "",
+  [string]$OllamaModel = "qwen3-embedding:0.6b",
+  [string]$ModelId = "",
+  [switch]$Pull,
+  [switch]$StartBridge,
+  [switch]$InstallStartup,
+  [string]$Python = "",
+  [int]$TimeoutSec = 180,
   [switch]$Yes,
   [switch]$No,
-  [switch]$CheckOnly,
-  [string]$EmbedderLabel = "multilingual",
-  [string]$ModelUrl = "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/main/"
+  [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$ModelId = "paraphrase-multilingual-MiniLM-L12-v2-384"
-$Dim = 384
-$ModelDir = Join-Path $Root "crates\nsgdb-embed\models\multilingual"
-$ModelFiles = @("model.safetensors", "tokenizer.json")
+$Bridge = Join-Path $Root "scripts\ollama_embed_server.py"
 $Launcher = Join-Path $Root "scripts\mcp-server.ps1"
 $OpencodeCfg = Join-Path $Root ".opencode\opencode.json"
 $CursorCfg = Join-Path $Root ".cursor\mcp.json"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Step([string]$m) { Write-Host "[install-embedding] $m" -ForegroundColor Cyan }
+function Write-Warn([string]$m) { Write-Host "[install-embedding] AVISO: $m" -ForegroundColor Yellow }
 function Write-Err([string]$m) { [Console]::Error.WriteLine("[install-embedding] ERRO: $m") }
 
-function Test-Admin {
-  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-  $p = New-Object Security.Principal.WindowsPrincipal($id)
-  return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Normalize-BaseUrl([string]$u, [string]$Default) {
+  $v = if ($u) { $u.Trim() } else { "" }
+  if (-not $v) { $v = $Default }
+  if (-not $v) { return "" }
+  $v = $v.TrimEnd("/")
+  if ($v -notmatch "^https?://") { $v = "http://$v" }
+  return $v
 }
 
-function Test-Network {
+function Get-UrlHost([string]$u) {
+  try { return ([Uri]$u).Host.ToLowerInvariant() } catch { return "" }
+}
+
+function Test-LoopbackUrl([string]$u) {
+  $h = Get-UrlHost $u
+  return ($h -eq "127.0.0.1" -or $h -eq "localhost" -or $h -eq "::1")
+}
+
+function Get-UrlPort([string]$u) {
+  try { return ([Uri]$u).Port } catch { return 0 }
+}
+
+function Get-OllamaStatus([string]$BaseUrl) {
+  $st = [pscustomobject]@{ Reachable = $false; Models = @(); Error = "" }
   try {
-    $r = Invoke-WebRequest -Uri "https://huggingface.co" -Method Head -TimeoutSec 8 -UseBasicParsing
-    return ($null -ne $r)
-  } catch { return $false }
-}
-
-function Get-RustcHost {
-  try {
-    $v = (& rustc -vV 2>$null | Out-String)
-    if ($v -match "host:\s*(\S+)") { return $Matches[1] }
-  } catch {}
-  return "unknown"
-}
-
-function Get-ToolchainReport {
-  $rustcHost = Get-RustcHost
-  $hasDlltool = $null -ne (Get-Command dlltool -ErrorAction SilentlyContinue)
-  $hasClang = $null -ne (Get-Command clang -ErrorAction SilentlyContinue)
-  $hasGnuClang = $null -ne (Get-Command x86_64-w64-mingw32-clang -ErrorAction SilentlyContinue)
-  # Candle (via B) precisa de toolchain C nativo: em host GNU o getrandom/cc
-  # usa dlltool; em gnullvm falta o linker mingw-clang; MSVC nao tem dlltool.
-  $blockers = @()
-  if ($rustcHost -like "*windows-gnu") { if (-not $hasDlltool) { $blockers += "dlltool ausente (binutils/mingw)" } }
-  if ($rustcHost -like "*windows-gnullvm") { if (-not ($hasGnuClang -or $hasClang)) { $blockers += "linker mingw-clang ausente" } }
-  return [pscustomobject]@{
-    RustcHost = $rustcHost
-    HasDlltool = $hasDlltool
-    HasClang = $hasClang
-    HasGnuClang = $hasGnuClang
-    Blockers = $blockers
+    $r = Invoke-RestMethod -Uri ($BaseUrl + "/api/tags") -Method Get -TimeoutSec 8
+    $st.Reachable = $true
+    $st.Models = @($r.models | ForEach-Object { $_.name })
+  } catch {
+    $st.Error = $_.Exception.Message
   }
+  return $st
 }
 
-function Get-ModelStatus {
-  $have = @()
-  foreach ($f in $ModelFiles) { if (Test-Path (Join-Path $ModelDir $f)) { $have += $f } }
-  return [pscustomobject]@{ Present = $have; Missing = @($ModelFiles | Where-Object { $_ -notin $have }) }
-}
-
-function Install-ToolchainIfNeeded([object]$tc, [bool]$network) {
-  if ($tc.Blockers.Count -eq 0) { return "ok" }
-  if (-not (Test-Admin)) { return "bloqueado: precisa de admin para instalar toolchain ($($tc.Blockers -join ', '))" }
-  if (-not $network) { return "bloqueado: offline - instale binutils/mingw manualmente ($($tc.Blockers -join ', '))" }
-  $winget = Get-Command winget -ErrorAction SilentlyContinue
-  if ($winget) {
-    Write-Step "instalando mingw via winget (admin)..."
-    & winget install -e --id MartinStorsjo.LLVM-Mingw 2>$null
-    if ($LASTEXITCODE -ne 0) { return "falha ao instalar mingw (winget exit $LASTEXITCODE)" }
-    return "ok"
+function Test-ModelPresent([string]$Model, [string[]]$Names) {
+  foreach ($n in $Names) {
+    if ($n -eq $Model) { return $true }
+    if ($Model -notmatch ":" -and $n.Split(":")[0] -eq $Model) { return $true }
   }
-  $choco = Get-Command choco -ErrorAction SilentlyContinue
-  if ($choco) {
-    Write-Step "instalando mingw via choco (admin)..."
-    & choco install mingw -y 2>$null
-    if ($LASTEXITCODE -ne 0) { return "falha ao instalar mingw (choco exit $LASTEXITCODE)" }
-    return "ok"
-  }
-  return "bloqueado: sem winget/choco - instale binutils/mingw manualmente"
+  return $false
 }
 
-function Download-Model([bool]$network) {
-  if (-not $network) { return "bloqueado: offline - baixe ${ModelId} manualmente para $ModelDir" }
-  New-Item -ItemType Directory -Path $ModelDir -Force | Out-Null
-  foreach ($f in $ModelFiles) {
-    $dst = Join-Path $ModelDir $f
-    if (Test-Path $dst) { continue }
-    Write-Step "baixando ${f}..."
-    try {
-      Invoke-WebRequest -Uri ($ModelUrl + $f) -OutFile $dst -TimeoutSec 300 -UseBasicParsing
-    } catch {
-      return "falha ao baixar ${f}: $($_.Exception.Message)"
+function Find-OllamaExe {
+  $c = Get-Command ollama -ErrorAction SilentlyContinue
+  if ($c) { return $c.Source }
+  $cand = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+  if (Test-Path $cand) { return $cand }
+  return $null
+}
+
+function Find-PythonExe([string]$Requested, [bool]$Windowless) {
+  if ($Requested) {
+    if (Test-Path $Requested) { return (Resolve-Path $Requested).Path }
+    return $null
+  }
+  $names = if ($Windowless) { @("pythonw", "python", "pyw", "py") } else { @("python", "pythonw", "py") }
+  foreach ($n in $names) {
+    $c = Get-Command $n -ErrorAction SilentlyContinue
+    if ($c -and $c.Source) {
+      if ($n -eq "python" -and $Windowless) {
+        $sibling = Join-Path (Split-Path -Parent $c.Source) "pythonw.exe"
+        if (Test-Path $sibling) { return $sibling }
+      }
+      return $c.Source
     }
   }
-  return "ok"
+  return $null
 }
 
-function Build-Candle {
-  Write-Step "buildando crates/nsgdb-embed --features candle..."
-  Push-Location $Root
+# Resposta de erro HTTP -> corpo/erro legivel (PS 5.1: stream em Exception.Response).
+function Read-ErrorBody($ErrRecord) {
+  $msg = ""
   try {
-    & cargo build --manifest-path (Join-Path $Root "crates\nsgdb-embed\Cargo.toml") --features candle 2>$null
-    if ($LASTEXITCODE -ne 0) { return "build candle falhou (exit $LASTEXITCODE) - veja o log" }
-  } finally { Pop-Location }
-  return "ok"
-}
-
-function Set-LauncherEnv {
-  # scripts/mcp-server.ps1: injeta $env:NEURAL_SGDB_EMBEDDER antes de `& $Exe`
-  if (Test-Path $Launcher) {
-    $txt = Get-Content $Launcher -Raw
-    if ($txt -notmatch "NEURAL_SGDB_EMBEDDER") {
-      $line = "`$env:NEURAL_SGDB_EMBEDDER = `"$EmbedderLabel`""
-      $txt = $txt -replace "(?m)(& \`$Exe)", "$line`r`n& `$Exe"
-      [System.IO.File]::WriteAllText($Launcher, $txt)
-      Write-Step "launcher scripts/mcp-server.ps1: NEURAL_SGDB_EMBEDDER=$EmbedderLabel"
-    } else {
-      Write-Step "launcher scripts/mcp-server.ps1: ja configurado"
-    }
-  }
-  foreach ($cfg in @($OpencodeCfg, $CursorCfg)) {
-    if (-not (Test-Path $cfg)) { continue }
-    $json = Get-Content $cfg -Raw | ConvertFrom-Json
-    $envMap = $null
-    if ($json.mcp -and $json.mcp.'neural-sgdb') { $envMap = $json.mcp.'neural-sgdb'.environment }
-    elseif ($json.mcpServers -and $json.mcpServers.'neural-sgdb') { $envMap = $json.mcpServers.'neural-sgdb'.env }
-    if ($null -ne $envMap) {
-      if ($null -eq $envMap.NEURAL_SGDB_EMBEDDER) {
-        $envMap.NEURAL_SGDB_EMBEDDER = $EmbedderLabel
-        $json | ConvertTo-Json -Depth 12 | Set-Content -Path $cfg -Encoding UTF8
-        Write-Step "${cfg}: NEURAL_SGDB_EMBEDDER=$EmbedderLabel"
-      } else {
-        Write-Step "${cfg}: ja configurado"
+    $resp = $ErrRecord.Exception.Response
+    if ($resp) {
+      $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+      $txt = $sr.ReadToEnd()
+      if ($txt) {
+        $msg = $txt
+        try {
+          $j = $txt | ConvertFrom-Json
+          if ($j.error) { $msg = [string]$j.error }
+        } catch {}
       }
     }
+  } catch {}
+  if (-not $msg) { $msg = $ErrRecord.Exception.Message }
+  return $msg
+}
+
+function Get-BridgeHealth([string]$BaseUrl) {
+  try {
+    $r = Invoke-RestMethod -Uri ($BaseUrl + "/health") -Method Get -TimeoutSec 4
+    return [pscustomobject]@{ Up = $true; Ok = ($r.ok -eq $true); Error = "" }
+  } catch {
+    if ($_.Exception.Response) {
+      return [pscustomobject]@{ Up = $true; Ok = $false; Error = (Read-ErrorBody $_) }
+    }
+    return [pscustomobject]@{ Up = $false; Ok = $false; Error = $_.Exception.Message }
   }
 }
 
-function Smoke {
-  Write-Step "smoke do crate host (demo)..."
-  & cargo run --quiet --manifest-path (Join-Path $Root "crates\nsgdb-embed\Cargo.toml") --example demo 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Err "smoke do demo falhou (exit $LASTEXITCODE)" }
-  else { Write-Step "demo ok (dimensao ${Dim}, fallback deterministico ativo ate o candle rodar)" }
+function Invoke-EmbedProbe([string]$BaseUrl, [int]$Timeout) {
+  $body = '{"text":"neural-sgdb embed probe"}'
+  $r = Invoke-RestMethod -Uri ($BaseUrl + "/embed") -Method Post -ContentType "application/json" -Body $body -TimeoutSec $Timeout
+  if ($null -eq $r.embedding) { throw "resposta sem campo embedding" }
+  $vals = @($r.embedding)
+  if ($vals.Count -lt 1) { throw "embedding vazio" }
+  if ($vals.Count -gt 4096) { throw "dimensionalidade $($vals.Count) > MAX_EMBEDDING_DIM (4096)" }
+  foreach ($x in $vals) {
+    $d = [double]$x
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { throw "embedding com valor nao-finito" }
+  }
+  return $vals.Count
 }
 
-# 1. pergunta
+function Start-Bridge([string]$OllamaBase, [string]$Model, [string]$BaseUrl) {
+  $py = Find-PythonExe $Python $false
+  if (-not $py) { return [pscustomobject]@{ Ok = $false; Error = "python nao encontrado no PATH; passe -Python <caminho>" } }
+  if (-not (Test-Path $Bridge)) { return [pscustomobject]@{ Ok = $false; Error = "bridge ausente: $Bridge" } }
+  $port = Get-UrlPort $BaseUrl
+  if ($port -le 0) { return [pscustomobject]@{ Ok = $false; Error = "URL sem porta: $BaseUrl" } }
+  $argList = @(('"{0}"' -f $Bridge), "--port", "$port", "--model", $Model, "--ollama-url", $OllamaBase)
+  $p = Start-Process -FilePath $py -ArgumentList $argList -WorkingDirectory $Root -WindowStyle Hidden -PassThru
+  Write-Step "bridge iniciado em background (pid $($p.Id)): http://127.0.0.1:$port -> $OllamaBase (model=$Model)"
+  for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 250
+    $h = Get-BridgeHealth $BaseUrl
+    if ($h.Up) {
+      if ($h.Ok) { return [pscustomobject]@{ Ok = $true; Error = "" } }
+      return [pscustomobject]@{ Ok = $false; Error = "bridge no ar mas /health falhou: $($h.Error)" }
+    }
+    if ($p.HasExited) {
+      return [pscustomobject]@{ Ok = $false; Error = "bridge encerrou no boot (exit $($p.ExitCode)); porta $port em uso?" }
+    }
+  }
+  return [pscustomobject]@{ Ok = $false; Error = "bridge nao ficou pronto em 15s" }
+}
+
+function Install-StartupShortcut([string]$OllamaBase, [string]$Model, [string]$BaseUrl) {
+  $py = Find-PythonExe $Python $true
+  if (-not $py) { return "pythonw/python nao encontrado; passe -Python <caminho>" }
+  $port = Get-UrlPort $BaseUrl
+  $startup = [Environment]::GetFolderPath("Startup")
+  if (-not $startup -or -not (Test-Path $startup)) { return "pasta Startup do usuario nao encontrada" }
+  $lnk = Join-Path $startup "neural-sgdb-ollama-embed.lnk"
+  $ws = New-Object -ComObject WScript.Shell
+  $sc = $ws.CreateShortcut($lnk)
+  $sc.TargetPath = $py
+  $sc.Arguments = ('"{0}" --port {1} --model "{2}" --ollama-url "{3}"' -f $Bridge, $port, $Model, $OllamaBase)
+  $sc.WorkingDirectory = $Root
+  $sc.WindowStyle = 7
+  $sc.Description = "neural-sgdb ollama embedding bridge"
+  $sc.Save()
+  return "ok:$lnk"
+}
+
+function Set-EnvField($Map, [string]$Name, [string]$Value) {
+  if ($Value) { $Map | Add-Member -Force -NotePropertyName $Name -NotePropertyValue $Value }
+  else { $Map.PSObject.Properties.Remove($Name) }
+}
+
+function Update-Launcher([string]$Url, [string]$Model) {
+  if (-not (Test-Path $Launcher)) { return "launcher ausente" }
+  $text = [System.IO.File]::ReadAllText($Launcher, [System.Text.Encoding]::UTF8)
+  $lines = @($text -split "\r?\n")
+  while ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq "") { $lines = @($lines[0..($lines.Count - 2)]) }
+  $kept = @($lines | Where-Object { $_ -notmatch '^\s*if \(-not \$env:NEURAL_SGDB_EMBEDDER(_URL|_MODEL_ID)?\)' })
+  $block = @(
+    'if (-not $env:NEURAL_SGDB_EMBEDDER) { $env:NEURAL_SGDB_EMBEDDER = "http" }',
+    ('if (-not $env:NEURAL_SGDB_EMBEDDER_URL) {{ $env:NEURAL_SGDB_EMBEDDER_URL = "{0}" }}' -f $Url)
+  )
+  if ($Model) {
+    $block += ('if (-not $env:NEURAL_SGDB_EMBEDDER_MODEL_ID) {{ $env:NEURAL_SGDB_EMBEDDER_MODEL_ID = "{0}" }}' -f $Model)
+  }
+  $idx = -1
+  for ($i = 0; $i -lt $kept.Count; $i++) {
+    if ($kept[$i] -match '^\s*& \$Exe\s*$') { $idx = $i; break }
+  }
+  if ($idx -lt 0) { return "launcher sem '& `$Exe'" }
+  $out = @()
+  if ($idx -gt 0) { $out += $kept[0..($idx - 1)] }
+  $out += $block
+  $out += $kept[$idx..($kept.Count - 1)]
+  [System.IO.File]::WriteAllText($Launcher, (($out -join "`r`n") + "`r`n"), $Utf8NoBom)
+  return "ok"
+}
+
+function Update-JsonConfig([string]$Path, [string]$Url, [string]$Model) {
+  if (-not (Test-Path $Path)) { return "ausente" }
+  $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+  $json = $raw | ConvertFrom-Json
+  $map = $null
+  if ($json.PSObject.Properties["mcp"] -and $json.mcp.PSObject.Properties["neural-sgdb"]) {
+    if ($null -ne $json.mcp."neural-sgdb".environment) { $map = $json.mcp."neural-sgdb".environment }
+  } elseif ($json.PSObject.Properties["mcpServers"] -and $json.mcpServers.PSObject.Properties["neural-sgdb"]) {
+    if ($null -ne $json.mcpServers."neural-sgdb".env) { $map = $json.mcpServers."neural-sgdb".env }
+  }
+  if ($null -eq $map) { return "sem bloco neural-sgdb" }
+  Set-EnvField $map "NEURAL_SGDB_EMBEDDER" "http"
+  Set-EnvField $map "NEURAL_SGDB_EMBEDDER_URL" $Url
+  Set-EnvField $map "NEURAL_SGDB_EMBEDDER_MODEL_ID" $Model
+  $txt = $json | ConvertTo-Json -Depth 12
+  [System.IO.File]::WriteAllText($Path, $txt, $Utf8NoBom)
+  return "ok"
+}
+
+# --- defaults / pergunta ------------------------------------------------
+if (-not $EmbedderUrl -and $Mode -eq "ollama") { $EmbedderUrl = "http://127.0.0.1:8792" }
+$EmbedderUrl = Normalize-BaseUrl $EmbedderUrl ""
+$ollamaDefault = if ($env:OLLAMA_HOST) { $env:OLLAMA_HOST } else { "http://127.0.0.1:11434" }
+$OllamaUrl = Normalize-BaseUrl $OllamaUrl $ollamaDefault
+
 if (-not $Yes -and -not $No -and -not $CheckOnly) {
-  $ans = Read-Host "Instalar embedding local (via B, ${ModelId})? [s/N]"
-  if ($ans -notmatch "^s|^sim|^y|^yes") { $No = $true }
+  $ans = Read-Host "Configurar embedder HTTP real (modo $Mode, $EmbedderUrl) para o MCP neural-sgdb? [s/N]"
+  if ($ans -notmatch "^(s|sim|y|yes)$") { $No = $true }
 }
-
 if ($No) {
-  Write-Step "sem embedding local. Default lexical (ADR-0008) permanece. Nada mudou."
+  Write-Step "nada foi alterado. Default lexical (ADR-0008) permanece."
   exit 0
 }
+if (-not $EmbedderUrl) {
+  Write-Err "modo http exige -EmbedderUrl http://host:port (ex.: http://127.0.0.1:8791). Nada foi alterado."
+  exit 2
+}
 
-# 2. diagnostico (sempre)
-Write-Step "diagnostico..."
-$admin = Test-Admin
-$network = Test-Network
-$tc = Get-ToolchainReport
-$model = Get-ModelStatus
-Write-Step "  rustc host      : $($tc.RustcHost)"
-Write-Step "  dlltool         : $($tc.HasDlltool) | clang: $($tc.HasClang) | mingw-clang: $($tc.HasGnuClang)"
-Write-Step "  toolchain       : $(if ($tc.Blockers.Count) { $tc.Blockers -join '; ' } else { 'ok' })"
-Write-Step "  rede            : $network"
-Write-Step "  modelo presente : $($model.Present -join ', ') | faltando: $($model.Missing -join ', ')"
-Write-Step "  admin           : $admin"
+Write-Step "modo=$Mode endpoint=$EmbedderUrl timeout=${TimeoutSec}s"
 
-if ($CheckOnly) {
-  if ($tc.Blockers.Count -gt 0) {
-    Write-Err "BLOQUEADO por toolchain: $($tc.Blockers -join '; ')."
-    Write-Err "Solucao: instalar binutils/mingw (winget/choco, admin+rede) OU buildar o candle em Linux/CI. Nada foi alterado."
-    exit 3
+# --- diagnostico Ollama (modo ollama) -----------------------------------
+if ($Mode -eq "ollama") {
+  Write-Step "diagnostico Ollama em $OllamaUrl (modelo $OllamaModel)..."
+  $ost = Get-OllamaStatus $OllamaUrl
+  if (-not $ost.Reachable) {
+    Write-Err "Ollama inacessivel em ${OllamaUrl}: $($ost.Error). Suba o Ollama e rode de novo (ou use -Mode http). Nada foi alterado."
+    exit 5
   }
-  if ($model.Missing.Count -gt 0) {
-    Write-Err "Modelo incompleto em $ModelDir. Nada foi alterado."
+  $hasModel = Test-ModelPresent $OllamaModel $ost.Models
+  Write-Step "  Ollama ok; modelos: $($ost.Models -join ', ')"
+  Write-Step "  modelo $OllamaModel presente: $hasModel"
+  if (-not $hasModel) {
+    if ($Pull -and -not $CheckOnly) {
+      $ollamaExe = Find-OllamaExe
+      if (-not $ollamaExe) {
+        Write-Err "ollama.exe nao encontrado para -Pull; rode 'ollama pull $OllamaModel' manualmente. Nada foi alterado."
+        exit 5
+      }
+      Write-Step "baixando modelo: ollama pull $OllamaModel ..."
+      & $ollamaExe pull $OllamaModel
+      if ($LASTEXITCODE -ne 0) { Write-Err "ollama pull falhou (exit $LASTEXITCODE). Nada foi alterado."; exit 5 }
+      $ost = Get-OllamaStatus $OllamaUrl
+      if (-not (Test-ModelPresent $OllamaModel $ost.Models)) {
+        Write-Err "modelo $OllamaModel continua ausente depois do pull. Nada foi alterado."
+        exit 5
+      }
+    } else {
+      Write-Err "modelo $OllamaModel ausente no Ollama. Rode 'ollama pull $OllamaModel' (ou de novo com -Pull). Nada foi alterado."
+      exit 5
+    }
+  }
+}
+
+# --- endpoint: probe / sobe bridge --------------------------------------
+$dim = 0
+try {
+  $dim = Invoke-EmbedProbe $EmbedderUrl $TimeoutSec
+} catch {
+  $probeErr = Read-ErrorBody $_
+  if ($Mode -eq "ollama" -and -not $CheckOnly -and ($StartBridge -or $InstallStartup)) {
+    if (-not (Test-LoopbackUrl $EmbedderUrl)) {
+      Write-Err "so da para subir o bridge local em URL loopback (recebido $EmbedderUrl). Nada foi alterado."
+      exit 4
+    }
+    Write-Step "endpoint ainda nao responde ($probeErr); subindo bridge..."
+    $b = Start-Bridge $OllamaUrl $OllamaModel $EmbedderUrl
+    if (-not $b.Ok) { Write-Err "bridge falhou: $($b.Error). Nada foi alterado."; exit 4 }
+    try {
+      $dim = Invoke-EmbedProbe $EmbedderUrl $TimeoutSec
+    } catch {
+      Write-Err "endpoint $EmbedderUrl nao passou no probe POST /embed: $(Read-ErrorBody $_). Nada foi alterado."
+      exit 4
+    }
+  } else {
+    if ($CheckOnly) {
+      Write-Err "endpoint $EmbedderUrl nao respondeu ao probe POST /embed: $probeErr"
+      if ($Mode -eq "ollama" -and (Test-LoopbackUrl $EmbedderUrl)) {
+        Write-Err "suba o bridge: python scripts/ollama_embed_server.py --port $(Get-UrlPort $EmbedderUrl) --model $OllamaModel"
+      }
+      exit 4
+    }
+    Write-Err "endpoint $EmbedderUrl nao passou no probe POST /embed: $probeErr. Nada foi alterado."
     exit 4
   }
-  Write-Step "CheckOnly: tudo presente (toolchain+modelo). Para instalar, rode sem -CheckOnly."
+}
+Write-Step "probe POST /embed ok: dim=$dim"
+
+if (-not $ModelId -and $Mode -eq "ollama") {
+  $slug = (($OllamaModel -replace "[:/]", "-") -replace "[^A-Za-z0-9._-]", "-")
+  $ModelId = "$slug-$dim"
+}
+$shownModel = if ($ModelId) { $ModelId } else { "<nenhum>" }
+
+if ($CheckOnly) {
+  Write-Step "CheckOnly: endpoint pronto (dim=$dim, model_id=$shownModel); nada foi alterado."
   exit 0
 }
 
-# 3. instala o que der
-# Modelo primeiro: o download nao exige admin/toolchain e e necessario de
-# qualquer forma (idempotente - re-run pula arquivos presentes).
-$step = Download-Model $network
-if ($step -ne "ok") { Write-Err $step; exit 4 }
+# --- configura o host ---------------------------------------------------
+$step = Update-Launcher $EmbedderUrl $ModelId
+if ($step -ne "ok") {
+  Write-Err "falha ao atualizar launcher ${Launcher}: $step"
+  exit 6
+}
+Write-Step "launcher scripts/mcp-server.ps1: NEURAL_SGDB_EMBEDDER=http URL=$EmbedderUrl MODEL_ID=$shownModel"
+foreach ($cfg in @($OpencodeCfg, $CursorCfg)) {
+  $st = Update-JsonConfig $cfg $EmbedderUrl $ModelId
+  if ($st -eq "ok") {
+    Write-Step ("{0}: NEURAL_SGDB_EMBEDDER=http URL={1} MODEL_ID={2}" -f $cfg, $EmbedderUrl, $shownModel)
+  } elseif ($st -eq "ausente") {
+    Write-Step ("{0}: ausente (pulado)" -f $cfg)
+  } else {
+    Write-Warn ("{0}: {1} (pulado)" -f $cfg, $st)
+  }
+}
 
-$step = Install-ToolchainIfNeeded $tc $network
-if ($step -ne "ok") { Write-Err $step; exit 3 }
+if ($InstallStartup) {
+  if ($Mode -ne "ollama") {
+    Write-Err "-InstallStartup so vale no modo ollama (nada a subir no boot para um endpoint http externo)"
+    exit 6
+  }
+  $s = Install-StartupShortcut $OllamaUrl $OllamaModel $EmbedderUrl
+  if ($s -like "ok:*") {
+    Write-Step ("startup (logon): {0}" -f $s.Substring(3))
+  } else {
+    Write-Err "nao criei o atalho de startup: $s"
+    exit 6
+  }
+}
 
-$step = Build-Candle
-if ($step -ne "ok") { Write-Err "$step - o modelo/toolchain estao no lugar; falta so destravar o build."; exit 5 }
-
-# 4. adequa o host
-Set-LauncherEnv
-
-# 5. smoke
-Smoke
-
-Write-Step "Pronto. NEURAL_SGDB_EMBEDDER=$EmbedderLabel configurado no host."
-Write-Step "Proximo passo (unico pendente para semantica real): implementar"
-Write-Step "  try_candle_embed em crates/nsgdb-embed/src/lib.rs"
-Write-Step "  (tokenizer -> forward -> mean-pool -> L2, dim ${Dim}, model_id=${ModelId})."
-Write-Step "Ate la, o embedder roda no fallback deterministico (mesma dim, era declarada)."
+Write-Step "Pronto. O MCP passa a usar semantica real: embedder=http ($EmbedderUrl, dim=$dim, model_id=$shownModel)."
+Write-Step "O DB precisa ser da MESMA era (dim/model_id): se o DB atual for de outra era, o MCP recusa com Invalid -"
+Write-Step "  faca backup e mova o DB para recriar a era com este embedder."
+Write-Step "Reinicie o cliente MCP (Cursor/OpenCode) e confira: health.semantic_ready=true + health(view=era)."
 exit 0

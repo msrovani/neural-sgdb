@@ -8,6 +8,21 @@ All notable changes to this project. Format based on
 
 ### Adicionado
 
+- **Embedder HTTP do MCP configurável e mais duro**: `NEURAL_SGDB_EMBEDDER=http`
+  + `NEURAL_SGDB_EMBEDDER_URL=http://host:port` (`POST /embed` →
+  `{"embedding":[...]}`) agora declara o `model_id` da era via
+  `NEURAL_SGDB_EMBEDDER_MODEL_ID` (opcional); `HttpEmbedder` usa
+  connect/read/write timeout, teto de 1 MiB, checagem de status != 200 e erros
+  distintos (sem Content-Length, truncado, timeout, não-UTF8/não-JSON).
+  `scripts/ollama_embed_server.py` (bridge stdlib `/embed` → Ollama
+  `/api/embed`, normaliza L2) + `scripts/install-embedding.ps1` reescrito
+  configuram o modelo real (`qwen3-embedding:0.6b`, 1024-dim) no launcher e nas
+  configs `.opencode`/`.cursor`; docs corrigem as alegações de embedder
+  in-process. O seed da doutrina também declara o mesmo `model_id`
+  (`ensure_doctrine_with_model_id`), então um DB novo termina `health(view=era)`
+  `ok` em vez de `mixed_models`/`unknown`. Testes do servidor 36/36.
+  `no_std` volta a compilar a sonda de tie margin (`println!` só com `std`) e
+  a matriz/contagens vivas são regeradas (lib 541 / p2p 557 / no_std 453).
 - **`NEURAL_SGDB_TIE_MARGIN`** no servidor MCP: o host calibra a margem de
   empate do state-first (`Sgdb::set_tie_margin`) sem recompilar; valor ausente
   ou não numérico mantém o default de 50 (≈0,005 de cosseno). Nenhuma mudança

@@ -32,9 +32,9 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Default tests | `cargo test --lib` | **538** (+2 doc-tests) |
-| P2P tests | `cargo test --features p2p --lib` | **554** |
-| no_std tests | `cargo test --no-default-features --lib` | **450** |
+| Default tests | `cargo test --lib` | **541** (+2 doc-tests) |
+| P2P tests | `cargo test --features p2p --lib` | **557** |
+| no_std tests | `cargo test --no-default-features --lib` | **453** |
 | Multi-agent integration | `cargo test --test multi_agent` | **21** (também no gate no_std) |
 | no_std target | `cargo check --no-default-features --target x86_64-unknown-none` | **ok** |
 | Hot test (MCP) | `cargo run --release --example mcp_client` | **258/0 exit 0** |
