@@ -13986,11 +13986,7 @@ mod tests {
         db.remember_text_with("fato-new", "a capital do Brasil e Rio de Janeiro", opts())
             .unwrap();
         let hits = db.recall_lexical("qual e a capital do Brasil", 10).unwrap();
-        let dist = |suf: &str| {
-            hits.iter()
-                .find(|h| h.key.ends_with(suf))
-                .map(|h| h.dist)
-        };
+        let dist = |suf: &str| hits.iter().find(|h| h.key.ends_with(suf)).map(|h| h.dist);
         let (d_old, d_new) = (dist("fato-old"), dist("fato-new"));
         #[cfg(feature = "std")]
         println!(
@@ -14008,7 +14004,13 @@ mod tests {
             let delta_u32 = ((d_new - d_old) * 10_000.0).round() as i64;
             let vencedor = hits
                 .first()
-                .map(|h| if h.key.ends_with("fato-new") { "novo" } else { "antigo" })
+                .map(|h| {
+                    if h.key.ends_with("fato-new") {
+                        "novo"
+                    } else {
+                        "antigo"
+                    }
+                })
                 .unwrap_or("nenhum");
             println!(
                 "delta_u32={delta_u32} margem_default={SCORE_TIE_MARGIN} vencedor_default={vencedor}"

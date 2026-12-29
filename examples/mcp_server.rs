@@ -159,8 +159,7 @@ fn http_body_checked(buf: &[u8]) -> Result<&str, &'static str> {
     if !version_ok || status_parts.next() != Some("200") {
         return Err("HttpEmbedder: endpoint respondeu HTTP nao-200");
     }
-    let raw_len =
-        http_content_length(head).ok_or("HttpEmbedder: resposta sem Content-Length")?;
+    let raw_len = http_content_length(head).ok_or("HttpEmbedder: resposta sem Content-Length")?;
     let len = raw_len
         .parse::<usize>()
         .map_err(|_| "HttpEmbedder: Content-Length invalido")?;
@@ -173,8 +172,7 @@ fn http_body_checked(buf: &[u8]) -> Result<&str, &'static str> {
             "HttpEmbedder: resposta HTTP truncada (timeout ou conexao fechada antes do corpo)",
         );
     }
-    std::str::from_utf8(&buf[body_start..body_end])
-        .map_err(|_| "HttpEmbedder: corpo HTTP nao-UTF8")
+    std::str::from_utf8(&buf[body_start..body_end]).map_err(|_| "HttpEmbedder: corpo HTTP nao-UTF8")
 }
 
 impl Embedder for HttpEmbedder {
@@ -195,8 +193,7 @@ impl Embedder for HttpEmbedder {
         // Um endpoint morto NÃO pode pendurar o servidor MCP inteiro: connect
         // (acima), read e write têm timeout; o read para assim que o corpo
         // anunciado por Content-Length chega (não espera o EOF).
-        let mut stream =
-            connected.ok_or(neural_sgdb::SgdbError::Storage("http embed connect"))?;
+        let mut stream = connected.ok_or(neural_sgdb::SgdbError::Storage("http embed connect"))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
         let req = format!(
@@ -237,8 +234,7 @@ impl Embedder for HttpEmbedder {
         let body_str = match http_body_checked(&resp) {
             Ok(b) => b,
             Err(msg) => {
-                let timeout =
-                    matches!(read_err, Some(ErrorKind::WouldBlock | ErrorKind::TimedOut));
+                let timeout = matches!(read_err, Some(ErrorKind::WouldBlock | ErrorKind::TimedOut));
                 return Err(neural_sgdb::SgdbError::Invalid(if timeout {
                     "HttpEmbedder: timeout lendo a resposta do endpoint"
                 } else {
@@ -7242,7 +7238,8 @@ mod tests {
 
     #[test]
     fn http_body_checked_distinguishes_failure_modes() {
-        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let ok =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         assert_eq!(http_body_checked(ok), Ok("{}"));
         assert!(http_response_complete(ok));
         // header case-insensitive (HTTP/1.0 e content-length minusculo)

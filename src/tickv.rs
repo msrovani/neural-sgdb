@@ -547,15 +547,26 @@ impl TickvFile {
                 rf.seek(SeekFrom::Start(off)).ok();
                 let mut hdr = [0u8; HEADER];
                 if rf.read_exact(&mut hdr).is_ok() {
-                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
-                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
                     if hdr[3] != 0 && vlen > 0 {
-                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64))
+                            .ok();
                         let mut v = vec![0u8; vlen];
-                        if rf.read_exact(&mut v).is_ok() { v } else { Vec::new() }
-                    } else { Vec::new() }
-                } else { Vec::new() }
-            } else { Vec::new() };
+                        if rf.read_exact(&mut v).is_ok() {
+                            v
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             let rec = encode_record(key.as_bytes(), &val);
             f.write_all(&rec)
                 .map_err(|_| crate::storage::SgdbError::Storage("compact write"))?;
@@ -771,15 +782,26 @@ impl crate::storage::Storage for TickvFile {
                 rf.seek(SeekFrom::Start(off)).ok();
                 let mut hdr = [0u8; HEADER];
                 if rf.read_exact(&mut hdr).is_ok() {
-                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
-                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
                     if hdr[3] != 0 && vlen > 0 {
-                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64))
+                            .ok();
                         let mut val = vec![0u8; vlen];
-                        if rf.read_exact(&mut val).is_ok() { Some(val) } else { None }
-                    } else { None }
-                } else { None }
-            } else { None };
+                        if rf.read_exact(&mut val).is_ok() {
+                            Some(val)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some(v) = v {
                 out.push((k.as_bytes().to_vec(), v));
             }
@@ -805,15 +827,26 @@ impl crate::storage::Storage for TickvFile {
                 rf.seek(SeekFrom::Start(off)).ok();
                 let mut hdr = [0u8; HEADER];
                 if rf.read_exact(&mut hdr).is_ok() {
-                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
-                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+                    let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+                    let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
                     if hdr[3] != 0 && vlen > 0 {
-                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64)).ok();
+                        rf.seek(SeekFrom::Start(off + HEADER as u64 + klen as u64))
+                            .ok();
                         let mut val = vec![0u8; vlen];
-                        if rf.read_exact(&mut val).is_ok() { Some(val) } else { None }
-                    } else { None }
-                } else { None }
-            } else { None };
+                        if rf.read_exact(&mut val).is_ok() {
+                            Some(val)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some(v) = v {
                 visit(k.as_bytes(), &v)?;
             }
@@ -847,7 +880,10 @@ impl crate::storage::Storage for TickvFile {
 #[cfg(feature = "file-storage")]
 impl TickvFile {
     /// D-3: le o valor (vlen bytes) do record TKLV no offset `off` (inherent).
-    pub(crate) fn read_value_at(&mut self, off: u64) -> Result<Option<Vec<u8>>, crate::storage::SgdbError> {
+    pub(crate) fn read_value_at(
+        &mut self,
+        off: u64,
+    ) -> Result<Option<Vec<u8>>, crate::storage::SgdbError> {
         self.flush_buffered()?;
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(&self.path)
@@ -857,8 +893,8 @@ impl TickvFile {
         let mut hdr = [0u8; HEADER];
         f.read_exact(&mut hdr)
             .map_err(|_| crate::storage::SgdbError::Storage("tickv read hdr"))?;
-        let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0;4])) as usize;
-        let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0;4])) as usize;
+        let klen = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+        let vlen = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
         if hdr[3] == 0 || vlen == 0 {
             return Ok(None);
         }
@@ -870,7 +906,6 @@ impl TickvFile {
         Ok(Some(val))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
