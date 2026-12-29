@@ -49,6 +49,13 @@ All notable changes to this project. Format based on
   explícitos (host scheduler/`curate`) porque `decay_importance(now)` compara
   `created_tick` lógico com `half_life_ms` e TTL/GC apagam. `host_scheduler`
   segue disponível.
+- **Broker: `peers` no `.broker`/`--doctor` e reconexão no proxy**: o dono
+  publica a contagem de peers ativos no `<db>.broker` (escrita atômica) e o
+  `--doctor` mostra `peers N`; se o dono cair com a sessão aberta, o proxy
+  tenta reconectar por ~30 s (60×500 ms) a um broker publicado para o mesmo
+  DB, mantendo o stdin enfileirado; requisições em voo na queda se perdem.
+  Sem dono vivo, exit 1 com mensagem acionável e `--doctor`. Teste
+  `broker_publishes_peers_and_proxy_rejects_contract`.
 
 ### Corrigido
 

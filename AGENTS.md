@@ -118,7 +118,10 @@ TTL fisico); **3** feito como opt-in (`NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva
 **5** feito como opt-in (`NEURAL_SGDB_MAINTENANCE_MS` no dono roda so
 `expire_old`; `decay` ficou fora porque `created_tick` e' tick logico e
 `decay_importance(now)` compara com ms — wall-ms decai tudo de uma vez;
-`expire_ttl`/`gc`/`compact` seguem explicitos).
+`expire_ttl`/`gc`/`compact` seguem explicitos); **4** parcial
+(`--doctor` mostra `peers` do `.broker`; `changes_since` e' o feed entre
+locais; presenca/push adiados); **1** parcial (proxy reconecta ~30 s apos
+queda do dono; failover real do lock adiado).
 
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 

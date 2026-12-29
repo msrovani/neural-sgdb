@@ -748,13 +748,63 @@ fn broker_token() -> String {
     format!("{x:016x}{:016x}", t as u64)
 }
 
-/// Guarda do endpoint: remove `<db>.broker` no shutdown normal.
-struct BrokerGuard {
+/// Estado publicado no `<db>.broker`: o campo `peers` (conexoes ativas
+/// deste broker) e' atualizado a cada admissao/saida de peer para o
+/// `--doctor` mostrar quem esta compartilhando o writer. O token continua so
+/// no arquivo (nunca e' impresso). Escrita atomica temp+rename protegida por
+/// mutex.
+struct BrokerState {
     path: std::path::PathBuf,
+    info: Value,
+    publish_lock: std::sync::Mutex<()>,
+    peers: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl BrokerState {
+    fn publish(&self) {
+        let _guard = self.publish_lock.lock().ok();
+        // Guard ja removeu o `.broker` (shutdown): peer atrasado nao ressuscita.
+        if !self.active.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut info = self.info.clone();
+        info["peers"] = json!(self.peers.load(std::sync::atomic::Ordering::SeqCst));
+        let file_name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = self
+            .path
+            .with_file_name(format!("{file_name}.tmp-{}-peers", std::process::id()));
+        if std::fs::write(&tmp, info.to_string()).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_file(&self.path);
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Guarda do endpoint: remove `<db>.broker` no shutdown normal e desliga a
+/// publicacao de `peers` (peer atrasado nao pode ressuscitar o arquivo).
+struct BrokerGuard {
+    state: std::sync::Arc<BrokerState>,
 }
 impl Drop for BrokerGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _guard = self.state.publish_lock.lock().ok();
+        self.state
+            .active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.state.path);
     }
 }
 
@@ -769,6 +819,7 @@ fn start_broker(db_path: &str, tx: std::sync::mpsc::Sender<Inbound>) -> Option<B
         "token": token,
         "mcp_contract": MCP_CONTRACT_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
+        "peers": 0,
     });
     let file_name = std::path::Path::new(db_path)
         .file_name()
@@ -790,6 +841,14 @@ fn start_broker(db_path: &str, tx: std::sync::mpsc::Sender<Inbound>) -> Option<B
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
+    let state = std::sync::Arc::new(BrokerState {
+        path: path.clone(),
+        info: info.clone(),
+        publish_lock: std::sync::Mutex::new(()),
+        peers: std::sync::atomic::AtomicUsize::new(0),
+        active: std::sync::atomic::AtomicBool::new(true),
+    });
+    let thread_state = std::sync::Arc::clone(&state);
     let token_thread = token.clone();
     std::thread::spawn(move || {
         let next_peer = std::sync::atomic::AtomicU64::new(1);
@@ -798,14 +857,15 @@ fn start_broker(db_path: &str, tx: std::sync::mpsc::Sender<Inbound>) -> Option<B
             let peer = next_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tx = tx.clone();
             let token = token_thread.clone();
-            std::thread::spawn(move || handle_broker_peer(stream, &token, peer, tx));
+            let state = std::sync::Arc::clone(&thread_state);
+            std::thread::spawn(move || handle_broker_peer(stream, &token, peer, tx, state));
         }
     });
     eprintln!(
         "[neural-sgdb] broker local publicado em {} (porta {port})",
         path.display()
     );
-    Some(BrokerGuard { path })
+    Some(BrokerGuard { state })
 }
 
 /// Admissao de peer: `active < MAX_BROKER_PEERS` (funcao pura testavel).
@@ -814,15 +874,22 @@ fn broker_peer_admitted(active: usize) -> bool {
 }
 
 /// Vaga de peer reservada ANTES do handshake (o custo e' uma thread
-/// por conexao); o Drop devolve a vaga em qualquer saida.
-struct BrokerPeerSlot;
+/// por conexao); o Drop devolve a vaga (global e do broker) em qualquer saida
+/// e republica `peers` no `<db>.broker` para o `--doctor`.
+struct BrokerPeerSlot {
+    state: std::sync::Arc<BrokerState>,
+}
 impl Drop for BrokerPeerSlot {
     fn drop(&mut self) {
         ACTIVE_BROKER_PEERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .peers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.state.publish();
     }
 }
 
-fn try_admit_peer() -> Option<BrokerPeerSlot> {
+fn try_admit_peer(state: &std::sync::Arc<BrokerState>) -> Option<BrokerPeerSlot> {
     let mut cur = ACTIVE_BROKER_PEERS.load(std::sync::atomic::Ordering::SeqCst);
     loop {
         if !broker_peer_admitted(cur) {
@@ -834,7 +901,15 @@ fn try_admit_peer() -> Option<BrokerPeerSlot> {
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
         ) {
-            Ok(_) => return Some(BrokerPeerSlot),
+            Ok(_) => {
+                state
+                    .peers
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                state.publish();
+                return Some(BrokerPeerSlot {
+                    state: std::sync::Arc::clone(state),
+                });
+            }
             Err(x) => cur = x,
         }
     }
@@ -845,8 +920,9 @@ fn handle_broker_peer(
     token: &str,
     peer: u64,
     tx: std::sync::mpsc::Sender<Inbound>,
+    state: std::sync::Arc<BrokerState>,
 ) {
-    let Some(slot) = try_admit_peer() else {
+    let Some(slot) = try_admit_peer(&state) else {
         eprintln!(
             "[neural-sgdb] broker recusou peer {peer}: teto de {MAX_BROKER_PEERS} peers atingido"
         );
@@ -955,11 +1031,13 @@ fn broker_doctor(db_path: &str) -> i32 {
     let token = v["token"].as_str();
     let contract = v["mcp_contract"].as_str().unwrap_or("?");
     let version = v["version"].as_str().unwrap_or("?");
+    let peers = v["peers"].as_u64();
     println!(
-        "  broker: {} (pid {}, porta {}, versao {version}, contrato {contract})",
+        "  broker: {} (pid {}, porta {}, peers {}, versao {version}, contrato {contract})",
         path.display(),
         pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
         port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        peers.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
     );
     if contract != MCP_CONTRACT_VERSION {
         println!(
@@ -1019,86 +1097,72 @@ fn open_or_share<T>(res: Result<T, neural_sgdb::SgdbError>, db_path: &str) -> T 
     }
 }
 
-/// Outra instancia ja e' dona do DB: vira proxy stdio <-> broker local.
-/// Nunca retorna (sai quando o dono encerra ou se o endpoint nao responder).
+/// Le `<db>.broker`, valida o contrato local e faz TCP+AUTH no dono.
+/// Devolve o socket autenticado (pronto para JSON-RPC) ou erro acionavel.
+/// Usado no boot (20×100 ms) e na reconexao depois de queda do dono.
 #[cfg(feature = "file-storage")]
-fn run_as_broker_proxy(db_path: &str) -> ! {
-    let path = broker_path_for(db_path);
-    let mut last = String::new();
-    for attempt in 0..20u32 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(r) => r,
-            Err(e) => {
-                last = format!("{}: {e}", path.display());
-                continue;
-            }
-        };
-        let v: Value = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                last = format!("{} invalido: {e}", path.display());
-                continue;
-            }
-        };
-        let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok());
-        let token = v["token"].as_str().map(|s| s.to_string());
-        let (Some(port), Some(token)) = (port, token) else {
-            last = format!("{} sem port/token", path.display());
-            continue;
-        };
-        let remote_contract = v["mcp_contract"].as_str();
-        if remote_contract != Some(MCP_CONTRACT_VERSION) {
-            last = format!(
-                "contrato do broker ({}) difere do binario local ({MCP_CONTRACT_VERSION}); alinhe os binarios reiniciando o MCP/IDE",
-                remote_contract.unwrap_or("<ausente>")
-            );
-            continue;
-        }
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                match proxy_stdio_to_owner(stream, &token) {
-                    Ok(()) => {
-                        last = "dono do DB encerrou a conexao".to_string();
-                        break;
-                    }
-                    Err(e) => last = format!("broker {addr}: {e}"),
-                }
-            }
-            Err(e) => last = format!("broker {addr}: {e}"),
-        }
+fn connect_and_auth_owner(path: &std::path::Path) -> Result<std::net::TcpStream, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{} invalido: {e}", path.display()))?;
+    let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let token = v["token"].as_str();
+    let (Some(port), Some(token)) = (port, token) else {
+        return Err(format!("{} sem port/token", path.display()));
+    };
+    let remote_contract = v["mcp_contract"].as_str();
+    if remote_contract != Some(MCP_CONTRACT_VERSION) {
+        return Err(format!(
+            "contrato do broker ({}) difere do binario local ({MCP_CONTRACT_VERSION}); alinhe os binarios reiniciando o MCP/IDE",
+            remote_contract.unwrap_or("<ausente>")
+        ));
     }
-    eprintln!(
-        "[neural-sgdb] banco {db_path} esta em uso por outro processo e nao deu para \
-         compartilhar ({last}). Reinicie o MCP/IDE para reconectar. \
-         Diagnostico: mcp_server --doctor (NEURAL_SGDB_DB={db_path})."
-    );
-    std::process::exit(1);
-}
-
-#[cfg(feature = "file-storage")]
-fn proxy_stdio_to_owner(stream: std::net::TcpStream, token: &str) -> std::io::Result<()> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        .map_err(|e| format!("broker {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let mut owner_writer = stream.try_clone()?;
-    writeln!(owner_writer, "AUTH {token}")?;
-    owner_writer.flush()?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("broker {addr}: {e}"))?;
+    writeln!(writer, "AUTH {token}")
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("broker {addr}: {e}"))?;
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("broker {addr}: {e}"))?,
+    );
     let mut ack = String::new();
-    let n = reader.read_line(&mut ack)?;
+    let n = reader
+        .read_line(&mut ack)
+        .map_err(|e| format!("broker {addr}: {e}"))?;
     if n == 0 || ack.trim_end_matches(['\r', '\n']) != "OK" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "broker recusou o handshake (token/versao divergente?)",
+        return Err(format!(
+            "broker {addr}: handshake recusado (token/versao divergente?)"
         ));
     }
     let _ = stream.set_read_timeout(None);
-    eprintln!(
-        "[neural-sgdb] DB em uso por outra instancia: compartilhando o writer via broker local"
-    );
+    Ok(stream)
+}
+
+#[cfg(feature = "file-storage")]
+enum ProxyInput {
+    Bytes(Vec<u8>),
+    Eof,
+}
+
+#[cfg(feature = "file-storage")]
+enum SessionEnd {
+    StdinClosed,
+    OwnerLost(String),
+}
+
+/// Le stdin UMA vez e enfileira chunks: a fila sobrevive a reconexoes do
+/// broker (o que o host enviar durante a queda nao se perde na leitura).
+#[cfg(feature = "file-storage")]
+fn spawn_proxy_stdin() -> std::sync::mpsc::Receiver<ProxyInput> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -1107,26 +1171,175 @@ fn proxy_stdio_to_owner(stream: std::net::TcpStream, token: &str) -> std::io::Re
             match input.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if owner_writer.write_all(&buf[..n]).is_err() {
-                        break;
+                    if tx.send(ProxyInput::Bytes(buf[..n].to_vec())).is_err() {
+                        return;
                     }
-                    let _ = owner_writer.flush();
                 }
                 Err(_) => break,
             }
         }
-        let _ = owner_writer.shutdown(std::net::Shutdown::Write);
+        let _ = tx.send(ProxyInput::Eof);
     });
-    let mut out = io::stdout().lock();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(());
+    rx
+}
+
+/// Uma sessao proxy sobre um socket ja autenticado: thread le respostas do
+/// dono -> stdout; loop principal le o stdin enfileirado -> dono. Termina
+/// quando o stdin fecha ou quando o dono cai (cai a conexao).
+#[cfg(feature = "file-storage")]
+fn proxy_session(
+    stream: std::net::TcpStream,
+    stdin_rx: &std::sync::mpsc::Receiver<ProxyInput>,
+    stdin_eof: &mut bool,
+) -> SessionEnd {
+    let Ok(mut owner_writer) = stream.try_clone() else {
+        return SessionEnd::OwnerLost("clone do socket falhou".into());
+    };
+    let Ok(reader_stream) = stream.try_clone() else {
+        return SessionEnd::OwnerLost("clone do socket falhou".into());
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let (disc_tx, disc_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut out = io::stdout().lock();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = disc_tx.send("dono encerrou a conexao".into());
+                    return;
+                }
+                Ok(_) => {
+                    if out
+                        .write_all(line.as_bytes())
+                        .and_then(|()| out.flush())
+                        .is_err()
+                    {
+                        let _ = disc_tx.send("stdout fechado".into());
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = disc_tx.send(format!("leitura do broker: {e}"));
+                    return;
+                }
+            }
         }
-        out.write_all(line.as_bytes())?;
-        out.flush()?;
+    });
+    loop {
+        if let Ok(reason) = disc_rx.try_recv() {
+            return if *stdin_eof {
+                SessionEnd::StdinClosed
+            } else {
+                SessionEnd::OwnerLost(reason)
+            };
+        }
+        match stdin_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(ProxyInput::Bytes(bytes)) => {
+                if let Err(e) = owner_writer
+                    .write_all(&bytes)
+                    .and_then(|()| owner_writer.flush())
+                {
+                    return if *stdin_eof {
+                        SessionEnd::StdinClosed
+                    } else {
+                        SessionEnd::OwnerLost(format!("escrita no broker: {e}"))
+                    };
+                }
+            }
+            Ok(ProxyInput::Eof) => {
+                *stdin_eof = true;
+                let _ = owner_writer.shutdown(std::net::Shutdown::Write);
+                let _ = disc_rx.recv_timeout(std::time::Duration::from_secs(30));
+                return SessionEnd::StdinClosed;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                *stdin_eof = true;
+                let _ = owner_writer.shutdown(std::net::Shutdown::Write);
+                let _ = disc_rx.recv_timeout(std::time::Duration::from_secs(30));
+                return SessionEnd::StdinClosed;
+            }
+        }
+    }
+}
+
+/// Outra instancia ja e' dona do DB: vira proxy stdio <-> broker local.
+/// Boot: ate 20×100 ms para achar/bater o handshake no dono. Se o dono cair
+/// com a sessao aberta, tenta reconectar por ate ~30 s (60×500 ms) a um
+/// broker publicado para o mesmo DB (o dono pode ter subido de novo); o que
+/// ja estava na fila do stdin segue; requisicoes em voo na queda se perdem.
+/// Sem dono vivo, sai com exit 1 e aponta `--doctor`.
+#[cfg(feature = "file-storage")]
+fn run_as_broker_proxy(db_path: &str) -> ! {
+    const BOOT_ATTEMPTS: u32 = 20;
+    const RECONNECT_ATTEMPTS: u32 = 60;
+    const RECONNECT_MS: u64 = 500;
+    let path = broker_path_for(db_path);
+    let stdin_rx = spawn_proxy_stdin();
+    let mut stdin_eof = false;
+    let mut last = String::new();
+    let mut boot_stream = None;
+    for attempt in 0..BOOT_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match connect_and_auth_owner(&path) {
+            Ok(stream) => {
+                boot_stream = Some(stream);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let Some(mut stream) = boot_stream else {
+        eprintln!(
+            "[neural-sgdb] banco {db_path} esta em uso por outro processo e nao deu para \
+             compartilhar ({last}). Reinicie o MCP/IDE para reconectar. \
+             Diagnostico: mcp_server --doctor (NEURAL_SGDB_DB={db_path})."
+        );
+        std::process::exit(1);
+    };
+    eprintln!(
+        "[neural-sgdb] DB em uso por outra instancia: compartilhando o writer via broker local"
+    );
+    loop {
+        match proxy_session(stream, &stdin_rx, &mut stdin_eof) {
+            SessionEnd::StdinClosed => std::process::exit(0),
+            SessionEnd::OwnerLost(reason) => {
+                if stdin_eof {
+                    std::process::exit(0);
+                }
+                last = reason;
+            }
+        }
+        eprintln!(
+            "[neural-sgdb] broker caiu ({last}); tentando reconectar (ate {RECONNECT_ATTEMPTS}×{RECONNECT_MS} ms)..."
+        );
+        let mut reconnected = None;
+        for attempt in 0..RECONNECT_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(RECONNECT_MS));
+            }
+            match connect_and_auth_owner(&path) {
+                Ok(s) => {
+                    reconnected = Some(s);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let Some(s) = reconnected else {
+            eprintln!(
+                "[neural-sgdb] nao foi possivel reconectar ao broker de {db_path} ({last}). \
+                 Reinicie o MCP/IDE. Diagnostico: mcp_server --doctor (NEURAL_SGDB_DB={db_path})."
+            );
+            std::process::exit(1);
+        };
+        eprintln!(
+            "[neural-sgdb] broker reconectado apos queda; requisicoes em voo durante a queda foram perdidas"
+        );
+        stream = s;
     }
 }
 
@@ -6637,6 +6850,59 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(broker_doctor(&db_s), 1);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn broker_publishes_peers_and_proxy_rejects_contract() {
+        use std::io::Write as _;
+        let db =
+            std::env::temp_dir().join(format!("nsgdb_broker_peers_unit_{}.db", std::process::id()));
+        let db_s = db.to_string_lossy().to_string();
+        let path = broker_path_for(&db_s);
+        let _ = std::fs::remove_file(&path);
+        let (tx, _rx) = std::sync::mpsc::channel::<Inbound>();
+        let guard = start_broker(&db_s, tx).expect("broker");
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(info["peers"], json!(0), ".broker nasce com peers=0");
+        // proxy conecta e autentica; o dono publica peers=1 no .broker
+        let stream = connect_and_auth_owner(&path).expect("connect+auth");
+        let mut seen_one = false;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v["peers"] == json!(1) {
+                        seen_one = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen_one, ".broker deve publicar peers=1 com peer conectado");
+        drop(stream);
+        let mut seen_zero = false;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v["peers"] == json!(0) {
+                        seen_zero = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen_zero, ".broker deve voltar a peers=0 quando o peer sai");
+        // contrato divergente: connect_and_auth_owner recusa com mensagem acionavel
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["mcp_contract"] = json!("0.0.0");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(v.to_string().as_bytes()).unwrap();
+        drop(f);
+        let err = connect_and_auth_owner(&path).unwrap_err();
+        assert!(err.contains("contrato do broker"), "{err}");
+        drop(guard);
         let _ = std::fs::remove_file(&db);
     }
 

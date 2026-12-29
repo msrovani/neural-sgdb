@@ -126,3 +126,12 @@ lista os brancos e os dados que faltam, e fixa a ordem sugerida:
   `host_scheduler`, que passa wall-ms); `gc`/`compact`/`expire_ttl` apagam e
   seguem explicitos. Corrigir a unidade do decay (relogio wall por meta) e'
   divida aberta para decisao futura.
+- **4 — PARCIAL (low-cost, recomendacao do plano)**: no mesmo DB o broker
+  compartilha escrita; `--doctor` agora mostra `peers` ativos do broker (campo
+  no `.broker`, escrita atomica) e o plano documenta `changes_since` como feed
+  de "trabalho pronto" entre locais. Presenca/heartbeat/push entre nos e CRDT
+  de atencao ficam adiados (custo medio/alto, sem demanda medida).
+- **1 — PARCIAL (low-cost, recomendacao do plano)**: proxy com reconexao
+  apos queda do dono (~30 s, 60×500 ms) e erro acionavel apontando
+  `--doctor`; boot continua 20×100 ms. Failover real (handoff do lock/
+  eleicao de novo dono) segue adiado (custo alto, exige lock/eleicao).
