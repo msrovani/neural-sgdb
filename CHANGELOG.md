@@ -6,6 +6,10 @@ All notable changes to this project. Format based on
 
 ## [Unreleased]
 
+Nada em arvore.
+
+## [1.8.6] - 2026-12-29 (pós-1.8.5 + embedder HTTP real (PR #2) e gate do CI)
+
 ### Adicionado
 
 - **Embedder HTTP do MCP configurável e mais duro**: `NEURAL_SGDB_EMBEDDER=http`
@@ -20,7 +24,7 @@ All notable changes to this project. Format based on
   configs `.opencode`/`.cursor`; docs corrigem as alegações de embedder
   in-process. O seed da doutrina também declara o mesmo `model_id`
   (`ensure_doctrine_with_model_id`), então um DB novo termina `health(view=era)`
-  `ok` em vez de `mixed_models`/`unknown`. Testes do servidor 36/36.
+  `ok` em vez de `mixed_models`/`unknown`. Testes do servidor 37/37.
   `no_std` volta a compilar a sonda de tie margin (`println!` só com `std`) e
   a matriz/contagens vivas são regeradas (lib 541 / p2p 557 / no_std 453).
 - **`NEURAL_SGDB_TIE_MARGIN`** no servidor MCP: o host calibra a margem de
@@ -80,6 +84,11 @@ All notable changes to this project. Format based on
   margem default vs margem 0). A pergunta dos 40% está resolvida: o pool
   cobre 100% do top-10 em ov=64 e a saturação era o ranking state-first
   (margem default 50), não o pool. Nenhum default mudou.
+- **CI de volta ao verde**: `cargo fmt --all` em todo o repo (drift em
+  `examples/mcp_server.rs`, `src/sgdb.rs`, `src/lexical.rs`, `src/tickv.rs`),
+  contagens/matriz regeneradas (lib 541 / p2p 557 / no_std 453; hot 258/0) e
+  o job `gate-total` passa a instalar `wasm32-unknown-unknown` (o
+  `gate-all.sh` roda `host_wasm32`; sem o alvo o gate falhava no CI).
 
 ## [1.8.5] - 2026-12-18 (compartilhamento entre instancias MCP no mesmo DB)
 

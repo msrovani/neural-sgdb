@@ -135,3 +135,9 @@ lista os brancos e os dados que faltam, e fixa a ordem sugerida:
   apos queda do dono (~30 s, 60×500 ms) e erro acionavel apontando
   `--doctor`; boot continua 20×100 ms. Failover real (handoff do lock/
   eleicao de novo dono) segue adiado (custo alto, exige lock/eleicao).
+
+Fechamento da 1.8.6 (2026-12-29): o fix do embedder HTTP real (PR #2) foi
+mergeado na main (`HttpEmbedder` com timeouts/1 MiB, `model_id` da era,
+bridge Ollama), junto com `cargo fmt --all` e a correção do job `gate-total`
+(instala `wasm32-unknown-unknown`); o `gate-all.sh check` local no merge
+passou 15/15 e o CI do PR ficou verde.

@@ -3,13 +3,13 @@
 Guia de instalação, contrato e troubleshooting do servidor MCP
 (`examples/mcp_server.rs`).
 
-## Contrato atual (v1.8.5)
+## Contrato atual (v1.8.6)
 
 | Campo | Valor |
 |-------|-------|
 | Protocolo | JSON-RPC 2.0 over **stdio** (uma linha JSON por mensagem) |
 | Handshake | `initialize` → `protocolVersion: 2025-11-25` |
-| `serverInfo.version` | `1.8.5` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
+| `serverInfo.version` | `1.8.6` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
 | Embedding (host HTTP real) | `NEURAL_SGDB_EMBEDDER=http` + `NEURAL_SGDB_EMBEDDER_URL=http://host:port` → `POST /embed {"text":...}` → `{"embedding":[...]}`; o modelo roda FORA do crate e `NEURAL_SGDB_EMBEDDER_MODEL_ID` (opcional) declara o `model_id` da era no `remember`. `scripts/install-embedding.ps1` + `scripts/ollama_embed_server.py` configuram Ollama (`qwen3-embedding:0.6b`, 1024-dim). `multilingual\|candle\|onnx\|local` são só rótulos de `model_id` (não carregam modelo in-process); `crates/nsgdb-embed` é stub determinístico 384-dim. Cadeia: caller `embedding=` (A) → host HTTP real → lexical (honesto, ADR-0008) |
@@ -59,7 +59,7 @@ servidor por `scripts/gen-mcp-surface.sh` — nao editar a mao (o `check` do
 gate de release falha se estiver stale):
 
 <!-- BEGIN GENERATED: mcp-surface -->
-**MCP contract `1.8.5`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
+**MCP contract `1.8.6`** · **5** tools em `tools/list` · **40** aliases em `tools/call` (21 stable, 19 deprecated)
 
 Tools (`tools/list`): `remember`, `recall`, `health`, `curate`, `decide`
 

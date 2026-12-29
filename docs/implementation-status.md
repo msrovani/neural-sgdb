@@ -1,6 +1,6 @@
 # neural-sgdb — Implementation Status
 
-> **Current snapshot (2026-12-18, v1.8.5 - compartilhamento entre instancias MCP no mesmo DB (broker local: `<db>.broker` loopback+token; dono fica vivo com peers; fail-closed); inclui o recheck de usabilidade do agente IDE (`decide` shape, `recall` 0 hits com `hint`+`scopes_with_memory`, `memory://{layer}/{key}`, L4/L5 companion), hot test 258/0; mantem a auditoria D-3/D-5 e o MCP moderno (`ttlMs`/`cacheScope`) da linha anterior (30 itens aprovados: contratos MCP
+> **Current snapshot (2026-12-29, v1.8.6 - embedder HTTP real (PR #2: timeouts, teto de 1 MiB, `model_id` da era, bridge Ollama) e itens pós-release: broker com teto de 32 peers/`peers` no `.broker`/reconexão do proxy, `--doctor`/`--status`, herança de atenção no `supersede`, escopo opt-in por cwd e manutenção opt-in no dono; mantem o broker local entre instancias MCP no mesmo DB e o recheck de usabilidade do agente IDE (`decide` shape, `recall` 0 hits com `hint`+`scopes_with_memory`, `memory://{layer}/{key}`, L4/L5 companion), hot test 258/0; mantem a auditoria D-3/D-5 e o MCP moderno (`ttlMs`/`cacheScope`) da linha anterior (30 itens aprovados: contratos MCP
 > aditivos (`decide question=`, `recall hits[]` sempre, hints de zero-hit, era
 > nomeado, `--version`), gates novos (ci-yml, live-numbers, tokenizer,
 > audit-divergence), lexical sem clone por posting, snapshot AUTO; mantem a
@@ -196,7 +196,7 @@ a cada prompt). `author=system` em L4/L5 não perde mais o texto (companion
 operacional é `Sgdb::remember_operational` (outcome = o que foi GRAVADO) e o
 era guard vale nos dois caminhos. A convenção de aprendizado por trajetória
 (ADR-0019) é exemplo determinista, não primitivo novo.
-MCP contract corrente = **1.8.5**.
+MCP contract corrente = **1.8.6**.
 > v1.7.0 = cadeia de resolucao REAL (`sys/resolution/<id>/<tick>`, produtor em L4/L5,
 > `changes_since(include_resolution=true)`) + **foco/atencao EXPERIMENTAL** (side-table
 > `ATN1`, rubrica e criterio de remocao em `docs/attention-experimental.md`) +
@@ -250,7 +250,7 @@ drift — drift é número de *release* em doc vivo, pego pelo docs-version-gate
 | Auditoria | `curate(op=audit_*)` | `audit_checkpoint/verify/rollback_to/audit_forget`, `Hasher` | audit tests, AUD1 golden | ADR-0006 | IMPLEMENTED |
 | Storage backends | `Storage` trait (`docs/api.md`) | `InMemory`, `FileStorage`, `TickvFile`, IDX2 snapshot | parity tests + recovery/compaction tests; `TickvFile::compact` pelo trait (linha 1.6; `supports_compact` = `true` só onde reescreve) | Doc 05 | IMPLEMENTED |
 | Compartilhamento entre instancias MCP (2026-12-18) | `examples/mcp_server.rs` (`<db>.broker` loopback+token; proxy stdio) | broker local; dono fica vivo com peers; fail-closed | hot test fase SHARE (+7) | `docs/MCP.md` | IMPLEMENTED |
-| MCP surface | `contract.json` + `nsgdb://contract` (1.8.5) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **258/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
+| MCP surface | `contract.json` + `nsgdb://contract` (1.8.6) | `examples/mcp_server.rs` (5 tools + `ALIAS_SURFACE`) | hot test **258/0** (anunciado==servido) | `docs/MCP.md`, `docs/doctrine.md` | IMPLEMENTED |
 | `no_std` + zero-dep | `VERSIONING.md`, `SECURITY.md` | `alloc`-only lib, `x86_64-unknown-none` | gate no_std **422+2** + target check | `docs/api.md` §compat | IMPLEMENTED |
 | Observabilidade | `health(view=*)`, `validate` §§1-8 | `HealthReport`, `ValidateIssue`, `HygieneReport`, metrics | validate/hygiene tests | Doc 06 | IMPLEMENTED |
 | Política de memória sensível (host) | — (core não interpreta conteúdo) | `MemoryConnector` policy metadata + `RecallPolicy` (only_own_scope / vulnerable_context) + log de escrita sobre terceiro | `connectors/tests/test_contract.py::test_sensitive_policy_metadata_and_cross_scope_protection` (5/5) | ADR-0021, `docs/sensitive-agent-memory.md` | IMPLEMENTED (host-side) |

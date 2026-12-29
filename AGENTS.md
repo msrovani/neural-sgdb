@@ -6,7 +6,7 @@ repo. **Read `codemap.md` (atlas), `docs/api.md` (contract) and
 Storage, Cognitive API; typed hits from v1.1.6; current crate = `Cargo.toml`) and
 `docs/implementation-status.md` before editing code.**
 
-**Shipped crate is 1.8.5 (agentic MCP contract 1.8.5):** Vocabulário ÚNICO
+**Shipped crate is 1.8.6 (agentic MCP contract 1.8.6):** Vocabulário ÚNICO
 prosa/JSON (ADR-0017: `{:?}` fora do wire; tool `decide` 𝒥(S,𝒬) = 5º tool;
 `recall_candidates` sinais decompostos; validate tipado; k=0 erro). `Hit.type_scores`
 = **ADR-0016** (episódico/semântico/procedural/preferência sobrepostos,
@@ -122,6 +122,36 @@ TTL fisico); **3** feito como opt-in (`NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva
 (`--doctor` mostra `peers` do `.broker`; `changes_since` e' o feed entre
 locais; presenca/push adiados); **1** parcial (proxy reconecta ~30 s apos
 queda do dono; failover real do lock adiado).
+
+## Release 1.8.6 — pós-1.8.5 + embedder HTTP real (PR #2) e gate do CI (2026-12-29)
+
+Fechou a linha pós-1.8.5 e mergeou o PR #2 (`fix/mcp-http-embedder`, merge
+`09b4c3d`; commits `fbc758c`, `5b31113`, `3aab009`). Sem bump de wire além
+do contrato 1.8.6.
+
+- **Embedder HTTP real no MCP (PR #2)**: `HttpEmbedder` com connect/read/write
+  timeout (30 s), teto de resposta 1 MiB, checagem de status != 200 e erros
+  distintos (sem Content-Length, truncado, timeout, não-UTF8/não-JSON);
+  `NEURAL_SGDB_EMBEDDER_MODEL_ID` declara o `model_id` da era no `remember` e
+  no seed da doutrina (`ensure_doctrine_with_model_id`);
+  `scripts/ollama_embed_server.py` (stdlib, `/embed` -> Ollama `/api/embed`,
+  L2) e `scripts/install-embedding.ps1` configuram o modelo real
+  (`qwen3-embedding:0.6b`, 1024-dim). `crates/nsgdb-embed` é explicitado como
+  stub 384-dim (não carregado pelo MCP). Servidor 37/37.
+- **fmt + contagens**: `cargo fmt --all` no repo inteiro (a branch do PR
+tinha drift em `examples/mcp_server.rs`, `src/sgdb.rs`, `src/lexical.rs`,
+`src/tickv.rs`); matriz/contagens vivas em lib 541 / p2p 557 / no_std 453
+(hot 258/0). `docs/plan-post-1.8.5.md` registra a execução (itens 6,7,2,8,3,
+9b,5 feitos; 4 e 1 parciais; 9a e decay adiados).
+- **CI**: o `main` vinha vermelho por drift de fmt (o job `test` parava no
+  passo `fmt` em ~10 s) e pela matriz stale; o job `gate-total` falhava
+  sempre porque o `gate-all.sh` roda `host_wasm32` e o job só instalava
+  `x86_64-unknown-none` — agora instala `wasm32-unknown-unknown`. O `test`
+  do PR #2 passou todos os passos; `gate-total` verde em `3aab009`.
+- **Lição**: cópia local do gate-all passa mesmo quando o job do CI não
+  tem os alvos que o script usa; conferir os `targets:` do job contra o
+  `gate-all.sh`. Run do `main` com `test` em ~10-17 s = falha de fmt, não
+  de teste.
 
 ## Release 1.8.4 — recheck de usabilidade do agente IDE (2026-12-18)
 
