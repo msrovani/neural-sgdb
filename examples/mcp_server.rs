@@ -34,8 +34,12 @@ use serde_json::{json, Value};
 /// colide — ms*1000 + seq garante unicidade no mesmo milissegundo).
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `NEURAL_SGDB_EMBEDDER=demo` → trigram explícito (ADR-0008). Unset = nenhum
-/// embedder de host: remember sem `embedding=` vai para L3 lexical.
+/// `NEURAL_SGDB_EMBEDDER` seleciona o host embedder:
+/// - `demo` → trigram explícito (ADR-0008; NÃO semântico);
+/// - `http` → `HttpEmbedder` contra `NEURAL_SGDB_EMBEDDER_URL=http://host:port`
+///   (`POST /embed`); o modelo real roda FORA do crate e pode declarar o
+///   `model_id` da era via `NEURAL_SGDB_EMBEDDER_MODEL_ID`;
+/// - unset/vazio → nenhum host embedder: `remember` sem `embedding=` grava L3.
 fn load_embedder() -> Option<Box<dyn Embedder>> {
     match std::env::var("NEURAL_SGDB_EMBEDDER") {
         Ok(s) if s == "demo" => {
@@ -48,8 +52,20 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
             let url = std::env::var("NEURAL_SGDB_EMBEDDER_URL").unwrap_or_default();
             match parse_http_base(&url) {
                 Some((host, port)) => {
-                    eprintln!("[neural-sgdb] embedder: http ({url})");
-                    Some(Box::new(HttpEmbedder { host, port }))
+                    match configured_embedder_model_id("http") {
+                        Some(id) => {
+                            eprintln!("[neural-sgdb] embedder: http ({url}, model_id={id})")
+                        }
+                        None => eprintln!(
+                            "[neural-sgdb] embedder: http ({url}); model_id ausente \
+                             (defina NEURAL_SGDB_EMBEDDER_MODEL_ID ou passe model_id= no remember)"
+                        ),
+                    }
+                    Some(Box::new(HttpEmbedder {
+                        host,
+                        port,
+                        timeout: HTTP_EMBED_TIMEOUT,
+                    }))
                 }
                 None => {
                     eprintln!(
@@ -62,8 +78,9 @@ fn load_embedder() -> Option<Box<dyn Embedder>> {
         }
         Ok(other) if !other.is_empty() => {
             eprintln!(
-                "[neural-sgdb] embedder '{other}' ainda nao plugado — sem host embedder \
-                 (passe embedding= ou NEURAL_SGDB_EMBEDDER=demo)"
+                "[neural-sgdb] embedder '{other}' nao implementado (sem host embedder): \
+                 use NEURAL_SGDB_EMBEDDER=http + NEURAL_SGDB_EMBEDDER_URL=http://host:port, \
+                 NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), ou passe embedding= no payload"
             );
             None
         }
@@ -85,44 +102,100 @@ fn parse_http_base(url: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port.parse().ok()?))
 }
 
+/// Timeout de connect/read/write do `HttpEmbedder` (um endpoint morto NÃO
+/// pode pendurar o servidor MCP inteiro).
+const HTTP_EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Teto de resposta HTTP: um embedding de 4096 dims em JSON passa de 64 KiB;
+/// 1 MiB cobre o contrato com folga e falha ALTO ao exceder (antes o loop
+/// parava em 64 KiB e reportava "sem Content-Length").
+const HTTP_EMBED_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// Embedder via HTTP/1.1 cru (zero-dep, std): `POST /embed {"text": ...}` →
 /// `{"embedding": [...]}`. Espelha `examples/embedder_http.rs`; o modelo é
 /// externo por contrato (ADR-0008).
 struct HttpEmbedder {
     host: String,
     port: u16,
+    timeout: std::time::Duration,
 }
 
-/// Corpo JSON de uma resposta HTTP/1.1 (por `Content-Length`).
-fn http_body(buf: &[u8]) -> Option<&str> {
-    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
-    let len = head
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("Content-Length:")
-                .or_else(|| l.strip_prefix("content-length:"))
-        })?
-        .trim()
-        .parse::<usize>()
-        .ok()?;
-    let body_start = head_end + 4;
-    if buf.len() >= body_start + len {
-        std::str::from_utf8(&buf[body_start..body_start + len]).ok()
-    } else {
-        None
+/// Valor do `Content-Length` (nome do header case-insensitive) do bloco de
+/// cabeçalhos HTTP/1.1; `None` se o header não veio.
+fn http_content_length(head: &str) -> Option<&str> {
+    head.lines().skip(1).find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then_some(value.trim())
+    })
+}
+
+/// O buffer já contém cabeçalho + corpo inteiro segundo o `Content-Length`?
+/// (para o loop de leitura não esperar o EOF/timeout depois do corpo chegar.)
+fn http_response_complete(buf: &[u8]) -> bool {
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&buf[..head_end]) else {
+        return false;
+    };
+    http_content_length(head)
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| buf.len().saturating_sub(head_end + 4) >= len)
+}
+
+/// Corpo JSON de uma resposta HTTP/1.1 (por `Content-Length`), distinguindo
+/// os modos de falha: cabeçalho incompleto, status não-200, `Content-Length`
+/// ausente/inválido, corpo truncado ou corpo não-UTF8.
+fn http_body_checked(buf: &[u8]) -> Result<&str, &'static str> {
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("HttpEmbedder: resposta HTTP sem cabecalho completo")?;
+    let head = std::str::from_utf8(&buf[..head_end])
+        .map_err(|_| "HttpEmbedder: cabecalho HTTP invalido")?;
+    let mut status_parts = head.lines().next().unwrap_or("").split_whitespace();
+    let version_ok = matches!(status_parts.next(), Some("HTTP/1.1" | "HTTP/1.0"));
+    if !version_ok || status_parts.next() != Some("200") {
+        return Err("HttpEmbedder: endpoint respondeu HTTP nao-200");
     }
+    let raw_len = http_content_length(head).ok_or("HttpEmbedder: resposta sem Content-Length")?;
+    let len = raw_len
+        .parse::<usize>()
+        .map_err(|_| "HttpEmbedder: Content-Length invalido")?;
+    let body_start = head_end + 4;
+    let body_end = body_start
+        .checked_add(len)
+        .ok_or("HttpEmbedder: Content-Length invalido")?;
+    if buf.len() < body_end {
+        return Err(
+            "HttpEmbedder: resposta HTTP truncada (timeout ou conexao fechada antes do corpo)",
+        );
+    }
+    std::str::from_utf8(&buf[body_start..body_end]).map_err(|_| "HttpEmbedder: corpo HTTP nao-UTF8")
 }
 
 impl Embedder for HttpEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>, neural_sgdb::SgdbError> {
-        use std::io::{Read, Write};
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
         let body = serde_json::json!({ "text": text }).to_string();
-        let mut stream = std::net::TcpStream::connect((self.host.as_str(), self.port))
-            .map_err(|_| neural_sgdb::SgdbError::Storage("http embed connect"))?;
-        // Um endpoint morto NÃO pode pendurar o servidor MCP inteiro.
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let addrs = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|_| neural_sgdb::SgdbError::Storage("http embed resolve"))?;
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, self.timeout) {
+                connected = Some(s);
+                break;
+            }
+        }
+        // Um endpoint morto NÃO pode pendurar o servidor MCP inteiro: connect
+        // (acima), read e write têm timeout; o read para assim que o corpo
+        // anunciado por Content-Length chega (não espera o EOF).
+        let mut stream = connected.ok_or(neural_sgdb::SgdbError::Storage("http embed connect"))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
         let req = format!(
             "POST /embed HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.host,
@@ -136,20 +209,39 @@ impl Embedder for HttpEmbedder {
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut resp = Vec::new();
         let mut chunk = [0u8; 4096];
+        let mut read_err: Option<ErrorKind> = None;
         loop {
             match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     resp.extend_from_slice(&chunk[..n]);
-                    if resp.len() > 65_536 {
+                    if resp.len() > HTTP_EMBED_MAX_RESPONSE_BYTES {
+                        return Err(neural_sgdb::SgdbError::Invalid(
+                            "HttpEmbedder: resposta excede o limite de 1 MiB",
+                        ));
+                    }
+                    if http_response_complete(&resp) {
                         break;
                     }
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_err = Some(e.kind());
+                    break;
+                }
             }
         }
-        let body_str = http_body(&resp).ok_or(neural_sgdb::SgdbError::Invalid(
-            "HttpEmbedder: resposta sem Content-Length",
-        ))?;
+        let body_str = match http_body_checked(&resp) {
+            Ok(b) => b,
+            Err(msg) => {
+                let timeout = matches!(read_err, Some(ErrorKind::WouldBlock | ErrorKind::TimedOut));
+                return Err(neural_sgdb::SgdbError::Invalid(if timeout {
+                    "HttpEmbedder: timeout lendo a resposta do endpoint"
+                } else {
+                    msg
+                }));
+            }
+        };
         let v: Value = serde_json::from_str(body_str)
             .map_err(|_| neural_sgdb::SgdbError::Invalid("HttpEmbedder: resposta não-JSON"))?;
         let arr = v["embedding"]
@@ -314,10 +406,11 @@ fn run_owner_maintenance(db: &mut Sgdb, now_ms: u64) {
 }
 
 /// Rotas de vetor citadas na mensagem de erro (P0.1) — antes so citava `demo`,
-/// escondendo `local`/`embedder_http`/`nsgdb-embed`.
+/// escondendo o host HTTP real (`examples/embedder_http` e o bridge Ollama).
 const VECTOR_ROUTES: &str = "passe `embedding` no payload, ou configure um host embedder: \
-     NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), examples/embedder_http, ou \
-     crates/nsgdb-embed (modelo local, ADR-0008). Sem vetor o default e lexical (mesmas palavras).";
+     NEURAL_SGDB_EMBEDDER=http + NEURAL_SGDB_EMBEDDER_URL=http://host:port (POST /embed), \
+     NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), ou `examples/embedder_http` (ADR-0008). \
+     Sem vetor o default e lexical (mesmas palavras).";
 
 /// ADR-0008: sem `mode` e sem `embedding=` → lexical. semantic/hybrid exigem
 /// vetor do caller ou host embedder explícito.
@@ -450,7 +543,7 @@ fn remember_one(
     db: &mut Sgdb,
     params: &Value,
     host: Option<&dyn Embedder>,
-    host_model_id: Option<&'static str>,
+    host_model_id: Option<&str>,
 ) -> Result<RememberOneResult, String> {
     let text = params["text"].as_str().unwrap_or("");
     // v1.2.0 (fork/merge): key EXPLÍCITA opt-in — o host nomeia a memória
@@ -2296,6 +2389,27 @@ fn embedder_model_id_for(label: &str) -> Option<&'static str> {
     }
 }
 
+/// `model_id` efetivo para o label carregado. O `http` não tem modelo fixo
+/// (roda fora do crate): declara `NEURAL_SGDB_EMBEDDER_MODEL_ID` quando
+/// definido e não-vazio; sem ele fica `None` (o caller ainda pode passar
+/// `model_id=` no `remember`). Os demais labels seguem o mapa estático.
+fn resolve_embedder_model_id(label: &str, env_model_id: Option<&str>) -> Option<String> {
+    match label {
+        "" | "none" => None,
+        "http" => env_model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => embedder_model_id_for(label).map(str::to_string),
+    }
+}
+
+/// `resolve_embedder_model_id` com o env do processo (`NEURAL_SGDB_EMBEDDER_MODEL_ID`).
+fn configured_embedder_model_id(label: &str) -> Option<String> {
+    let env_model_id = std::env::var("NEURAL_SGDB_EMBEDDER_MODEL_ID").ok();
+    resolve_embedder_model_id(label, env_model_id.as_deref())
+}
+
 /// Contagem padronizada dos escopos com memoria para o structuredContent do
 /// zero-hit: mesma forma em `recall`, `recall_entities` e `recall(path=)`.
 /// Cada item: {"scope": <label>, "count": <docs>}. `legacy` e `dims_only` sao
@@ -2589,7 +2703,7 @@ fn health_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "binary_path": binary_path,
         "binary_mtime_unix": binary_mtime,
         "contract": "ADR-0008: default recall is lexical WITHOUT a vector; semantic if you pass embedding=; hybrid if a REAL host embedder (not demo) is set. demo trigram is NOT semantic.",
-        "http_embedder": "cargo run --release --example embedder_http — see docs/MCP.md",
+        "http_embedder": "host embedder real: NEURAL_SGDB_EMBEDDER=http + NEURAL_SGDB_EMBEDDER_URL=http://host:port (POST /embed; NEURAL_SGDB_EMBEDDER_MODEL_ID opcional); cargo run --release --example embedder_http e demo — see docs/MCP.md",
         "doctrine_scope": neural_sgdb::DOCTRINE_SCOPE,
         "doctrine_key": format!("md/L4/{}", neural_sgdb::DOCTRINE_KEY),
         "doctrine_entities": neural_sgdb::DOCTRINE_ENTITIES,
@@ -2597,7 +2711,7 @@ fn health_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         // dentro da string (duplicando o índice do array, podia divergir).
         "onboarding": [
             {"step": 0, "text": "cold-start: resource nsgdb://session (campo cold_start) + nsgdb://doctrine; recall CADA scope em health.scope_labels / cold_start.scopes_to_probe — default_scope NAO ve outros scopes"},
-            {"step": 1, "text": "recall(query=...) default: semantic se voce passou embedding=; hybrid se host embedder REAL (local/nsgdb-embed); lexical se sem vetor (mesmas palavras, ADR-0008). remember(text=) sem vetor = L3 lexical"},
+            {"step": 1, "text": "recall(query=...) default: semantic se voce passou embedding=; hybrid se host embedder REAL (ex.: NEURAL_SGDB_EMBEDDER=http + NEURAL_SGDB_EMBEDDER_URL); lexical se sem vetor (mesmas palavras, ADR-0008). remember(text=) sem vetor = L3 lexical"},
             {"step": 2, "text": "multi-agente: scope por agente/tarefa (agent/<id>, project/<repo>); 1 processo mcp_server writer por ficheiro DB — partilhar ficheiro != telepatia CRDT"},
             {"step": 3, "text": "recall(format=json) for typed machine hits"},
             {"step": 4, "text": "remember(type=json|code|embedding|binary) to declare payload type (MDM1 v6)"},
@@ -2851,7 +2965,7 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
     if !is_real_embedder(embedder) {
         next_actions.push(json!({
             "action": "enable_semantic",
-            "detail": "sem vetor o recall e lexical; defina NEURAL_SGDB_EMBEDDER=local ou passe embedding= p/ semantico/hybrid (ADR-0008)"
+            "detail": "sem vetor o recall e lexical; configure NEURAL_SGDB_EMBEDDER=http + NEURAL_SGDB_EMBEDDER_URL ou passe embedding= p/ semantico/hybrid (ADR-0008)"
         }));
     }
     next_actions.push(json!({
@@ -2904,7 +3018,7 @@ fn session_payload(db: &mut Sgdb, db_path: &str, embedder: &str) -> Value {
         "unseen_scope_dims": tensions.get("unseen_scope_dims").cloned().unwrap_or(json!([])),
         "single_writer": "Um WRITER por ficheiro NEURAL_SGDB_DB: o storage cria <db>.lock com o lock de ARQUIVO do SO (LockFileEx/flock), o Drop liberta e o SO libera o lock quando o dono morre. Varias instancias mcp_server no MESMO DB compartilham o writer automaticamente: a primeira abre o DB e publica <db>.broker (TCP loopback 127.0.0.1 + token); as seguintes viram proxy do mesmo processo (memorias comuns, sem sync CRDT). Se o endpoint do dono nao responder, a instancia seguinte recusa com AlreadyLocked (fail-closed).",
         "telepathy_when": "Dois ou mais Sgdb com DBs/nos distintos → cargo run --release --example p2p_telepathy --features p2p",
-        "embedder_host": "Semantic/hybrid: embedding= nas tools, NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), http (+ NEURAL_SGDB_EMBEDDER_URL=http://host:port, POST /embed), ou crates/nsgdb-embed (ADR-0008 — nunca no core)"
+        "embedder_host": "Semantic/hybrid: embedding= nas tools, NEURAL_SGDB_EMBEDDER=demo (trigram, NAO semantico), ou http (+ NEURAL_SGDB_EMBEDDER_URL=http://host:port, POST /embed; NEURAL_SGDB_EMBEDDER_MODEL_ID opcional) — ADR-0008, nunca no core"
     });
     json!({
         "resource": "nsgdb://session",
@@ -3280,13 +3394,16 @@ fn main() {
     let embedder = load_embedder();
     let embedder_name = embedder_label();
     // Label EFETIVO: reflete o que foi de fato CARREGADO (P0.1). Evita o
-    // footgun de `NEURAL_SGDB_EMBEDDER=local` (real) com host nao plugado —
-    // sem isto o default subiria para hybrid e `embed_for` falharia sem vetor.
+    // footgun de `NEURAL_SGDB_EMBEDDER=http` sem URL valida (host nao carrega)
+    // — sem isto o default subiria para hybrid e `embed_for` falharia sem vetor.
     let embedder_effective = if embedder.is_some() {
         embedder_name.clone()
     } else {
         "none".to_string()
     };
+    // `model_id` da era declarado pelo host embedder ativo (http usa
+    // NEURAL_SGDB_EMBEDDER_MODEL_ID; demo usa demo-256; none = nenhum).
+    let embedder_model_id = configured_embedder_model_id(&embedder_effective);
     // Doutrina: seed L4 com o embedder ATIVO (contrato P4: o mesmo modelo na
     // escrita e na busca). DemoEmbedder só quando não há embedder de host —
     // antes o seed fixo em 256 dims definia a era do BQ e recusava todo
@@ -3296,7 +3413,7 @@ fn main() {
         None => DemoEmbedder.embed(DOCTRINE),
     };
     match doctrine_emb {
-        Ok(emb) => match db.ensure_doctrine(&emb) {
+        Ok(emb) => match db.ensure_doctrine_with_model_id(&emb, embedder_model_id.as_deref()) {
             Ok(true) => eprintln!("[neural-sgdb] doctrine seeded (scope={DOCTRINE_SCOPE})"),
             Ok(false) => eprintln!("[neural-sgdb] doctrine already present"),
             Err(e) => eprintln!("[neural-sgdb] doctrine seed skipped: {e}"),
@@ -3732,7 +3849,7 @@ fn main() {
                                     &mut db,
                                     &merged,
                                     embedder.as_deref(),
-                                    embedder_model_id_for(&embedder_effective),
+                                    embedder_model_id.as_deref(),
                                 ) {
                                     Ok(RememberOneResult::Written { out, semantic }) => {
                                         let indexed = if semantic { "semantic" } else { "lexical" };
@@ -3787,7 +3904,7 @@ fn main() {
                             &mut db,
                             args,
                             embedder.as_deref(),
-                            embedder_model_id_for(&embedder_effective),
+                            embedder_model_id.as_deref(),
                         ) {
                             Ok(RememberOneResult::Written { out, semantic }) => {
                                 let indexed = if semantic { "semantic" } else { "lexical" };
@@ -7364,6 +7481,174 @@ mod tests {
     }
 
     #[test]
+    fn embedder_model_id_resolution_http_uses_env_override() {
+        // O modelo real atras de `http` roda fora do crate: o model_id vem de
+        // NEURAL_SGDB_EMBEDDER_MODEL_ID (opcional). Ausente/vazio = None.
+        assert_eq!(resolve_embedder_model_id("http", None), None);
+        assert_eq!(resolve_embedder_model_id("http", Some("   ")), None);
+        assert_eq!(
+            resolve_embedder_model_id("http", Some(" qwen3-embedding-0.6b-1024 ")).as_deref(),
+            Some("qwen3-embedding-0.6b-1024")
+        );
+        // none nunca declara model_id; demo ignora o override (demo-256).
+        assert_eq!(resolve_embedder_model_id("none", Some("x")), None);
+        assert_eq!(
+            resolve_embedder_model_id("demo", Some("x")).as_deref(),
+            Some("demo-256")
+        );
+        assert_eq!(
+            resolve_embedder_model_id("multilingual", None).as_deref(),
+            Some("paraphrase-multilingual-MiniLM-L12-v2-384")
+        );
+    }
+
+    #[test]
+    fn http_body_checked_distinguishes_failure_modes() {
+        let ok =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(http_body_checked(ok), Ok("{}"));
+        assert!(http_response_complete(ok));
+        // header case-insensitive (HTTP/1.0 e content-length minusculo)
+        let lower = b"HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+        assert_eq!(http_body_checked(lower), Ok("{}"));
+        // sem Content-Length nao e "resposta truncada"
+        let no_len = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}";
+        assert!(http_body_checked(no_len)
+            .unwrap_err()
+            .contains("sem Content-Length"));
+        assert!(!http_response_complete(no_len));
+        // corpo anunciado mas incompleto (EOF/timeout antes do corpo)
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}";
+        assert!(http_body_checked(truncated)
+            .unwrap_err()
+            .contains("truncada"));
+        assert!(!http_response_complete(truncated));
+        assert!(http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        // status != 200 explicito (em vez de "sem campo embedding")
+        let http500 = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(http_body_checked(http500).unwrap_err().contains("nao-200"));
+        // cabecalho incompleto / invalido / Content-Length invalido
+        assert!(http_body_checked(b"HTTP/1.1 200 OK\r\n")
+            .unwrap_err()
+            .contains("cabecalho"));
+        assert!(http_body_checked(b"nao e http")
+            .unwrap_err()
+            .contains("cabecalho"));
+        let bad_len = b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n{}";
+        assert!(http_body_checked(bad_len)
+            .unwrap_err()
+            .contains("Content-Length invalido"));
+        let bad_utf8 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\xff\xfe";
+        assert!(http_body_checked(bad_utf8)
+            .unwrap_err()
+            .contains("nao-UTF8"));
+        assert_eq!(HTTP_EMBED_MAX_RESPONSE_BYTES, 1024 * 1024);
+        assert!(HTTP_EMBED_TIMEOUT >= std::time::Duration::from_secs(1));
+    }
+
+    /// Servidor stub local: le a requisicao ate o EOF (o HttpEmbedder faz
+    /// shutdown(Write) depois de enviar) e responde bytes fixos.
+    fn spawn_http_stub(
+        response: &'static [u8],
+        seen: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = std::sync::Arc::clone(seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.len() > 16_384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                seen.lock().unwrap().extend_from_slice(&buf);
+                let _ = s.write_all(response);
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn http_embedder_posts_contract_and_parses_embedding() {
+        let payload = r#"{"embedding":[0.5,-0.5,1.0]}"#;
+        let resp: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = spawn_http_stub(resp, &seen);
+        let e = HttpEmbedder {
+            host: "127.0.0.1".into(),
+            port,
+            timeout: std::time::Duration::from_secs(2),
+        };
+        assert_eq!(e.embed("ola mundo").unwrap(), vec![0.5, -0.5, 1.0]);
+        let req = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(req.starts_with("POST /embed HTTP/1.1\r\n"), "{req:?}");
+        assert!(req.contains("\"text\":\"ola mundo\""), "{req:?}");
+    }
+
+    #[test]
+    fn http_embedder_surfaces_http_error_and_read_timeout() {
+        let payload = r#"{"error":"modelo fora do ar"}"#;
+        let resp: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = spawn_http_stub(resp, &seen);
+        let e = HttpEmbedder {
+            host: "127.0.0.1".into(),
+            port,
+            timeout: std::time::Duration::from_secs(2),
+        };
+        let err = e.embed("x").unwrap_err().to_string();
+        assert!(err.contains("nao-200"), "{err}");
+
+        // endpoint que aceita a conexao mas nunca responde: o timeout curto
+        // (nao os 10s default) encerra e vira erro acionavel.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mudo");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                drop(stream);
+            }
+        });
+        let e = HttpEmbedder {
+            host: "127.0.0.1".into(),
+            port,
+            timeout: std::time::Duration::from_millis(150),
+        };
+        let err = e.embed("x").unwrap_err().to_string();
+        assert!(err.contains("timeout"), "{err}");
+    }
+
+    #[test]
     fn mcp_actionable_error_hints_era_report() {
         let msg = mcp_actionable_error("Invalid: query dims not in indexed_embedding_dims()");
         assert!(msg.contains("era_report"), "{msg}");
@@ -7378,7 +7663,7 @@ mod tests {
         let demo = resolve_retrieval_mode(&serde_json::json!({"query": "x"}), "demo").unwrap();
         assert_eq!(demo, "lexical");
         // host embedder REAL eleva o default para hybrid (semantico+lexical).
-        let real = resolve_retrieval_mode(&serde_json::json!({"query": "x"}), "local").unwrap();
+        let real = resolve_retrieval_mode(&serde_json::json!({"query": "x"}), "http").unwrap();
         assert_eq!(real, "hybrid");
         // embedding do caller -> semantic.
         let with_vec = resolve_retrieval_mode(

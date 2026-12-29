@@ -3651,6 +3651,17 @@ impl Sgdb {
     /// Overwrite on text change preserves `memory_id`. Not called from `open`
     /// (would pollute every InMemory test). Hosts (MCP) call after open.
     pub fn ensure_doctrine(&mut self, emb: &[f32]) -> Result<bool, SgdbError> {
+        self.ensure_doctrine_with_model_id(emb, None)
+    }
+
+    /// `ensure_doctrine` declarando o `model_id` da era (MDM1 v7) no L4
+    /// semeado: sem isto o `era_report` vê a doutrina como modelo `unknown`
+    /// e acusa `mixed_models` contra o modelo real do host.
+    pub fn ensure_doctrine_with_model_id(
+        &mut self,
+        emb: &[f32],
+        model_id: Option<&str>,
+    ) -> Result<bool, SgdbError> {
         let text = crate::doctrine::DOCTRINE;
         if let Ok(Some(doc)) = self.get(MemoryLayer::L2EpisodicShort, crate::doctrine::DOCTRINE_KEY)
         {
@@ -3671,7 +3682,7 @@ impl Sgdb {
                 entities: crate::doctrine::DOCTRINE_ENTITIES,
                 content_type: Some("text"),
                 scope_dims: None,
-                model_id: None,
+                model_id,
                 index_key: false,
             },
         )?;
@@ -12320,6 +12331,14 @@ mod tests {
             hint.contains("nsgdb/doctrine") || hint.contains("escop"),
             "{hint}"
         );
+        let mut db2 = Sgdb::open(InMemory::new()).unwrap();
+        assert!(db2
+            .ensure_doctrine_with_model_id(&emb, Some("qwen3-embedding-0.6b-1024"))
+            .unwrap());
+        assert_eq!(
+            db2.model_id_of("md/L4/nsgdb/doctrine").unwrap(),
+            "qwen3-embedding-0.6b-1024"
+        );
     }
 
     #[test]
@@ -13967,12 +13986,9 @@ mod tests {
         db.remember_text_with("fato-new", "a capital do Brasil e Rio de Janeiro", opts())
             .unwrap();
         let hits = db.recall_lexical("qual e a capital do Brasil", 10).unwrap();
-        let dist = |suf: &str| {
-            hits.iter()
-                .find(|h| h.key.ends_with(suf))
-                .map(|h| h.dist)
-        };
+        let dist = |suf: &str| hits.iter().find(|h| h.key.ends_with(suf)).map(|h| h.dist);
         let (d_old, d_new) = (dist("fato-old"), dist("fato-new"));
+        #[cfg(feature = "std")]
         println!(
             "ordem={:?} dist_old={d_old:?} dist_new={d_new:?}",
             hits.iter().map(|h| &h.key).collect::<Vec<_>>()
@@ -13983,14 +13999,23 @@ mod tests {
         assert!(d_old.is_finite() && d_new.is_finite());
         // Positivo = o ANTIGO pontua melhor; a margem precisa cobri-lo para o
         // tick maior do novo decidir.
-        let delta_u32 = ((d_new - d_old) * 10_000.0).round() as i64;
-        let vencedor = hits
-            .first()
-            .map(|h| if h.key.ends_with("fato-new") { "novo" } else { "antigo" })
-            .unwrap_or("nenhum");
-        println!(
-            "delta_u32={delta_u32} margem_default={SCORE_TIE_MARGIN} vencedor_default={vencedor}"
-        );
+        #[cfg(feature = "std")]
+        {
+            let delta_u32 = ((d_new - d_old) * 10_000.0).round() as i64;
+            let vencedor = hits
+                .first()
+                .map(|h| {
+                    if h.key.ends_with("fato-new") {
+                        "novo"
+                    } else {
+                        "antigo"
+                    }
+                })
+                .unwrap_or("nenhum");
+            println!(
+                "delta_u32={delta_u32} margem_default={SCORE_TIE_MARGIN} vencedor_default={vencedor}"
+            );
+        }
     }
 
     #[test]

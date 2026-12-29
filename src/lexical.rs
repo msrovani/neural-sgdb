@@ -159,7 +159,6 @@ impl LexicalIndex {
         id
     }
 
-
     /// Traduz a key para id (criando o slot, sem doc_len) — usado no restore.
     fn intern(&mut self, key: &str) -> u32 {
         if let Some(&id) = self.key_to_id.get(key) {
@@ -191,7 +190,12 @@ impl LexicalIndex {
                 }
             }
             for tid in found {
-                if self.postings.get(&tid).map(|p| p.is_empty()).unwrap_or(false) {
+                if self
+                    .postings
+                    .get(&tid)
+                    .map(|p| p.is_empty())
+                    .unwrap_or(false)
+                {
                     self.postings.remove(&tid);
                     // D-5: recicla term_id quando posting esvazia.
                     if let Some(name) = self.term_name.get(tid as usize).cloned() {
@@ -358,11 +362,7 @@ impl LexicalIndex {
                 continue;
             }
             let tid = self.intern_term(&t);
-            self.postings
-                .entry(tid)
-                .or_default()
-                .entry(id)
-                .or_insert(1);
+            self.postings.entry(tid).or_default().entry(id).or_insert(1);
             let terms = &mut self.terms_of[id as usize];
             if !terms.contains(&tid) {
                 terms.push(tid);

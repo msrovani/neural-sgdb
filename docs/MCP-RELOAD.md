@@ -11,7 +11,7 @@ Use após `git pull`, mudanças em `examples/mcp_server.rs`, ou recall/health de
 2. **Cursor → Settings → MCP → Reload** (ou reinicie o IDE) — obrigatório
    para o processo usar o binário novo.
 3. **Verifique** (agente ou manual):
-   - tool `health` → `mcp_tool_count: 5`, `onboarding` presente, `embedder` = `none` (a menos que `NEURAL_SGDB_EMBEDDER=demo`), `semantic_ready`, `retrieval_default`, `scope_dim_labels`
+   - tool `health` → `mcp_tool_count: 5`, `onboarding` presente, `embedder` = `none` (a menos que `NEURAL_SGDB_EMBEDDER=demo` ou `http` + URL), `semantic_ready`, `retrieval_default`, `scope_dim_labels`
    - `health(view=tensions)` e resource `nsgdb://session`
    - `build_git` corresponde ao commit local (`git rev-parse --short HEAD`)
    - **Não** setar `NEURAL_SGDB_EMBEDDER=demo` no `~\.cursor\mcp.json` global
@@ -44,7 +44,9 @@ Se ambos definem `neural-sgdb`, o comportamento depende da versão do Cursor —
 | Var | Default | Uso |
 |-----|---------|-----|
 | `NEURAL_SGDB_DB` | `.nsgdb/memory.db` | Persistência |
-| `NEURAL_SGDB_EMBEDDER` | unset (`none`) | Só `demo` se você **pedir** o trigrama; senão L3 lexical |
+| `NEURAL_SGDB_EMBEDDER` | unset (`none`) | Só `demo` se você **pedir** o trigrama; senão L3 lexical. `http` = embedder HTTP real (exige `_URL`) |
+| `NEURAL_SGDB_EMBEDDER_URL` | unset | Base do endpoint HTTP (`http://host:port`, `POST /embed`) quando `NEURAL_SGDB_EMBEDDER=http` |
+| `NEURAL_SGDB_EMBEDDER_MODEL_ID` | unset | `model_id` da era declarado no `remember` pelo host `http` (opcional; ex.: `qwen3-embedding-0.6b-1024`) |
 | `NEURAL_SGDB_DEFAULT_SCOPE` | `project/neural-sgdb` | Scope quando tool omite `scope` |
 | `NEURAL_SGDB_SCOPE_FROM_CWD` | unset | `1` deriva `project/<pasta-do-cwd>` se `NEURAL_SGDB_DEFAULT_SCOPE` estiver ausente/vazio |
 | `NEURAL_SGDB_MAINTENANCE_MS` | unset | Intervalo (ms, minimo 1000) do `expire_old` automatico no dono; 0/ausente desliga |

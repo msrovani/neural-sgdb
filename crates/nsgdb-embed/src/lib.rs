@@ -1,10 +1,13 @@
-//! nsgdb-embed — local embedder host para neural-sgdb, sem tocar o core.
+//! nsgdb-embed — host stub local para neural-sgdb, sem tocar o core.
 //!
 //! O core nunca gera embedding (`src/embedder.rs:Embedder` é seam). Este crate
-//! é o **host que implementa a seam** com um modelo local. Hoje é um stub
-//! determinístico 384-dim (hash trigram + FNV, sem deps, `no_std` compatível
-//! no sentido de não usar `std` além de `alloc`); um modelo real troca o corpo
-//! sem mudar a API (`Embedder`) e vive FORA do core.
+//! é um **stub determinístico** 384-dim (hash trigram + FNV, sem deps,
+//! `no_std` compatível no sentido de não usar `std` além de `alloc`) e NÃO é
+//! carregado pelo servidor MCP. O modelo real do MCP vive fora do crate e é
+//! acessado via HTTP (`NEURAL_SGDB_EMBEDDER=http` +
+//! `NEURAL_SGDB_EMBEDDER_URL`, ver `scripts/ollama_embed_server.py` e
+//! `examples/embedder_http.rs`). Um modelo real troca o corpo sem mudar a API
+//! (`Embedder`) e continua FORA do core.
 //!
 //! ```rust
 //! use nsgdb_embed::LocalEmbedder;
@@ -22,17 +25,20 @@ use neural_sgdb::SgdbError;
 /// distinguir eras com a MESMA dim (veredito `mixed_models`).
 pub const MODEL_ID: &str = "local-hash-384";
 
-/// Modelo multilíngue recomendado para via B (in-process, ADR-0007):
-/// `paraphrase-multilingual-MiniLM-L12-v2` (384-dim). Cobre português + código
-/// + JSON máquina→máquina, com a MESMA dim do MiniLM-L6 (era 384).
+/// Rótulo de `model_id` para o modelo multilíngue externo (`paraphrase-multilingual-MiniLM-L12-v2-384`,
+/// 384-dim). Cobre português + código + JSON máquina→máquina, com a MESMA dim
+/// do MiniLM-L6 (era 384). Este crate NÃO carrega esse modelo; o rótulo
+/// descreve o contrato de um host externo.
 pub const MULTILINGUAL_MODEL_ID: &str = "paraphrase-multilingual-MiniLM-L12-v2-384";
 /// Dimensão do vetor do modelo multilíngue (384).
 pub const MULTILINGUAL_DIM: usize = 384;
 
-/// Rótulos de embedder de host que o MCP aceita e o `model_id` da era que
-/// cada um declara (ADR-0007 — quem fornece usa o MESMO modelo dos dois lados).
+/// Rótulos de embedder de host e o `model_id` da era que cada um declara
+/// (ADR-0007 — quem fornece usa o MESMO modelo dos dois lados).
 /// `demo` = trigram (NÃO semântico); `candle`/`multilingual`/`onnx`/`local` =
-/// o modelo multilíngue acima (via B). `None` = sem model_id a declarar.
+/// o modelo multilíngue externo acima (contrato de host; o MCP não carrega
+/// modelo in-process). `http` não tem modelo fixo: declare
+/// `NEURAL_SGDB_EMBEDDER_MODEL_ID` no host. `None` = sem model_id a declarar.
 pub fn model_id_for(label: &str) -> Option<&'static str> {
     match label {
         "" | "none" => None,
@@ -50,19 +56,21 @@ pub fn model_id_for(label: &str) -> Option<&'static str> {
 /// `backfill_helper.rs` sem rede/HTTP. Trocar por um modelo real é trocar o
 /// host (a assinatura `Embedder` permanece).
 ///
-/// ## Modelo real (via B — in-process)
+/// ## Modelo real (fora do core)
 ///
-/// O caminho para semântica de verdade, mantendo o core zero-dep (ADR-0001):
-/// 1. um runtime de inferência (ONNX, candle, llama.cpp) vive FORA deste crate.
-///    A feature `candle` foi REMOVIDA em 2026-12-05 (AUDIT-1.8.3 A-20): ela
-///    compilava (1m40), mas `try_candle_embed` devolvia `Err` incondicionalmente
-///    e o resultado era idêntico ao stub — ao custo de ~200 crates e de
-///    advisories (`paste`, `number_prefix`);
-/// 2. `examples/embedder_http.rs` prova o caminho C (ollama/llama.cpp, zero dep
-///    Rust); o caminho A é o caller passar `embedding=` no write/recall;
-/// 3. declare `NEURAL_SGDB_EMBEDDER=multilingual` (ou `candle`/`onnx`/`local`)
-///    para o `model_id` da era = [`MULTILINGUAL_MODEL_ID`] (o `model_id_for`
-///    mapeia os rótulos) e use o MESMO modelo na busca (mesma dim).
+/// O caminho para semântica de verdade mantém o core zero-dep (ADR-0001):
+/// 1. um runtime de inferência (ONNX, candle, llama.cpp/Ollama) vive FORA
+///    deste crate e do core. A feature `candle` foi REMOVIDA em 2026-12-05
+///    (AUDIT-1.8.3 A-20): ela compilava (1m40), mas `try_candle_embed`
+///    devolvia `Err` incondicionalmente e o resultado era idêntico ao stub —
+///    ao custo de ~200 crates e de advisories (`paste`, `number_prefix`);
+/// 2. o MCP usa o caminho HTTP (`NEURAL_SGDB_EMBEDDER=http` +
+///    `NEURAL_SGDB_EMBEDDER_URL`, `POST /embed`) ou o caller passa
+///    `embedding=` no write/recall; `examples/embedder_http.rs` e
+///    `scripts/ollama_embed_server.py` provam esse contrato;
+/// 3. os rótulos `candle`/`multilingual`/`onnx`/`local` só mapeiam o
+///    `model_id` da era = [`MULTILINGUAL_MODEL_ID`] via `model_id_for`; não
+///    carregam um modelo in-process. Use o MESMO modelo dos dois lados.
 ///
 /// O core NUNCA linka runtime de inferência; quem fornece usa o MESMO modelo
 /// dos dois lados (o `recall` é LOUD em dim mismatch, S1).

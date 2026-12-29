@@ -12,7 +12,7 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | `serverInfo.version` | `1.8.5` (`MCP_CONTRACT_VERSION` em `examples/mcp_server.rs`) |
 | Tools | **5** (`remember`, `recall`, `health`, `curate`, `decide`) — 40 nomes antigos/alias ainda funcionam em `tools/call` (`ALIAS_SURFACE`, `stable`/`deprecated` em `contract.json` + resource `nsgdb://contract`) |
 | Retrieval default (v1.3.0) | `lexical` sem vetor; `hybrid` (RRF) com embedder de host REAL; `semantic` com `embedding=` do caller — `health.semantic_ready`/`retrieval_default` |
-| Embedding (via B, v1.4.3) | `NEURAL_SGDB_EMBEDDER=multilingual\|candle\|onnx\|local` → modelo `paraphrase-multilingual-MiniLM-L12-v2` (384, in-process em `crates/nsgdb-embed`); `model_id` auto-declarado no `remember`. Cadeia de fallback: caller `embedding=` (A) → host in-process (B) → `embedder_http`/ollama (C) → lexical (honesto, ADR-0008) |
+| Embedding (host HTTP real) | `NEURAL_SGDB_EMBEDDER=http` + `NEURAL_SGDB_EMBEDDER_URL=http://host:port` → `POST /embed {"text":...}` → `{"embedding":[...]}`; o modelo roda FORA do crate e `NEURAL_SGDB_EMBEDDER_MODEL_ID` (opcional) declara o `model_id` da era no `remember`. `scripts/install-embedding.ps1` + `scripts/ollama_embed_server.py` configuram Ollama (`qwen3-embedding:0.6b`, 1024-dim). `multilingual\|candle\|onnx\|local` são só rótulos de `model_id` (não carregam modelo in-process); `crates/nsgdb-embed` é stub determinístico 384-dim. Cadeia: caller `embedding=` (A) → host HTTP real → lexical (honesto, ADR-0008) |
 | Escopo (v1.3.0; v1.4.3 fecha o `///x`) | `health.scope_labels` = só legacy; `scope_dim_labels` estruturado `{label,display,user,agent,app,run,count}`; `tensions.unseen_scopes` = só legacy + `unseen_scope_dims` estruturado; `tensions.scope_issues`; `empty_hint` legível (`run=release-v1.1.24`) |
 | Batch write (v1.2.0) | `remember(memories=[...])` até 64 itens num round trip; `if_exists=add\|reinforce\|supersede\|reject` (default `add` — ADD-only intacta) |
 | Preview (v1.2.0) | `recall(max_payload_bytes=N)` corta o text de cada hit em N bytes (marca `…`); default full |
@@ -21,9 +21,9 @@ Guia de instalação, contrato e troubleshooting do servidor MCP
 | Margem state-first (D9) | `NEURAL_SGDB_TIE_MARGIN=N` (default 50 ≈ 0,005 de cosseno; `0` = só score exato). Dentro da faixa de empate a memória mais recente vence; entre faixas o conteúdo domina |
 | Escopo por cwd (opt-in) | `NEURAL_SGDB_SCOPE_FROM_CWD=1` deriva `project/<pasta-do-cwd>` (slug ASCII minúsculo) quando `NEURAL_SGDB_DEFAULT_SCOPE` está ausente/vazio; `scope` explícito na tool sempre vence. No broker o dono decide o default |
 | Manutenção automática (opt-in) | `NEURAL_SGDB_MAINTENANCE_MS=N` (mínimo efetivo 1000 ms; 0/ausente desliga): o dono roda `expire_old` no loop; nunca por peer. `decay`/`expire_ttl`/`gc`/`compact` seguem explícitos |
-| Recall default | **lexical** (ADR-0008). Cosine: `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
-| Embedder host | unset = none; `NEURAL_SGDB_EMBEDDER=demo` = trigrama explícito (**não** semântico) |
-| Write sem vetor | `remember(text=)` → **L3** (`remember_text_with`); L4 só com `embedding=` ou `NEURAL_SGDB_EMBEDDER=demo` |
+| Recall default | **lexical** (ADR-0008). Cosine: `embedding=` ou host embedder real (`NEURAL_SGDB_EMBEDDER=http` + URL); `demo` é trigram explícito (não semântico) |
+| Embedder host | unset = none; `NEURAL_SGDB_EMBEDDER=demo` = trigrama explícito (**não** semântico); `http` = endpoint real (`NEURAL_SGDB_EMBEDDER_URL`, `POST /embed`; `NEURAL_SGDB_EMBEDDER_MODEL_ID` opcional) |
+| Write sem vetor | `remember(text=)` → **L3** (`remember_text_with`); L4 com `embedding=` ou host embedder configurado (`NEURAL_SGDB_EMBEDDER=demo` ou `http`) |
 | Observabilidade | `health(view=era)` = era_report; `health(view=tensions)` = conflitos / superseded / scopes invisíveis; `health(view=staleness)` = TTL/Decay/contradicts/aging (read-only) |
 | Resources | `nsgdb://doctrine`, **`nsgdb://session`** (cold-start JSON), `nsgdb://contract`, `memory://{layer}/{key}` (leitura direta; ver "Resources e URIs") |
 | Harness (ADR-0010) | `curate(op=commit_run|deprecate_run)` + entities `mom/anti-pattern` |
@@ -180,8 +180,10 @@ leitura parcial use `health(view=...)` ou `curate(op=...)` direto; o
    `cargo run --release --example telepathy_two_db --features p2p` (2 ficheiros + reopen)  
    `powershell -File scripts/telepathy-demo.ps1`  
    Docs: [`telepathy-pt.md`](telepathy-pt.md) / [`telepathy.md`](telepathy.md).
-4. Embedder real: `examples/embedder_http` ou `crates/nsgdb-embed` — nunca no
-   core; unset `NEURAL_SGDB_EMBEDDER` = lexical.
+4. Embedder real: `scripts/install-embedding.ps1` (bridge Ollama
+   `scripts/ollama_embed_server.py`) ou `examples/embedder_http` — nunca no
+   core; unset `NEURAL_SGDB_EMBEDDER` = lexical (`crates/nsgdb-embed` é só o
+   stub determinístico 384-dim, não carregado pelo MCP).
 
 Regra Cursor do repo: [`.cursor/rules/nsgdb-agent.mdc`](../.cursor/rules/nsgdb-agent.mdc).
 
@@ -295,21 +297,45 @@ Ou defina `NEURAL_SGDB_DB` e aponte para o binário release diretamente.
 bash scripts/mcp-smoke.sh
 ```
 
-Verifica: `mcp_tool_count=4`, schemas `remember`/`recall`, `health` com
-`onboarding`, embedder `none` (salvo `NEURAL_SGDB_EMBEDDER=demo` explícito).
+Verifica: `mcp_tool_count=5`, schemas `remember`/`recall`, `health` com
+`onboarding`, embedder `none` (salvo `NEURAL_SGDB_EMBEDDER=demo` explícito ou
+`http` + URL configurados).
 
 ## Embedder HTTP (modelo real)
 
-O core não embute modelo de embedding. Para plugar um endpoint HTTP:
+O core não embute modelo de embedding (ADR-0008). O host MCP fala o contrato
+HTTP/1.1 abaixo quando `NEURAL_SGDB_EMBEDDER=http` e
+`NEURAL_SGDB_EMBEDDER_URL=http://host:port`:
 
-```bash
-cargo run --release --example embedder_http
+```
+POST /embed {"text": "..."}  ->  {"embedding": [...]}  // 1..4096 floats finitos
 ```
 
-Leia [`examples/embedder_http.rs`](../examples/embedder_http.rs): o trait
-`Embedder` deve ser o **mesmo** na escrita e na busca (contrato S1 — dimensão
-indexada). Configure `NEURAL_SGDB_EMBEDDER` conforme o exemplo MCP ou forneça
-`embedding` explícito em cada `remember`/`recall`.
+`HttpEmbedder` usa `NEURAL_SGDB_EMBEDDER_MODEL_ID` (opcional) como `model_id`
+da era auto-declarado no `remember` — sem ele, passe `model_id=` na chamada. O
+modelo roda FORA do crate.
+
+Ollama não fala esse contrato (`/api/embed` devolve `{"embeddings":[[...]]}`);
+use o bridge stdlib e o instalador:
+
+```powershell
+ollama pull qwen3-embedding:0.6b
+powershell -File scripts/install-embedding.ps1 -Yes -StartBridge -InstallStartup
+```
+
+O instalador sobe `scripts/ollama_embed_server.py` em `http://127.0.0.1:8792`,
+faz probe real de `POST /embed` (1024 dims, normalizado L2) e grava
+`NEURAL_SGDB_EMBEDDER=http`, `NEURAL_SGDB_EMBEDDER_URL` e
+`NEURAL_SGDB_EMBEDDER_MODEL_ID=qwen3-embedding-0.6b-1024` no launcher e nas
+configs `.opencode/opencode.json` / `.cursor/mcp.json`. Para um endpoint já
+existente: `-Mode http -EmbedderUrl http://host:port`. `-CheckOnly` só
+diagnostica; `-No` não altera nada.
+
+Mesma dimensão e modelo na escrita e na busca (S1): um DB de outra era (ex.:
+256-d demo) precisa ser arquivado e recriado — `health(view=era)` aponta
+`mixed_dims`/`mixed_models`. Para o contrato em Rust puro, leia
+[`examples/embedder_http.rs`](../examples/embedder_http.rs); `crates/nsgdb-embed`
+é apenas o stub determinístico 384-dim de teste, não o modelo do MCP.
 
 ## Erros acionáveis
 
@@ -516,8 +542,9 @@ em `old` nao e' herdada. Ver `docs/attention-experimental.md`.
   com `error.code = -32602` e `data.code = "invalid_params"`, a linha e drenada
   e o servidor continua atendendo (antes, `lines()` alocava a linha inteira).
 - **`NEURAL_SGDB_EMBEDDER=demo` NAO e semantico.** O demo e hash de trigramas
-  (ADR-0008): bom para palavra-chave, nao para parafrase. Use um embedder real
-  (`examples/embedder_http`, `crates/nsgdb-embed`) ou passe `embedding=`.
+  (ADR-0008): bom para palavra-chave, nao para parafrase. Use um embedder HTTP
+  real (`scripts/install-embedding.ps1` / `examples/embedder_http`) ou passe
+  `embedding=`. `crates/nsgdb-embed` e so o stub 384-dim de teste.
 - **Um escritor por DB.** O servidor MCP fala stdio e cada consumidor abre o
   proprio processo; dois processos escrevendo no MESMO arquivo e uma corrida
   silenciosa. De um DB por consumidor (ou um unico dono do arquivo).
